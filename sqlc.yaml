@@ -1,0 +1,9 @@
+version: "2"
+sql:
+  - engine: mysql
+    schema: sql/init.sql
+    queries: db/queries
+    gen:
+      go:
+        package: accountdb
+        out: internal/auth/accountdb
