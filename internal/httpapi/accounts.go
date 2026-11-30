@@ -1,0 +1,259 @@
+package httpapi
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"hash/maphash"
+	"io"
+	"log/slog"
+	"mime"
+	"net/http"
+	"net/url"
+	"sync"
+	"time"
+
+	"github.com/alexedwards/scs/v2"
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/httprate"
+	"syncroom/internal/auth"
+)
+
+type accountEndpoints struct {
+	accounts *auth.Accounts
+	sessions *scs.SessionManager
+}
+
+func (a accountEndpoints) routes(r chi.Router) {
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			if a.sessions == nil {
+				sendError(w, http.StatusServiceUnavailable, "账号服务尚未连接数据库")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	if a.sessions != nil {
+		r.Use(serializeSession(a.sessions.Cookie.Name), a.sessions.LoadAndSave)
+	}
+	r.Get("/me", a.me)
+	r.With(httprate.LimitByIP(120, time.Minute)).Get("/auth/csrf", a.csrf)
+	r.Group(func(writes chi.Router) {
+		writes.Use(a.checkCSRF)
+		limited := writes.With(httprate.Limit(20, time.Minute, httprate.WithKeyByIP(),
+			httprate.WithLimitHandler(func(w http.ResponseWriter, _ *http.Request) {
+				sendError(w, http.StatusTooManyRequests, "尝试过于频繁，请稍后重试")
+			})))
+		limited.Post("/auth/login", a.login)
+		limited.Post("/auth/register", a.register)
+		limited.With(httprate.LimitByIP(5, time.Minute)).Post("/auth/code", a.sendCode)
+		writes.Post("/auth/logout", a.logout)
+	})
+}
+
+// SCS refreshes idle sessions on reads. Finish each token's load/save cycle
+// before logout deletes it, so a concurrent read cannot recreate the old row.
+func serializeSession(cookieName string) func(http.Handler) http.Handler {
+	var locks [256]sync.Mutex
+	seed := maphash.MakeSeed()
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if cookie, err := r.Cookie(cookieName); err == nil && cookie.Value != "" {
+				lock := &locks[maphash.String(seed, cookie.Value)%uint64(len(locks))]
+				lock.Lock()
+				defer lock.Unlock()
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func sendJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(value); err != nil {
+		slog.Warn("write account response")
+	}
+}
+
+func sendError(w http.ResponseWriter, status int, message string) {
+	sendJSON(w, status, map[string]string{"message": message})
+}
+
+// SessionError returns a generic response when the session store is unavailable.
+func SessionError(w http.ResponseWriter, _ *http.Request, _ error) {
+	slog.Error("session store operation failed")
+	sendError(w, http.StatusServiceUnavailable, "账号服务暂时不可用，请稍后重试")
+}
+
+func (a accountEndpoints) csrf(w http.ResponseWriter, r *http.Request) {
+	token := a.sessions.GetString(r.Context(), "csrf")
+	if token == "" {
+		token = rand.Text()
+		a.sessions.Put(r.Context(), "csrf", token)
+	}
+	sendJSON(w, http.StatusOK, map[string]string{"csrf_token": token})
+}
+
+func (a accountEndpoints) checkCSRF(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if origin := r.Header.Get("Origin"); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host != r.Host {
+				sendError(w, http.StatusForbidden, "请求来源无效")
+				return
+			}
+		}
+		token := a.sessions.GetString(r.Context(), "csrf")
+		if token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(r.Header.Get("X-CSRF-Token"))) != 1 {
+			sendError(w, http.StatusForbidden, "登录页面已过期，请重试")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if mediaType != "application/json" {
+		sendError(w, http.StatusUnsupportedMediaType, "请使用 JSON 请求")
+		return false
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dst); err != nil || decoder.Decode(new(any)) != io.EOF {
+		sendError(w, http.StatusBadRequest, "请求格式无效")
+		return false
+	}
+	return true
+}
+
+type loginInput struct {
+	Code       string `json:"code"`
+	Method     string `json:"method"`
+	Identifier string `json:"identifier"`
+	Password   string `json:"password"`
+}
+
+func (a accountEndpoints) login(w http.ResponseWriter, r *http.Request) {
+	var input loginInput
+	if !readJSON(w, r, &input) {
+		return
+	}
+	var user auth.Identity
+	var version int64
+	var err error
+	if input.Code != "" {
+		user, version, err = a.accounts.LoginWithCode(r.Context(), input.Method, input.Identifier, input.Code, input.Password, a.sessions.GetString(r.Context(), "csrf"))
+	} else {
+		user, version, err = a.accounts.Login(r.Context(), input.Method, input.Identifier, input.Password)
+	}
+	switch {
+	case errors.Is(err, auth.ErrLinkPassword):
+		sendJSON(w, http.StatusConflict, map[string]string{"code": "CONTACT_PASSWORD_REQUIRED", "message": "首次验证此账号，请同时输入原密码"})
+	case errors.Is(err, auth.ErrCode):
+		sendError(w, http.StatusUnauthorized, "验证码错误或已失效")
+	case errors.Is(err, auth.ErrIdentifier), errors.Is(err, auth.ErrCredentials):
+		if input.Code != "" {
+			sendError(w, http.StatusUnauthorized, "账号或验证信息有误")
+		} else {
+			sendError(w, http.StatusUnauthorized, "账号或密码有误")
+		}
+	case errors.Is(err, auth.ErrBusy):
+		sendError(w, http.StatusTooManyRequests, "登录繁忙，请稍后重试")
+	case err != nil:
+		SessionError(w, r, err)
+	default:
+		if err := a.sessions.RenewToken(r.Context()); err != nil {
+			SessionError(w, r, err)
+			return
+		}
+		a.sessions.Put(r.Context(), "user_id", user.ID)
+		a.sessions.Put(r.Context(), "auth_version", version)
+		a.sessions.Put(r.Context(), "csrf", rand.Text())
+		sendJSON(w, http.StatusOK, user)
+	}
+}
+
+func (a accountEndpoints) me(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := a.sessions.GetString(ctx, "user_id")
+	if id == "" {
+		sendError(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	user, err := a.accounts.Current(ctx, id, a.sessions.GetInt64(ctx, "auth_version"))
+	if errors.Is(err, auth.ErrCredentials) {
+		if err := a.sessions.Destroy(ctx); err != nil {
+			SessionError(w, r, err)
+			return
+		}
+		sendError(w, http.StatusUnauthorized, "请重新登录")
+		return
+	}
+	if err != nil {
+		SessionError(w, r, err)
+		return
+	}
+	sendJSON(w, http.StatusOK, user)
+}
+
+func (a accountEndpoints) logout(w http.ResponseWriter, r *http.Request) {
+	if err := a.sessions.Destroy(r.Context()); err != nil {
+		SessionError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a accountEndpoints) register(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		loginInput
+		Nickname string `json:"nickname"`
+	}
+	if !readJSON(w, r, &input) {
+		return
+	}
+	err := a.accounts.Register(r.Context(), input.Method, input.Identifier, input.Password, input.Nickname, input.Code, a.sessions.GetString(r.Context(), "csrf"))
+	switch {
+	case errors.Is(err, auth.ErrCode):
+		sendError(w, http.StatusBadRequest, "请获取并输入有效验证码")
+	case errors.Is(err, auth.ErrIdentifier):
+		sendError(w, http.StatusBadRequest, "账号格式有误")
+	case errors.Is(err, auth.ErrRegistration):
+		sendError(w, http.StatusBadRequest, "请填写有效昵称和至少 8 个字符的密码")
+	case errors.Is(err, auth.ErrUnavailableIdentifier):
+		sendError(w, http.StatusConflict, "该账号标识暂不可用")
+	case errors.Is(err, auth.ErrBusy):
+		sendError(w, http.StatusTooManyRequests, "注册繁忙，请稍后重试")
+	case err != nil:
+		SessionError(w, r, err)
+	default:
+		w.WriteHeader(http.StatusCreated)
+	}
+}
+
+func (a accountEndpoints) sendCode(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Method     string `json:"method"`
+		Identifier string `json:"identifier"`
+		Purpose    string `json:"purpose"`
+	}
+	if !readJSON(w, r, &input) {
+		return
+	}
+	err := a.accounts.SendCode(r.Context(), input.Method, input.Identifier, input.Purpose, a.sessions.GetString(r.Context(), "csrf"))
+	switch {
+	case errors.Is(err, auth.ErrIdentifier):
+		sendError(w, 400, "请检查手机号或邮箱地址")
+	case errors.Is(err, auth.ErrCooldown):
+		sendError(w, 429, "发送过于频繁，请稍后再试")
+	case err != nil:
+		sendError(w, 503, "验证码发送失败，请稍后重试或联系管理员")
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
