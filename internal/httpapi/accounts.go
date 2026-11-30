@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"strconv"
 	"sync"
 	"time"
 
@@ -250,6 +251,11 @@ func (a accountEndpoints) sendCode(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, auth.ErrIdentifier):
 		sendError(w, 400, "请检查手机号或邮箱地址")
 	case errors.Is(err, auth.ErrCooldown):
+		var limit *auth.SendLimitError
+		if errors.As(err, &limit) {
+			seconds := (limit.RetryAfter + time.Second - 1) / time.Second
+			w.Header().Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
+		}
 		sendError(w, 429, "发送过于频繁，请稍后再试")
 	case err != nil:
 		sendError(w, 503, "验证码发送失败，请稍后重试或联系管理员")

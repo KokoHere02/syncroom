@@ -46,7 +46,10 @@ func NewAccounts(db *sql.DB) (*Accounts, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Accounts{users: accountdb.New(db), hashSlots: make(chan struct{}, 2), dummyHash: dummyHash, codes: codes{active: make(map[string]*challenge), deliver: deliverCode}}, nil
+	return &Accounts{
+		users: accountdb.New(db), hashSlots: make(chan struct{}, 2), dummyHash: dummyHash,
+		codes: newCodes(sendLimits{db}.reserve, deliverCode),
+	}, nil
 }
 
 func normalize(method, input string) (sql.NullString, error) {

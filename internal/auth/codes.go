@@ -31,7 +31,13 @@ type challenge struct {
 type codes struct {
 	mu      sync.Mutex
 	active  map[string]*challenge
+	sending map[string]bool
+	reserve func(context.Context, string) error
 	deliver func(context.Context, string, string, string, string) error
+}
+
+func newCodes(reserve func(context.Context, string) error, deliver func(context.Context, string, string, string, string) error) codes {
+	return codes{active: make(map[string]*challenge), sending: make(map[string]bool), reserve: reserve, deliver: deliver}
 }
 
 // SendCode delivers a one-time challenge for the current browser and operation.
@@ -48,7 +54,6 @@ func (a *Accounts) SendCode(ctx context.Context, method, identifier, purpose, se
 		return ErrDelivery
 	}
 	code := fmt.Sprintf("%06d", n.Int64())
-	item := &challenge{session: session, purpose: purpose, hash: sha256.Sum256([]byte(code)), issued: time.Now()}
 	c := &a.codes
 	c.mu.Lock()
 	for k, entry := range c.active {
@@ -56,22 +61,28 @@ func (a *Accounts) SendCode(ctx context.Context, method, identifier, purpose, se
 			delete(c.active, k)
 		}
 	}
-	if previous := c.active[key.String]; (previous != nil && time.Since(previous.issued) < time.Minute) || len(c.active) >= 4096 {
+	if c.sending[key.String] || len(c.active)+len(c.sending) >= 4096 {
 		c.mu.Unlock()
 		return ErrCooldown
 	}
-	c.active[key.String] = item
+	c.sending[key.String] = true
 	c.mu.Unlock()
-	err = c.deliver(ctx, method, key.String, purpose, code)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err != nil {
-		if c.active[key.String] == item {
-			delete(c.active, key.String)
-		}
+	defer func() {
+		c.mu.Lock()
+		delete(c.sending, key.String)
+		c.mu.Unlock()
+	}()
+	if err := c.reserve(ctx, key.String); err != nil {
+		return err
+	}
+	// A provider timeout can occur after acceptance. Keep the reserved send.
+	item := &challenge{session: session, purpose: purpose, hash: sha256.Sum256([]byte(code)), issued: time.Now(), ready: true}
+	if err := c.deliver(ctx, method, key.String, purpose, code); err != nil {
 		return ErrDelivery
 	}
-	item.ready = true
+	c.mu.Lock()
+	c.active[key.String] = item
+	c.mu.Unlock()
 	return nil
 }
 

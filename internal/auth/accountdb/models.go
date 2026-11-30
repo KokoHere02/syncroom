@@ -6,6 +6,7 @@ package accountdb
 
 import (
 	"database/sql"
+	"encoding/json"
 	"time"
 )
 
@@ -28,4 +29,10 @@ type User struct {
 	AuthVersion        int64
 	CreatedAtMs        int64
 	UpdatedAtMs        int64
+}
+
+type VerificationSendLimit struct {
+	RecipientHash []byte
+	SentTimes     json.RawMessage
+	LastSentMs    int64
 }
