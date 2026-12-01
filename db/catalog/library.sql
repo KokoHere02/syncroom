@@ -1,0 +1,73 @@
+-- name: BrowseCatalog :many
+SELECT a.id, a.owner_id, a.title, a.description, a.category, a.tags, a.publication_status,
+       a.cover_object_key, a.revision, a.playback_blocked, v.id AS version_id,
+       v.object_key, v.status, v.duration_ms, u.nickname AS provider,
+       CASE WHEN a.owner_id = sqlc.arg(viewer) OR sqlc.arg(moderation) = 1 THEN a.rights_source ELSE '' END AS rights_source
+FROM media_assets a
+JOIN media_versions v ON v.asset_id = a.id
+JOIN users u ON u.id = a.owner_id
+LEFT JOIN media_user_grants g ON g.asset_id = a.id AND g.user_id = sqlc.arg(viewer)
+WHERE a.deleted_at_ms IS NULL
+  AND (sqlc.arg(asset_filter) = '' OR a.id = sqlc.arg(asset_filter))
+  AND (sqlc.arg(version_filter) = '' OR v.id = sqlc.arg(version_filter))
+  AND ((sqlc.arg(moderation) = 1 AND a.publication_status IN ('pending','published','offline','rejected'))
+       OR (sqlc.arg(moderation) = 0 AND (
+          (a.owner_id = sqlc.arg(viewer) AND (v.status = 'ready' OR sqlc.arg(single_item) = 1))
+          OR (v.status = 'ready' AND a.playback_blocked = 0 AND (a.publication_status = 'published' OR g.user_id IS NOT NULL)))))
+  AND (sqlc.arg(scope) = 'all'
+       OR (sqlc.arg(scope) = 'public' AND a.publication_status = 'published')
+       OR (sqlc.arg(scope) = 'private' AND a.publication_status <> 'published')
+       OR (sqlc.arg(moderation) = 1 AND a.publication_status = sqlc.arg(scope)))
+  AND (LOCATE(LOWER(sqlc.arg(keyword)),LOWER(a.title)) > 0
+       OR LOCATE(LOWER(sqlc.arg(keyword)),LOWER(a.tags)) > 0
+       OR LOCATE(LOWER(sqlc.arg(keyword)),LOWER(a.category)) > 0)
+  AND (sqlc.arg(category_filter) = '' OR LOWER(a.category) = LOWER(sqlc.arg(category_filter)))
+ORDER BY a.created_at_ms DESC, a.id DESC
+LIMIT ? OFFSET ?;
+
+-- name: LockMedia :one
+SELECT a.id, a.owner_id, a.publication_status, a.playback_blocked, a.revision, v.id AS version_id, v.status
+FROM media_assets a JOIN media_versions v ON v.asset_id = a.id
+WHERE a.id = ? AND a.deleted_at_ms IS NULL FOR UPDATE;
+
+-- name: UpdatePublication :exec
+UPDATE media_assets SET publication_status = ?, rights_source = CASE WHEN sqlc.arg(submitting) = 1 THEN sqlc.arg(source) ELSE rights_source END,
+playback_blocked = ?, revision = revision + 1 WHERE id = ?;
+
+-- name: DeleteAsset :exec
+UPDATE media_assets SET deleted_at_ms = ?, revision = revision + 1 WHERE id = ?;
+
+-- name: RecordMediaEvent :exec
+INSERT INTO media_events (asset_id, version_id, actor_id, action, target_user_id, note, created_at_ms)
+VALUES (?,?,?,?,?,?,?);
+
+-- name: AssetEvents :many
+SELECT e.id, e.action, e.note, e.created_at_ms, u.nickname AS actor FROM media_events e JOIN users u ON u.id = e.actor_id
+WHERE e.asset_id = ? ORDER BY e.id DESC LIMIT 100;
+
+-- name: FindRecipient :one
+SELECT id, nickname FROM users WHERE status = 'active' AND
+(id = sqlc.arg(identifier) OR username_normalized = LOWER(sqlc.arg(identifier)))
+ORDER BY (id = sqlc.arg(identifier)) DESC LIMIT 1;
+
+-- name: AssetGrants :many
+SELECT u.id, u.nickname, g.granted_at_ms FROM media_user_grants g JOIN users u ON u.id = g.user_id
+WHERE g.asset_id = ? ORDER BY g.granted_at_ms DESC, u.id;
+
+-- name: GrantViewer :exec
+INSERT INTO media_user_grants (asset_id, user_id, granted_at_ms) VALUES (?,?,?);
+
+-- name: RevokeViewer :execrows
+DELETE FROM media_user_grants WHERE asset_id = ? AND user_id = ?;
+
+-- name: ClearGrants :exec
+DELETE FROM media_user_grants WHERE asset_id = ?;
+
+-- name: PublicationCounts :many
+SELECT publication_status, COUNT(*) AS amount FROM media_assets
+WHERE deleted_at_ms IS NULL AND publication_status <> 'private' GROUP BY publication_status;
+
+-- name: SubmissionTrend :many
+SELECT CAST(FLOOR(created_at_ms / 86400000) AS SIGNED) AS day_number, COUNT(*) AS amount
+FROM media_events WHERE action = 'submit' AND created_at_ms >= ?
+GROUP BY day_number ORDER BY day_number;

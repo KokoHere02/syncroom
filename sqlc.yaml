@@ -7,3 +7,12 @@ sql:
       go:
         package: accountdb
         out: internal/auth/accountdb
+        omit_unused_structs: true
+  - engine: mysql
+    schema: sql/init.sql
+    queries: db/catalog
+    gen:
+      go:
+        package: catalogdb
+        out: internal/catalog/catalogdb
+        omit_unused_structs: true

@@ -53,3 +53,64 @@ CREATE TABLE IF NOT EXISTS verification_send_limits (
     last_sent_ms BIGINT NOT NULL,
     INDEX idx_verification_last_sent (last_sent_ms)
 ) ENGINE = InnoDB;
+
+CREATE TABLE IF NOT EXISTS media_assets (
+    id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY COMMENT '片库条目 ID',
+    owner_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '所有者，对应登录用户',
+    title VARCHAR(200) NOT NULL COMMENT '片库显示标题',
+    description TEXT NOT NULL COMMENT '视频简介，可留空',
+    category VARCHAR(64) NOT NULL DEFAULT '' COMMENT '用户填写的分类',
+    cover_object_key VARCHAR(512) NOT NULL DEFAULT '' COMMENT '自定义封面对象键，空值使用默认封面',
+    created_at_ms BIGINT NOT NULL COMMENT '创建时间，UTC 毫秒',
+    tags VARCHAR(256) NOT NULL DEFAULT '' COMMENT '用户填写的搜索标签，以空格分隔',
+    publication_status VARCHAR(16) NOT NULL DEFAULT 'private' COMMENT 'private 私有、pending 待审、published 已发布、rejected 已退回、offline 已下架',
+    rights_source VARCHAR(500) NOT NULL DEFAULT '' COMMENT '投稿人提交的授权来源，供审核核对',
+    playback_blocked BOOLEAN NOT NULL DEFAULT FALSE COMMENT '运营下架时暂停签发，重新通过审核时解除',
+    revision BIGINT NOT NULL DEFAULT 1 COMMENT '管理操作并发校验版本，避免处理已变更的投稿',
+    deleted_at_ms BIGINT NULL COMMENT '删除时间，UTC 毫秒；空值表示仍在片库',
+    INDEX idx_media_publication (publication_status, deleted_at_ms, created_at_ms),
+    INDEX idx_media_owner (owner_id, created_at_ms, id),
+    FOREIGN KEY (owner_id) REFERENCES users(id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS media_versions (
+    id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY COMMENT '播放、上传和校验共用的文件版本 ID',
+    asset_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '所属视频条目',
+    object_key VARCHAR(512) NOT NULL UNIQUE COMMENT '私有桶中区分大小写的正式文件键',
+    status VARCHAR(16) NOT NULL COMMENT 'uploading、processing、ready 或 failed',
+    upload_id VARCHAR(512) NOT NULL DEFAULT '' COMMENT 'COS 分块会话 ID，完成后清空',
+    file_sha256 CHAR(64) CHARACTER SET ascii NOT NULL DEFAULT '' COMMENT '浏览器流式计算的原文件指纹，防止续传时选错文件',
+    expected_size_bytes BIGINT NOT NULL DEFAULT 0 COMMENT '创建上传时申报的字节数，预置文件为 0',
+    size_bytes BIGINT NOT NULL DEFAULT 0 COMMENT 'COS 确认的实际字节数',
+    duration_ms BIGINT NOT NULL DEFAULT 0 COMMENT '校验通过后的实际时长，毫秒',
+    error_code VARCHAR(48) NOT NULL DEFAULT '' COMMENT '不可播放的原因，供刷新后展示',
+    updated_at_ms BIGINT NOT NULL COMMENT '最近一次业务状态变化时间，UTC 毫秒',
+    INDEX idx_media_recovery (status, updated_at_ms),
+    FOREIGN KEY (asset_id) REFERENCES media_assets(id),
+    CHECK (status IN ('uploading', 'processing', 'ready', 'failed'))
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS media_user_grants (
+    asset_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '授权的视频',
+    user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '获得观看权的指定用户',
+    granted_at_ms BIGINT NOT NULL COMMENT '授权时间，UTC 毫秒',
+    PRIMARY KEY (asset_id, user_id),
+    FOREIGN KEY (asset_id) REFERENCES media_assets(id),
+    FOREIGN KEY (user_id) REFERENCES users(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS media_events (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY COMMENT '操作记录顺序',
+    asset_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '关联片目',
+    version_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '操作时对应的文件版本',
+    actor_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '实际执行该操作的用户',
+    action VARCHAR(16) NOT NULL COMMENT '发布、审核、分享或删除操作',
+    target_user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NULL COMMENT '授权或撤销时的接收用户',
+    note VARCHAR(500) NOT NULL DEFAULT '' COMMENT '投稿的授权来源或退回、下架的原因',
+    created_at_ms BIGINT NOT NULL COMMENT '操作时间，UTC 毫秒',
+    INDEX idx_media_history (asset_id,id),
+    FOREIGN KEY (asset_id) REFERENCES media_assets(id),
+    FOREIGN KEY (version_id) REFERENCES media_versions(id),
+    FOREIGN KEY (actor_id) REFERENCES users(id),
+    FOREIGN KEY (target_user_id) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
