@@ -69,12 +69,22 @@ func run(ctx context.Context, addr string) error {
 	} else {
 		slog.Warn("login unavailable until DB_USER is configured in .env")
 	}
+	media, err := mediaService(db)
+	if err != nil {
+		return err
+	}
+	if media != nil {
+		workerCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); media.RecoverChecks(workerCtx) }()
+		defer func() { cancel(); <-done }()
+	}
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", addr, err)
 	}
 	server := &http.Server{
-		Handler:           httpapi.NewRouter(accounts, sessions),
+		Handler:           httpapi.NewMediaRouter(accounts, sessions, media),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       time.Minute,
 	}

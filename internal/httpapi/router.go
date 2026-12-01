@@ -8,13 +8,18 @@ import (
 	"github.com/alexedwards/scs/v2"
 	"github.com/go-chi/chi/v5"
 	"syncroom/internal/auth"
+	"syncroom/internal/catalog"
 )
 
 // NewRouter registers the public HTTP endpoints.
 func NewRouter(accounts *auth.Accounts, sessions *scs.SessionManager) http.Handler {
+	return NewMediaRouter(accounts, sessions, nil)
+}
+
+func NewMediaRouter(accounts *auth.Accounts, sessions *scs.SessionManager, media *catalog.Service) http.Handler {
 	router := chi.NewRouter()
 	router.Get("/api/v1/health", health)
-	endpoints := accountEndpoints{accounts: accounts, sessions: sessions}
+	endpoints := accountEndpoints{accounts: accounts, sessions: sessions, media: media}
 	router.Route("/api/v1", endpoints.routes)
 	return router
 }

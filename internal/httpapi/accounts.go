@@ -19,9 +19,11 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/httprate"
 	"syncroom/internal/auth"
+	"syncroom/internal/catalog"
 )
 
 type accountEndpoints struct {
+	media    *catalog.Service
 	accounts *auth.Accounts
 	sessions *scs.SessionManager
 }
@@ -40,6 +42,7 @@ func (a accountEndpoints) routes(r chi.Router) {
 	if a.sessions != nil {
 		r.Use(serializeSession(a.sessions.Cookie.Name), a.sessions.LoadAndSave)
 	}
+	a.mediaRoutes(r)
 	r.Get("/me", a.me)
 	r.With(httprate.LimitByIP(120, time.Minute)).Get("/auth/csrf", a.csrf)
 	r.Group(func(writes chi.Router) {
@@ -118,12 +121,15 @@ func (a accountEndpoints) checkCSRF(next http.Handler) http.Handler {
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	return readBoundedJSON(w, r, dst, 8192)
+}
+func readBoundedJSON(w http.ResponseWriter, r *http.Request, dst any, limit int64) bool {
 	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if mediaType != "application/json" {
 		sendError(w, http.StatusUnsupportedMediaType, "请使用 JSON 请求")
 		return false
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(dst); err != nil || decoder.Decode(new(any)) != io.EOF {
 		sendError(w, http.StatusBadRequest, "请求格式无效")
@@ -180,26 +186,33 @@ func (a accountEndpoints) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a accountEndpoints) me(w http.ResponseWriter, r *http.Request) {
+	user, ok := a.identity(w, r)
+	if ok {
+		sendJSON(w, http.StatusOK, user)
+	}
+}
+
+func (a accountEndpoints) identity(w http.ResponseWriter, r *http.Request) (auth.Identity, bool) {
 	ctx := r.Context()
 	id := a.sessions.GetString(ctx, "user_id")
 	if id == "" {
 		sendError(w, http.StatusUnauthorized, "请先登录")
-		return
+		return auth.Identity{}, false
 	}
 	user, err := a.accounts.Current(ctx, id, a.sessions.GetInt64(ctx, "auth_version"))
 	if errors.Is(err, auth.ErrCredentials) {
 		if err := a.sessions.Destroy(ctx); err != nil {
 			SessionError(w, r, err)
-			return
+			return auth.Identity{}, false
 		}
 		sendError(w, http.StatusUnauthorized, "请重新登录")
-		return
+		return auth.Identity{}, false
 	}
 	if err != nil {
 		SessionError(w, r, err)
-		return
+		return auth.Identity{}, false
 	}
-	sendJSON(w, http.StatusOK, user)
+	return user, true
 }
 
 func (a accountEndpoints) logout(w http.ResponseWriter, r *http.Request) {
