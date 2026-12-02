@@ -1,0 +1,70 @@
+-- name: LockOwner :one
+SELECT id FROM users WHERE id=? AND status='active' FOR UPDATE;
+-- name: ActiveOwned :one
+SELECT COUNT(*) FROM rooms WHERE owner_id=? AND status='active';
+-- name: LockRoom :one
+SELECT * FROM rooms WHERE id=? FOR UPDATE;
+-- name: GetRoom :one
+SELECT * FROM rooms WHERE id=?;
+-- name: MemberState :one
+SELECT status FROM room_members WHERE room_id=? AND user_id=?;
+-- name: Members :many
+SELECT m.user_id,u.nickname FROM room_members m JOIN users u ON u.id=m.user_id
+WHERE m.room_id=? AND m.status='active' ORDER BY m.joined_at_ms,m.user_id;
+-- name: MemberCount :one
+SELECT COUNT(*) FROM room_members WHERE room_id=? AND status='active';
+-- name: NewMember :exec
+INSERT INTO room_members(room_id,user_id,status,joined_at_ms,status_changed_at_ms) VALUES (?,?,'active',?,?)
+ON DUPLICATE KEY UPDATE status='active',joined_at_ms=VALUES(joined_at_ms),status_changed_at_ms=VALUES(status_changed_at_ms);
+-- name: NewRoom :exec
+INSERT INTO rooms(id,creator_id,owner_id,media_version_id,name,description,capacity,join_policy,status,settings_version,last_seq,created_at_ms,updated_at_ms)
+VALUES (?,?,?,?,?,?,?,?,'active',1,1,?,?);
+-- name: UpdateSettings :exec
+UPDATE rooms SET name=?,description=?,capacity=?,join_policy=?,settings_version=settings_version+1 WHERE id=?;
+-- name: EndRoom :exec
+UPDATE rooms SET status='ended',ended_by_user_id=?,ended_at_ms=? WHERE id=?;
+-- name: AdvanceRoom :exec
+UPDATE rooms SET last_seq=?,updated_at_ms=? WHERE id=?;
+-- name: MyRooms :many
+SELECT r.id,r.name,r.status,r.owner_id,r.creator_id,r.updated_at_ms,r.ended_at_ms,
+ (SELECT COUNT(*) FROM room_members m WHERE m.room_id=r.id AND m.status='active') AS member_count
+FROM rooms r JOIN room_members me ON r.id=me.room_id AND me.user_id=sqlc.arg(viewer) AND me.status='active'
+WHERE ((sqlc.arg(scope)='created' AND r.creator_id=sqlc.arg(viewer)) OR (sqlc.arg(scope)='joined' AND r.creator_id<>sqlc.arg(viewer)))
+AND (r.updated_at_ms < sqlc.arg(before_ms) OR (r.updated_at_ms=sqlc.arg(before_ms) AND r.id<sqlc.arg(before_id)))
+ORDER BY r.updated_at_ms DESC,r.id DESC LIMIT 31;
+-- name: Watchable :one
+SELECT a.title,v.object_key,a.id AS asset_id,a.owner_id,a.revision,a.publication_status,
+       COALESCE(rg.room_id,'') AS granted_room FROM media_versions v JOIN media_assets a ON a.id=v.asset_id
+LEFT JOIN media_user_grants ug ON ug.asset_id=a.id AND ug.user_id=sqlc.arg(viewer)
+LEFT JOIN media_room_grants rg ON rg.asset_id=a.id AND rg.room_id=sqlc.arg(room_id)
+WHERE v.id=sqlc.arg(version_id) AND v.status='ready' AND a.deleted_at_ms IS NULL AND a.playback_blocked=0
+AND (a.publication_status='published' OR a.owner_id=sqlc.arg(viewer)
+ OR ug.user_id IS NOT NULL OR rg.room_id IS NOT NULL);
+-- name: LockAssetForVersion :one
+SELECT a.id FROM media_assets a JOIN media_versions v ON v.asset_id=a.id WHERE v.id=? FOR SHARE;
+-- name: InviteByHash :one
+SELECT * FROM room_invites WHERE token_hash=?;
+-- name: CurrentInvite :one
+SELECT * FROM room_invites WHERE room_id=? ORDER BY created_at_ms DESC,invite_id DESC LIMIT 1;
+-- name: NewInvite :exec
+INSERT INTO room_invites(invite_id,room_id,created_by_user_id,token_hash,key_version,created_at_ms,expires_at_ms,max_uses) VALUES (?,?,?,?,1,?,?,?);
+-- name: UseInvite :exec
+UPDATE room_invites SET used_count=used_count+1 WHERE invite_id=?;
+-- name: RevokeInvite :exec
+UPDATE room_invites SET revoked_at_ms=? WHERE invite_id=?;
+-- name: WriteEvent :exec
+INSERT INTO room_events(room_id,seq,event_type,actor_id,payload,created_at_ms) VALUES (?,?,?,?,?,?);
+
+-- name: EventsAfter :many
+SELECT seq,event_type,payload FROM room_events WHERE room_id=? AND seq>sqlc.arg(after_seq) AND seq<=sqlc.arg(through_seq) ORDER BY seq LIMIT 128;
+
+-- name: RoomsUsingAsset :many
+SELECT r.id FROM rooms r JOIN media_versions v ON v.id=r.media_version_id WHERE v.asset_id=? AND r.status='active';
+-- name: CreationReceipt :one
+SELECT * FROM room_create_receipts WHERE actor_id=? AND command_id=?;
+-- name: SaveCreation :exec
+INSERT INTO room_create_receipts(actor_id,command_id,request_hash,room_id,seq,settings_version,created_at_ms) VALUES (?,?,?,?,1,1,?);
+-- name: Receipt :one
+SELECT request_hash,result FROM command_receipts WHERE room_id=? AND actor_id=? AND command_id=?;
+-- name: SaveReceipt :exec
+INSERT INTO command_receipts(room_id,actor_id,command_id,command_type,request_hash,seq,result,created_at_ms) VALUES (?,?,?,?,?,?,?,?);

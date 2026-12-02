@@ -99,6 +99,114 @@ CREATE TABLE IF NOT EXISTS media_user_grants (
     FOREIGN KEY (user_id) REFERENCES users(id)
 ) ENGINE=InnoDB;
 
+
+
+CREATE TABLE IF NOT EXISTS rooms (
+    id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
+    creator_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    owner_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    media_version_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    name VARCHAR(100) NOT NULL,
+    description VARCHAR(500) NOT NULL,
+    capacity INT NOT NULL CHECK (capacity >= 1),
+    join_policy VARCHAR(16) NOT NULL CHECK (join_policy IN ('invite_only','paused')),
+    status VARCHAR(16) NOT NULL CHECK (status IN ('active','ended')),
+    settings_version BIGINT NOT NULL,
+    last_seq BIGINT NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
+    ended_at_ms BIGINT NULL,
+    ended_by_user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NULL,
+    CHECK ((status='active' AND ended_at_ms IS NULL AND ended_by_user_id IS NULL) OR (status='ended' AND ended_at_ms IS NOT NULL AND ended_by_user_id IS NOT NULL AND ended_at_ms>=created_at_ms)),
+    CHECK (settings_version>=1 AND last_seq>=1),
+    INDEX idx_rooms_quota (owner_id,status,id),
+    INDEX idx_rooms_creator (creator_id,updated_at_ms,id),
+    FOREIGN KEY (creator_id) REFERENCES users(id),
+    FOREIGN KEY (owner_id) REFERENCES users(id),
+    FOREIGN KEY (ended_by_user_id) REFERENCES users(id),
+    FOREIGN KEY (media_version_id) REFERENCES media_versions(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS room_members (
+    room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    status VARCHAR(16) NOT NULL,
+    joined_at_ms BIGINT NOT NULL,
+    status_changed_at_ms BIGINT NOT NULL,
+    CHECK (status IN ('active','left','removed','banned')),
+    PRIMARY KEY (room_id,user_id),
+    INDEX idx_member_rooms (user_id,status,room_id),
+    FOREIGN KEY (room_id) REFERENCES rooms(id),
+    FOREIGN KEY (user_id) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS room_invites (
+    invite_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
+    room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    created_by_user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    token_hash BINARY(32) NOT NULL UNIQUE,
+    key_version INT NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    expires_at_ms BIGINT NOT NULL,
+    max_uses INT NULL,
+    used_count INT NOT NULL DEFAULT 0,
+    revoked_at_ms BIGINT NULL,
+    FOREIGN KEY (room_id) REFERENCES rooms(id),
+    FOREIGN KEY (created_by_user_id) REFERENCES users(id),
+    CHECK (max_uses IS NULL OR (max_uses >= 1 AND used_count <= max_uses)),
+    CHECK (used_count>=0 AND expires_at_ms>created_at_ms)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS media_room_grants (
+    asset_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    granted_by_user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    granted_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (asset_id,room_id),
+    FOREIGN KEY (asset_id) REFERENCES media_assets(id),
+    FOREIGN KEY (room_id) REFERENCES rooms(id),
+    FOREIGN KEY (granted_by_user_id) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS room_events (
+    room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    seq BIGINT NOT NULL,
+    event_type VARCHAR(64) NOT NULL,
+    actor_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    payload JSON NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (room_id,seq),
+    FOREIGN KEY (room_id) REFERENCES rooms(id),
+    FOREIGN KEY (actor_id) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS command_receipts (
+    room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    actor_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    command_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    command_type VARCHAR(64) NOT NULL,
+    request_hash BINARY(32) NOT NULL,
+    seq BIGINT NOT NULL,
+    result JSON NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (room_id,actor_id,command_id),
+    FOREIGN KEY (room_id) REFERENCES rooms(id),
+    FOREIGN KEY (actor_id) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS room_create_receipts (
+    actor_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    command_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    request_hash BINARY(32) NOT NULL,
+    room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL UNIQUE,
+    seq BIGINT NOT NULL,
+    settings_version BIGINT NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (actor_id,command_id),
+    FOREIGN KEY (room_id) REFERENCES rooms(id),
+    FOREIGN KEY (actor_id) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
 CREATE TABLE IF NOT EXISTS media_events (
     id BIGINT AUTO_INCREMENT PRIMARY KEY COMMENT '操作记录顺序',
     asset_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '关联片目',
@@ -106,11 +214,13 @@ CREATE TABLE IF NOT EXISTS media_events (
     actor_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '实际执行该操作的用户',
     action VARCHAR(16) NOT NULL COMMENT '发布、审核、分享或删除操作',
     target_user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NULL COMMENT '授权或撤销时的接收用户',
+    target_room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NULL,
     note VARCHAR(500) NOT NULL DEFAULT '' COMMENT '投稿的授权来源或退回、下架的原因',
     created_at_ms BIGINT NOT NULL COMMENT '操作时间，UTC 毫秒',
     INDEX idx_media_history (asset_id,id),
     FOREIGN KEY (asset_id) REFERENCES media_assets(id),
     FOREIGN KEY (version_id) REFERENCES media_versions(id),
     FOREIGN KEY (actor_id) REFERENCES users(id),
-    FOREIGN KEY (target_user_id) REFERENCES users(id)
+    FOREIGN KEY (target_user_id) REFERENCES users(id),
+    CONSTRAINT fk_media_event_room FOREIGN KEY (target_room_id) REFERENCES rooms(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

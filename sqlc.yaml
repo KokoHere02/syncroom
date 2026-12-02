@@ -16,3 +16,11 @@ sql:
         package: catalogdb
         out: internal/catalog/catalogdb
         omit_unused_structs: true
+  - engine: mysql
+    schema: sql/init.sql
+    queries: db/room
+    gen:
+      go:
+        package: roomdb
+        out: internal/room/roomdb
+        omit_unused_structs: true
