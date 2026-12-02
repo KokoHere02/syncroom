@@ -195,7 +195,13 @@ func (a accountEndpoints) mediaRoutes(r chi.Router) {
 			return err
 		}))
 		r.Post("/media/{id}/playback-url", a.mediaAction(func(w http.ResponseWriter, r *http.Request, u auth.Identity) error {
-			link, err := a.media.ReadMedia(r.Context(), viewer(u), chi.URLParam(r, "id"), false, r.URL.Query().Get("review") == "1")
+			var link string
+			var err error
+			if roomID := r.URL.Query().Get("room_id"); roomID != "" {
+				link, err = a.media.RoomPlayback(r.Context(), u.ID, roomID, chi.URLParam(r, "id"))
+			} else {
+				link, err = a.media.ReadMedia(r.Context(), viewer(u), chi.URLParam(r, "id"), false, r.URL.Query().Get("review") == "1")
+			}
 			if err == nil {
 				sendJSON(w, 200, map[string]any{"url": link, "expires_at_ms": time.Now().Add(storage.URLTTL).UnixMilli()})
 			}

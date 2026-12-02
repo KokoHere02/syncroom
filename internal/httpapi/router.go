@@ -9,6 +9,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"syncroom/internal/auth"
 	"syncroom/internal/catalog"
+	"syncroom/internal/room"
 )
 
 // NewRouter registers the public HTTP endpoints.
@@ -17,9 +18,13 @@ func NewRouter(accounts *auth.Accounts, sessions *scs.SessionManager) http.Handl
 }
 
 func NewMediaRouter(accounts *auth.Accounts, sessions *scs.SessionManager, media *catalog.Service) http.Handler {
+	return NewRoomRouter(accounts, sessions, media, nil)
+}
+func NewRoomRouter(accounts *auth.Accounts, sessions *scs.SessionManager, media *catalog.Service, rooms *room.Service) http.Handler {
 	router := chi.NewRouter()
 	router.Get("/api/v1/health", health)
-	endpoints := accountEndpoints{accounts: accounts, sessions: sessions, media: media}
+	endpoints := accountEndpoints{accounts: accounts, sessions: sessions, media: media, rooms: rooms}
+	router.Get("/ws/rooms/{id}", endpoints.roomSocket)
 	router.Route("/api/v1", endpoints.routes)
 	return router
 }

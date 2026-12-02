@@ -20,9 +20,11 @@ import (
 	"github.com/go-chi/httprate"
 	"syncroom/internal/auth"
 	"syncroom/internal/catalog"
+	"syncroom/internal/room"
 )
 
 type accountEndpoints struct {
+	rooms    *room.Service
 	media    *catalog.Service
 	accounts *auth.Accounts
 	sessions *scs.SessionManager
@@ -43,6 +45,7 @@ func (a accountEndpoints) routes(r chi.Router) {
 		r.Use(serializeSession(a.sessions.Cookie.Name), a.sessions.LoadAndSave)
 	}
 	a.mediaRoutes(r)
+	a.roomRoutes(r)
 	r.Get("/me", a.me)
 	r.With(httprate.LimitByIP(120, time.Minute)).Get("/auth/csrf", a.csrf)
 	r.Group(func(writes chi.Router) {
@@ -159,6 +162,8 @@ func (a accountEndpoints) login(w http.ResponseWriter, r *http.Request) {
 		user, version, err = a.accounts.Login(r.Context(), input.Method, input.Identifier, input.Password)
 	}
 	switch {
+	case errors.Is(err, auth.ErrRegistrationRequired):
+		sendJSON(w, http.StatusConflict, map[string]string{"code": "REGISTRATION_REQUIRED", "message": "联系方式已验证，请设置昵称和密码完成注册。"})
 	case errors.Is(err, auth.ErrLinkPassword):
 		sendJSON(w, http.StatusConflict, map[string]string{"code": "CONTACT_PASSWORD_REQUIRED", "message": "首次验证此账号，请同时输入原密码"})
 	case errors.Is(err, auth.ErrCode):

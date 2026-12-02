@@ -19,6 +19,7 @@ import (
 
 	"syncroom/internal/auth"
 	"syncroom/internal/httpapi"
+	"syncroom/internal/room"
 )
 
 func main() {
@@ -79,12 +80,28 @@ func run(ctx context.Context, addr string) error {
 		go func() { defer close(done); media.RecoverChecks(workerCtx) }()
 		defer func() { cancel(); <-done }()
 	}
+	var rooms *room.Service
+	if db != nil {
+		limit := 3
+		if raw := os.Getenv("ROOM_OWNER_LIMIT"); raw != "" {
+			limit, err = strconv.Atoi(raw)
+			if err != nil || limit < 1 {
+				return errors.New("invalid ROOM_OWNER_LIMIT")
+			}
+		}
+		key, err := roomKey()
+		if err != nil {
+			return err
+		}
+		rooms = room.New(db, limit, key)
+	}
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", addr, err)
 	}
 	server := &http.Server{
-		Handler:           httpapi.NewMediaRouter(accounts, sessions, media),
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+		Handler:           httpapi.NewRoomRouter(accounts, sessions, media, rooms),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       time.Minute,
 	}

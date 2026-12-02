@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"github.com/go-chi/chi/v5"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"syncroom/internal/auth"
@@ -64,6 +65,13 @@ func (a accountEndpoints) libraryRoutes(r chi.Router) {
 		}
 		return err
 	}))
+	r.Get("/media/{id}/grant-room/{room}", a.mediaAction(func(w http.ResponseWriter, r *http.Request, u auth.Identity) error {
+		data, err := a.media.GrantTarget(r.Context(), u.ID, chi.URLParam(r, "id"), chi.URLParam(r, "room"))
+		if err == nil {
+			sendJSON(w, 200, data)
+		}
+		return err
+	}))
 	r.Group(func(r chi.Router) {
 		r.Use(a.checkCSRF)
 		r.Post("/media/{id}/recipient", a.mediaAction(func(w http.ResponseWriter, r *http.Request, u auth.Identity) error {
@@ -86,6 +94,11 @@ func (a accountEndpoints) libraryRoutes(r chi.Router) {
 			}
 			err := a.media.Apply(r.Context(), viewer(u), chi.URLParam(r, "id"), chi.URLParam(r, "action"), c)
 			if err == nil {
+				if a.rooms != nil {
+					if notifyErr := a.rooms.MediaChanged(r.Context(), chi.URLParam(r, "id")); notifyErr != nil {
+						slog.Warn("room capability refresh deferred")
+					}
+				}
 				w.WriteHeader(204)
 			}
 			return err

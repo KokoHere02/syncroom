@@ -1,0 +1,246 @@
+package httpapi
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strconv"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/gorilla/websocket"
+	"syncroom/internal/room"
+)
+
+func roomFault(err error) *room.Fault {
+	var fault *room.Fault
+	if errors.As(err, &fault) {
+		return fault
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return &room.Fault{Code: "NOT_FOUND", Message: "房间或邀请不可用", Status: 404}
+	}
+	slog.Error("room service failed", "error_type", fmt.Sprintf("%T", err))
+	return &room.Fault{Code: "ROOM_UNAVAILABLE", Message: "房间服务暂时不可用，请重试", Status: 503}
+}
+func roomResult(w http.ResponseWriter, value any, err error) {
+	if err != nil {
+		f := roomFault(err)
+		sendJSON(w, f.Status, map[string]string{"code": f.Code, "message": f.Message})
+		return
+	}
+	sendJSON(w, 200, value)
+}
+func (a accountEndpoints) roomRoutes(r chi.Router) {
+	type handler func(*http.Request, string, room.Command) (any, error)
+	handle := func(write, public bool, fn handler) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if a.rooms == nil {
+				sendError(w, 503, "房间服务尚未连接数据库")
+				return
+			}
+			actor := ""
+			if !public || a.sessions.GetString(r.Context(), "user_id") != "" {
+				user, ok := a.identity(w, r)
+				if !ok {
+					return
+				}
+				actor = user.ID
+			}
+			var cmd room.Command
+			if write && !readJSON(w, r, &cmd) {
+				return
+			}
+			value, err := fn(r, actor, cmd)
+			roomResult(w, value, err)
+		}
+	}
+	r.Get("/me/rooms", handle(false, false, func(r *http.Request, actor string, _ room.Command) (any, error) {
+		q := r.URL.Query()
+		return a.rooms.List(r.Context(), actor, q.Get("scope"), q.Get("cursor"))
+	}))
+	r.Get("/rooms/{id}/snapshot", handle(false, false, func(r *http.Request, actor string, _ room.Command) (any, error) {
+		return a.rooms.Snapshot(r.Context(), chi.URLParam(r, "id"), actor)
+	}))
+	r.Get("/rooms/{id}/invites", handle(false, false, func(r *http.Request, actor string, _ room.Command) (any, error) {
+		return a.rooms.Invites(r.Context(), chi.URLParam(r, "id"), actor)
+	}))
+	r.Get("/invites/{token}", handle(false, true, func(r *http.Request, actor string, _ room.Command) (any, error) {
+		return a.rooms.Preview(r.Context(), chi.URLParam(r, "token"), actor)
+	}))
+	w := r.With(a.checkCSRF)
+	w.Post("/rooms", handle(true, false, func(r *http.Request, actor string, c room.Command) (any, error) {
+		c.Type = "room.create"
+		return a.rooms.Create(r.Context(), actor, c)
+	}))
+	w.Post("/invites/{token}/accept", handle(true, false, func(r *http.Request, actor string, c room.Command) (any, error) {
+		return a.rooms.Accept(r.Context(), actor, chi.URLParam(r, "token"), c)
+	}))
+	w.Post("/rooms/{id}/invites", handle(true, false, func(r *http.Request, actor string, c room.Command) (any, error) {
+		c.Type = "invite.create"
+		return a.rooms.Apply(r.Context(), chi.URLParam(r, "id"), actor, c)
+	}))
+	w.Post("/rooms/{id}/invites/{invite}/revoke", handle(true, false, func(r *http.Request, actor string, c room.Command) (any, error) {
+		c.Type = "invite.revoke"
+		c.InviteID = chi.URLParam(r, "invite")
+		return a.rooms.Apply(r.Context(), chi.URLParam(r, "id"), actor, c)
+	}))
+	w.Post("/rooms/{id}/invites/{invite}/replace", handle(true, false, func(r *http.Request, actor string, c room.Command) (any, error) {
+		c.Type = "invite.replace"
+		c.InviteID = chi.URLParam(r, "invite")
+		return a.rooms.Apply(r.Context(), chi.URLParam(r, "id"), actor, c)
+	}))
+}
+
+func (a accountEndpoints) socketUser(ctx context.Context, token string) (string, error) {
+	session, err := a.sessions.Load(ctx, token)
+	if err != nil {
+		return "", err
+	}
+	id := a.sessions.GetString(session, "user_id")
+	if id == "" || !a.sessions.Deadline(session).After(time.Now()) {
+		return "", room.ErrDenied
+	}
+	u, err := a.accounts.Current(ctx, id, a.sessions.GetInt64(session, "auth_version"))
+	return u.ID, err
+}
+func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
+	if a.rooms == nil || a.sessions == nil {
+		sendError(w, 503, "房间服务暂不可用")
+		return
+	}
+	cookie, err := r.Cookie(a.sessions.Cookie.Name)
+	if err != nil {
+		sendError(w, 401, "请先登录")
+		return
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	actor, err := a.socketUser(ctx, cookie.Value)
+	if err != nil {
+		sendError(w, 401, "请重新登录")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	snap, err := a.rooms.Snapshot(ctx, id, actor)
+	if err != nil {
+		roomResult(w, nil, err)
+		return
+	}
+	if snap.Status == "ended" {
+		roomResult(w, nil, room.ErrClosed)
+		return
+	}
+	upgrader := websocket.Upgrader{HandshakeTimeout: 5 * time.Second, CheckOrigin: func(r *http.Request) bool {
+		origin, err := url.Parse(r.Header.Get("Origin"))
+		return err == nil && (origin.Scheme == "https" || origin.Scheme == "http") && origin.Host == r.Host
+	}}
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	updates, leave := a.rooms.Subscribe(id, actor)
+	defer leave()
+	type clientFrame struct {
+		room.Command
+		LastSeq int64 `json:"last_seq"`
+	}
+	incoming := make(chan clientFrame, 8)
+	done := make(chan struct{})
+	conn.SetReadLimit(8192)
+	conn.SetReadDeadline(time.Now().Add(45 * time.Second))
+	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(45 * time.Second)) })
+	go func() {
+		defer close(done)
+		for {
+			var c clientFrame
+			if conn.ReadJSON(&c) != nil {
+				return
+			}
+			select {
+			case incoming <- c:
+			case <-ctx.Done():
+				return
+			default:
+				return
+			}
+		}
+	}()
+	defer func() { cancel(); conn.Close(); <-done }()
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	write := func(v any) bool {
+		conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		return conn.WriteJSON(v) == nil
+	}
+	watermark, _ := strconv.ParseInt(r.URL.Query().Get("last_seq"), 10, 64)
+	refresh := func() bool {
+		user, err := a.socketUser(ctx, cookie.Value)
+		if err != nil || user != actor {
+			return false
+		}
+		s, err := a.rooms.Snapshot(ctx, id, actor)
+		if err != nil {
+			return false
+		}
+		events, err := a.rooms.Events(ctx, id, watermark, s.Seq)
+		if err != nil {
+			return false
+		}
+		for _, event := range events {
+			if !write(event) {
+				return false
+			}
+		}
+		watermark = s.Seq
+		return write(map[string]any{"type": "snapshot", "snapshot": s}) && s.Status == "active"
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-done:
+			return
+		case <-updates:
+			if !refresh() {
+				return
+			}
+		case <-ticker.C:
+			if conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)) != nil || !refresh() {
+				return
+			}
+		case c := <-incoming:
+			if c.Type == "room.seen" {
+				if c.LastSeq >= 0 && c.LastSeq < watermark {
+					watermark = c.LastSeq
+					if !refresh() {
+						return
+					}
+				}
+				continue
+			}
+			user, err := a.socketUser(ctx, cookie.Value)
+			if err != nil || user != actor {
+				return
+			}
+			var ack room.Ack
+			if c.Type != "room.settings.update" && c.Type != "room.end" {
+				err = room.ErrInput
+			} else {
+				ack, err = a.rooms.Apply(ctx, id, actor, c.Command)
+			}
+			if err != nil {
+				f := roomFault(err)
+				if !write(map[string]any{"type": "error", "command_id": c.ID, "code": f.Code, "message": f.Message}) {
+					return
+				}
+			} else if !write(ack) {
+				return
+			}
+		}
+	}
+}
