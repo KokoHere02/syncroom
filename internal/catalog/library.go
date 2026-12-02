@@ -215,6 +215,28 @@ func (s *Service) Apply(ctx context.Context, v Viewer, id, action string, c Comm
 			}
 			status = "offline"
 			blocked = true
+		case "grant_room", "revoke_room":
+			if action == "grant_room" && (blocked || status == "published" || a.Status != "ready") {
+				return ErrState
+			}
+			now := time.Now().UnixMilli()
+			var n int64
+			var err error
+			if action == "grant_room" {
+				n, err = q.GrantRoom(ctx, catalogdb.GrantRoomParams{Actor: v.ID, NowMs: now, RoomID: c.Target, AssetID: id})
+			} else {
+				n, err = q.RevokeRoom(ctx, catalogdb.RevokeRoomParams{RoomID: c.Target, AssetID: id})
+			}
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return ErrInput
+			}
+			if err = updateStatus(ctx, q, a, status, "", blocked); err != nil {
+				return err
+			}
+			return q.RecordRoomGrant(ctx, catalogdb.RecordRoomGrantParams{AssetID: id, VersionID: a.VersionID, ActorID: v.ID, Action: action, TargetRoomID: sql.NullString{String: c.Target, Valid: true}, CreatedAtMs: now})
 		case "grant":
 			if blocked || status == "published" || a.Status != "ready" {
 				return ErrState
@@ -249,6 +271,9 @@ func (s *Service) Apply(ctx context.Context, v Viewer, id, action string, c Comm
 			}
 			target = c.Target
 		case "delete":
+			if err := q.ClearRoomGrants(ctx, id); err != nil {
+				return err
+			}
 			if err := q.ClearGrants(ctx, id); err != nil {
 				return err
 			}
@@ -279,9 +304,10 @@ type Event struct {
 	At     int64  `json:"at_ms"`
 }
 type Management struct {
-	Grants   []Person `json:"grants"`
-	Events   []Event  `json:"events"`
-	Revision int64    `json:"revision"`
+	RoomGrants []RoomGrant `json:"room_grants"`
+	Grants     []Person    `json:"grants"`
+	Events     []Event     `json:"events"`
+	Revision   int64       `json:"revision"`
 }
 
 func (s *Service) Management(ctx context.Context, v Viewer, id string, review bool) (Management, error) {
@@ -294,6 +320,13 @@ func (s *Service) Management(ctx context.Context, v Viewer, id string, review bo
 	}
 	result := Management{Grants: []Person{}, Events: []Event{}, Revision: row.Revision}
 	if row.OwnerID == v.ID {
+		rooms, err := s.q.AssetRooms(ctx, id)
+		if err != nil {
+			return result, err
+		}
+		for _, r := range rooms {
+			result.RoomGrants = append(result.RoomGrants, RoomGrant{r.ID, r.Name})
+		}
 		grants, err := s.q.AssetGrants(ctx, id)
 		if err != nil {
 			return result, err
