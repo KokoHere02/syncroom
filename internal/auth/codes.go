@@ -13,10 +13,11 @@ import (
 )
 
 var (
-	ErrCode         = errors.New("invalid or expired verification code")
-	ErrCooldown     = errors.New("verification requests limited")
-	ErrDelivery     = errors.New("verification channel unavailable")
-	ErrLinkPassword = errors.New("password required to verify existing contact")
+	ErrCode                 = errors.New("invalid or expired verification code")
+	ErrCooldown             = errors.New("verification requests limited")
+	ErrDelivery             = errors.New("verification channel unavailable")
+	ErrLinkPassword         = errors.New("password required to verify existing contact")
+	ErrRegistrationRequired = errors.New("verified contact requires registration")
 )
 
 type challenge struct {
@@ -89,6 +90,21 @@ func (a *Accounts) SendCode(ctx context.Context, method, identifier, purpose, se
 func (c *codes) verify(key, purpose, session, code string, consume bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.verifyLocked(key, purpose, session, code, consume)
+}
+
+// prepareRegistration keeps the original challenge expiry and browser binding.
+func (c *codes) prepareRegistration(key, session, code string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.verifyLocked(key, "login", session, code, false); err != nil {
+		return err
+	}
+	c.active[key].purpose = "register"
+	return ErrRegistrationRequired
+}
+
+func (c *codes) verifyLocked(key, purpose, session, code string, consume bool) error {
 	item := c.active[key]
 	if item == nil || !item.ready || time.Since(item.issued) >= 5*time.Minute || item.purpose != purpose || item.session != session || item.attempts >= 5 {
 		return ErrCode

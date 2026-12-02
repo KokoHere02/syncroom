@@ -129,7 +129,10 @@ func (a *Accounts) LoginWithCode(ctx context.Context, method, identifier, code, 
 		return Identity{}, 0, err
 	}
 	user, err := a.lookup(ctx, method, key)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, sql.ErrNoRows) {
+		return Identity{}, 0, a.codes.prepareRegistration(key.String, session, code)
+	}
+	if err != nil {
 		return Identity{}, 0, err
 	}
 	needsPassword := user.Status == "active" && user.VerifiedContact != key
