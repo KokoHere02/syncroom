@@ -1,0 +1,338 @@
+package room
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"syncroom/internal/room/roomdb"
+)
+
+type Fault struct {
+	Code    string
+	Message string
+	Status  int
+}
+
+func (f *Fault) Error() string { return f.Message }
+
+var (
+	ErrInput  = &Fault{"INVALID_INPUT", "请检查房间名称、人数及其他输入", 400}
+	ErrDenied = &Fault{"FORBIDDEN", "没有该房间的操作权限", 403}
+	ErrWatch  = &Fault{"MEDIA_FORBIDDEN", "片源不可观看，请联系片源所有者", 403}
+	ErrClosed = &Fault{"ROOM_CLOSED", "房间已结束", 409}
+	ErrReused = &Fault{"COMMAND_ID_REUSED", "请求标识已用于其他操作", 409}
+	ErrFull   = &Fault{"ROOM_FULL", "房间人数已满", 409}
+	ErrInvite = &Fault{"INVITE_INVALID", "邀请不存在或已撤销", 410}
+	ErrPaused = &Fault{"JOIN_PAUSED", "房主已暂停新成员加入", 409}
+)
+var uuidPattern = regexp.MustCompile("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+func newID() string {
+	var b [16]byte
+	rand.Read(b[:])
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+type Service struct {
+	db        *sql.DB
+	q         *roomdb.Queries
+	limit     int
+	live      *presence
+	inviteKey [32]byte
+}
+
+func New(db *sql.DB, limit int, key [32]byte) *Service {
+	return &Service{db: db, q: roomdb.New(db), limit: limit, live: newPresence(), inviteKey: key}
+}
+
+type Settings struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Capacity    int32  `json:"capacity"`
+	JoinPolicy  string `json:"join_policy"`
+}
+
+func (v Settings) valid() bool {
+	return v.Name != "" && utf8.RuneCountInString(v.Name) <= 100 && utf8.RuneCountInString(v.Description) <= 500 && v.Capacity >= 1 && (v.JoinPolicy == "invite_only" || v.JoinPolicy == "paused")
+}
+
+type Command struct {
+	Settings
+	Type            string `json:"type"`
+	ID              string `json:"command_id"`
+	MediaVersionID  string `json:"media_version_id,omitempty"`
+	ExpectedVersion int64  `json:"expected_settings_version,omitempty"`
+	ValidHours      int32  `json:"valid_hours,omitempty"`
+	MaxUses         *int32 `json:"max_uses,omitempty"`
+	InviteID        string `json:"invite_id,omitempty"`
+}
+type Ack struct {
+	Type            string `json:"type"`
+	ID              string `json:"command_id"`
+	RoomID          string `json:"room_id"`
+	Seq             int64  `json:"seq"`
+	SettingsVersion int64  `json:"settings_version"`
+	InviteID        string `json:"invite_id,omitempty"`
+}
+
+func digest(c Command) []byte {
+	data, _ := json.Marshal(c)
+	h := sha256.Sum256(data)
+	return h[:]
+}
+
+func (s *Service) Create(ctx context.Context, actor string, c Command) (Ack, error) {
+	c.Name = strings.TrimSpace(c.Name)
+	if !uuidPattern.MatchString(c.ID) || !uuidPattern.MatchString(c.MediaVersionID) || !c.Settings.valid() {
+		return Ack{}, ErrInput
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return Ack{}, err
+	}
+	defer tx.Rollback()
+	q := s.q.WithTx(tx)
+	if _, err = q.LockOwner(ctx, actor); err != nil {
+		return Ack{}, err
+	}
+	hash := digest(c)
+	old, err := q.CreationReceipt(ctx, roomdb.CreationReceiptParams{ActorID: actor, CommandID: c.ID})
+	if err == nil {
+		if !bytes.Equal(hash, old.RequestHash) {
+			return Ack{}, ErrReused
+		}
+		return Ack{Type: "ack", ID: c.ID, RoomID: old.RoomID, Seq: old.Seq, SettingsVersion: old.SettingsVersion}, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Ack{}, err
+	}
+	count, err := q.ActiveOwned(ctx, actor)
+	if err != nil {
+		return Ack{}, err
+	}
+	if count >= int64(s.limit) {
+		return Ack{}, &Fault{"ROOM_OWNER_LIMIT_REACHED", fmt.Sprintf("已有 %d 个进行中的房间，请结束其中一个再创建", s.limit), 409}
+	}
+	if err = checkWatch(ctx, q, actor, "", c.MediaVersionID); err != nil {
+		return Ack{}, err
+	}
+	id := newID()
+	now := time.Now().UnixMilli()
+	err = q.NewRoom(ctx, roomdb.NewRoomParams{ID: id, CreatorID: actor, OwnerID: actor, MediaVersionID: c.MediaVersionID, Name: c.Name, Description: c.Description, Capacity: c.Capacity, JoinPolicy: c.JoinPolicy, CreatedAtMs: now, UpdatedAtMs: now})
+	if err != nil {
+		return Ack{}, err
+	}
+	if err = join(ctx, q, id, actor, now); err != nil {
+		return Ack{}, err
+	}
+	if err = writeEvent(ctx, q, id, actor, "room.created", 1, now, map[string]string{"name": c.Name}); err != nil {
+		return Ack{}, err
+	}
+	if err = q.SaveCreation(ctx, roomdb.SaveCreationParams{ActorID: actor, CommandID: c.ID, RequestHash: hash, RoomID: id, CreatedAtMs: now}); err != nil {
+		return Ack{}, err
+	}
+	return Ack{Type: "ack", ID: c.ID, RoomID: id, Seq: 1, SettingsVersion: 1}, tx.Commit()
+}
+func checkWatch(ctx context.Context, q *roomdb.Queries, actor, id, version string) error {
+	_, err := q.LockAssetForVersion(ctx, version)
+	if err == nil {
+		_, err = q.Watchable(ctx, roomdb.WatchableParams{Viewer: actor, RoomID: id, VersionID: version})
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrWatch
+	}
+	return err
+}
+func join(ctx context.Context, q *roomdb.Queries, id, actor string, now int64) error {
+	return q.NewMember(ctx, roomdb.NewMemberParams{RoomID: id, UserID: actor, JoinedAtMs: now, StatusChangedAtMs: now})
+}
+func writeEvent(ctx context.Context, q *roomdb.Queries, id, actor, kind string, seq, now int64, payload any) error {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	return q.WriteEvent(ctx, roomdb.WriteEventParams{RoomID: id, ActorID: actor, EventType: kind, Seq: seq, CreatedAtMs: now, Payload: data})
+}
+
+func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, error) {
+	c.Name = strings.TrimSpace(c.Name)
+	if !uuidPattern.MatchString(id) || !uuidPattern.MatchString(c.ID) {
+		return Ack{}, ErrInput
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return Ack{}, err
+	}
+	defer tx.Rollback()
+	q := s.q.WithTx(tx)
+	if c.Type == "room.end" {
+		if _, err = q.LockOwner(ctx, actor); err != nil {
+			return Ack{}, err
+		}
+	}
+	r, err := q.LockRoom(ctx, id)
+	if err != nil {
+		return Ack{}, err
+	}
+	state, err := q.MemberState(ctx, roomdb.MemberStateParams{RoomID: id, UserID: actor})
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return Ack{}, err
+	}
+	if state == "banned" || (c.Type != "invite.accept" && (state != "active" || r.OwnerID != actor)) {
+		return Ack{}, ErrDenied
+	}
+	hash := digest(c)
+	receipt, err := q.Receipt(ctx, roomdb.ReceiptParams{RoomID: id, ActorID: actor, CommandID: c.ID})
+	if err == nil {
+		if !bytes.Equal(hash, receipt.RequestHash) {
+			return Ack{}, ErrReused
+		}
+		if state != "active" {
+			return Ack{}, ErrDenied
+		}
+		var ack Ack
+		err = json.Unmarshal(receipt.Result, &ack)
+		return ack, err
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Ack{}, err
+	}
+	if r.Status != "active" {
+		return Ack{}, ErrClosed
+	}
+	now := time.Now().UnixMilli()
+	ack := Ack{Type: "ack", ID: c.ID, RoomID: id, Seq: r.LastSeq, SettingsVersion: r.SettingsVersion}
+	event, payload, err := s.applyChange(ctx, q, r, state, actor, c, now, &ack)
+	if err != nil {
+		return Ack{}, err
+	}
+	if event != "" {
+		ack.Seq++
+		if err = q.AdvanceRoom(ctx, roomdb.AdvanceRoomParams{ID: id, LastSeq: ack.Seq, UpdatedAtMs: now}); err != nil {
+			return Ack{}, err
+		}
+		if err = writeEvent(ctx, q, id, actor, event, ack.Seq, now, payload); err != nil {
+			return Ack{}, err
+		}
+	}
+	data, err := json.Marshal(ack)
+	if err != nil {
+		return Ack{}, err
+	}
+	if err = q.SaveReceipt(ctx, roomdb.SaveReceiptParams{RoomID: id, ActorID: actor, CommandID: c.ID, CommandType: c.Type, RequestHash: hash, Seq: ack.Seq, Result: data, CreatedAtMs: now}); err != nil {
+		return Ack{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return Ack{}, err
+	}
+	if event != "" {
+		s.live.notify(id)
+	}
+	return ack, nil
+}
+func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.Room, state, actor string, c Command, now int64, ack *Ack) (string, any, error) {
+	switch c.Type {
+	case "room.settings.update":
+		if !c.Settings.valid() {
+			return "", nil, ErrInput
+		}
+		if c.ExpectedVersion != r.SettingsVersion {
+			return "", nil, &Fault{"SETTINGS_CONFLICT", "设置已更改，请核对最新设置后再保存", 409}
+		}
+		count, err := q.MemberCount(ctx, r.ID)
+		if err != nil {
+			return "", nil, err
+		}
+		if int64(c.Capacity) < count {
+			return "", nil, &Fault{"CAPACITY_TOO_SMALL", "人数上限不能低于当前成员数", 409}
+		}
+		if c.Name == r.Name && c.Description == r.Description && c.JoinPolicy == r.JoinPolicy && c.Capacity == r.Capacity {
+			return "", nil, nil
+		}
+		ack.SettingsVersion++
+		payload := struct {
+			Settings
+			Version int64 `json:"settings_version"`
+		}{c.Settings, ack.SettingsVersion}
+		return "room.settings.changed", payload, q.UpdateSettings(ctx, roomdb.UpdateSettingsParams{ID: r.ID, Name: c.Name, Description: c.Description, Capacity: c.Capacity, JoinPolicy: c.JoinPolicy})
+	case "room.end":
+		return "room.ended", map[string]int64{"ended_at_ms": now}, q.EndRoom(ctx, roomdb.EndRoomParams{ID: r.ID, EndedAtMs: sql.NullInt64{Int64: now, Valid: true}, EndedByUserID: sql.NullString{String: actor, Valid: true}})
+	case "invite.create", "invite.replace":
+		if r.JoinPolicy == "paused" {
+			return "", nil, ErrPaused
+		}
+		current, err := q.CurrentInvite(ctx, r.ID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", nil, err
+		}
+		if c.Type == "invite.replace" && (current.InviteID == "" || current.InviteID != c.InviteID) {
+			return "", nil, &Fault{"INVITE_CHANGED", "邀请已在其他设备更改，请刷新后再试", 409}
+		}
+		if err == nil {
+			if c.Type == "invite.create" && inviteAvailable(current, now) == nil && s.copyToken(current) != "" {
+				ack.InviteID = current.InviteID
+				return "", nil, nil
+			}
+			if !current.RevokedAtMs.Valid {
+				if err = q.RevokeInvite(ctx, roomdb.RevokeInviteParams{InviteID: current.InviteID, RevokedAtMs: sql.NullInt64{Int64: now, Valid: true}}); err != nil {
+					return "", nil, err
+				}
+			}
+			// Keep generation order even for simultaneous requests or a backward clock step.
+			now = max(now, current.CreatedAtMs+1)
+		}
+		ack.InviteID = newID()
+		return "room.invites.changed", nil, s.createInvite(ctx, q, r.ID, actor, ack.InviteID, c, now)
+	case "invite.revoke", "invite.accept":
+		inv, err := q.CurrentInvite(ctx, r.ID)
+		if err != nil {
+			return "", nil, err
+		}
+		if inv.InviteID != c.InviteID {
+			return "", nil, ErrInvite
+		}
+		if c.Type == "invite.revoke" {
+			if inv.RevokedAtMs.Valid {
+				return "", nil, nil
+			}
+			return "room.invites.changed", nil, q.RevokeInvite(ctx, roomdb.RevokeInviteParams{InviteID: inv.InviteID, RevokedAtMs: sql.NullInt64{Int64: now, Valid: true}})
+		}
+		if state == "active" {
+			return "", nil, nil
+		}
+		if err = inviteAvailable(inv, now); err != nil {
+			return "", nil, err
+		}
+		if r.JoinPolicy == "paused" {
+			return "", nil, ErrPaused
+		}
+		count, err := q.MemberCount(ctx, r.ID)
+		if err != nil {
+			return "", nil, err
+		}
+		if count >= int64(r.Capacity) {
+			return "", nil, ErrFull
+		}
+		if err = checkWatch(ctx, q, actor, r.ID, r.MediaVersionID); err != nil {
+			return "", nil, err
+		}
+		if err = join(ctx, q, r.ID, actor, now); err != nil {
+			return "", nil, err
+		}
+		return "member.joined", map[string]string{"user_id": actor}, q.UseInvite(ctx, inv.InviteID)
+	default:
+		return "", nil, ErrInput
+	}
+}
