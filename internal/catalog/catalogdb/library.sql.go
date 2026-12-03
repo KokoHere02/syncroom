@@ -101,7 +101,9 @@ WHERE a.deleted_at_ms IS NULL
   AND ((? = 1 AND a.publication_status IN ('pending','published','offline','rejected'))
        OR (? = 0 AND (
           (a.owner_id = ? AND (v.status = 'ready' OR ? = 1))
-          OR (v.status = 'ready' AND a.playback_blocked = 0 AND (a.publication_status = 'published' OR g.user_id IS NOT NULL)))))
+          OR (v.status = 'ready' AND a.playback_blocked = 0 AND (a.publication_status = 'published' OR g.user_id IS NOT NULL
+            OR EXISTS (SELECT 1 FROM media_room_grants rg JOIN rooms r ON r.id=rg.room_id
+                       WHERE rg.asset_id=a.id AND r.id=? AND r.owner_id=? AND r.status='active'))))))
   AND (? = 'all'
        OR (? = 'public' AND a.publication_status = 'published')
        OR (? = 'private' AND a.publication_status <> 'published')
@@ -120,6 +122,7 @@ type BrowseCatalogParams struct {
 	AssetFilter    string
 	VersionFilter  string
 	SingleItem     interface{}
+	PickerRoom     string
 	Scope          string
 	Keyword        string
 	CategoryFilter string
@@ -159,6 +162,8 @@ func (q *Queries) BrowseCatalog(ctx context.Context, arg BrowseCatalogParams) ([
 		arg.Moderation,
 		arg.Viewer,
 		arg.SingleItem,
+		arg.PickerRoom,
+		arg.Viewer,
 		arg.Scope,
 		arg.Scope,
 		arg.Scope,

@@ -13,7 +13,9 @@ WHERE a.deleted_at_ms IS NULL
   AND ((sqlc.arg(moderation) = 1 AND a.publication_status IN ('pending','published','offline','rejected'))
        OR (sqlc.arg(moderation) = 0 AND (
           (a.owner_id = sqlc.arg(viewer) AND (v.status = 'ready' OR sqlc.arg(single_item) = 1))
-          OR (v.status = 'ready' AND a.playback_blocked = 0 AND (a.publication_status = 'published' OR g.user_id IS NOT NULL)))))
+          OR (v.status = 'ready' AND a.playback_blocked = 0 AND (a.publication_status = 'published' OR g.user_id IS NOT NULL
+            OR EXISTS (SELECT 1 FROM media_room_grants rg JOIN rooms r ON r.id=rg.room_id
+                       WHERE rg.asset_id=a.id AND r.id=sqlc.arg(picker_room) AND r.owner_id=sqlc.arg(viewer) AND r.status='active'))))))
   AND (sqlc.arg(scope) = 'all'
        OR (sqlc.arg(scope) = 'public' AND a.publication_status = 'published')
        OR (sqlc.arg(scope) = 'private' AND a.publication_status <> 'published')

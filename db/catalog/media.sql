@@ -47,3 +47,9 @@ UPDATE media_versions SET status = 'uploading', updated_at_ms = ? WHERE id = ? A
 -- name: PendingChecks :many
 SELECT v.id, a.owner_id FROM media_versions v JOIN media_assets a ON a.id = v.asset_id
 WHERE a.deleted_at_ms IS NULL AND v.status = 'processing' AND v.updated_at_ms < ? ORDER BY v.updated_at_ms LIMIT 10;
+
+-- name: MissingDurations :many
+SELECT v.id,v.object_key FROM media_versions v JOIN media_assets a ON a.id=v.asset_id
+WHERE v.id>? AND v.status='ready' AND v.duration_ms=0 AND a.deleted_at_ms IS NULL ORDER BY v.id LIMIT 8;
+-- name: FillDuration :exec
+UPDATE media_versions SET duration_ms=? WHERE id=? AND duration_ms=0 AND status='ready';

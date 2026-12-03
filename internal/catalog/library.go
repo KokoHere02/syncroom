@@ -15,9 +15,9 @@ type Viewer struct{ ID, Role string }
 func (v Viewer) Moderator() bool { return v.Role == "admin" || v.Role == "operator" }
 
 type Filter struct {
-	Scope, Keyword, Category string
-	Page                     int
-	Review                   bool
+	Scope, Keyword, Category, PickerRoom string
+	Page                                 int
+	Review                               bool
 }
 type CatalogItem struct {
 	Video
@@ -52,7 +52,7 @@ func (s *Service) Browse(ctx context.Context, v Viewer, f Filter) (Page, error) 
 		return Page{}, ErrInput
 	}
 	rows, err := s.q.BrowseCatalog(ctx, catalogdb.BrowseCatalogParams{
-		Viewer: v.ID, Moderation: f.Review, SingleItem: false, Scope: f.Scope,
+		Viewer: v.ID, PickerRoom: f.PickerRoom, Moderation: f.Review, SingleItem: false, Scope: f.Scope,
 		Keyword: strings.TrimSpace(f.Keyword), CategoryFilter: strings.TrimSpace(f.Category),
 		Limit: pageSize + 1, Offset: int32((f.Page - 1) * pageSize),
 	})

@@ -430,11 +430,31 @@ func (s *Service) fail(ctx context.Context, id, code string, reason error) error
 func (s *Service) RecoverChecks(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
+	afterID := ""
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		}
+		versions, err := s.q.MissingDurations(ctx, afterID)
+		if err == nil {
+			for _, v := range versions {
+				if ctx.Err() != nil {
+					return
+				}
+				afterID = v.ID
+				duration, probeErr := s.store.Probe(ctx, v.ObjectKey)
+				if probeErr == nil && duration > 0 {
+					probeErr = s.q.FillDuration(ctx, catalogdb.FillDurationParams{DurationMs: duration, ID: v.ID})
+				}
+				if probeErr != nil && ctx.Err() == nil {
+					slog.Warn("duration verification pending", "version_id", v.ID)
+				}
+			}
+			if len(versions) < 8 {
+				afterID = ""
+			}
 		}
 		pending, err := s.q.PendingChecks(ctx, time.Now().Add(-3*time.Minute).UnixMilli())
 		if err != nil {

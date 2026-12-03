@@ -45,7 +45,7 @@ func (a accountEndpoints) libraryRoutes(r chi.Router) {
 				return catalog.ErrInput
 			}
 		}
-		result, err := a.media.Browse(r.Context(), viewer(u), catalog.Filter{Page: page, Scope: scope, Keyword: q.Get("q"), Category: q.Get("category"), Review: review})
+		result, err := a.media.Browse(r.Context(), viewer(u), catalog.Filter{PickerRoom: q.Get("room_id"), Page: page, Scope: scope, Keyword: q.Get("q"), Category: q.Get("category"), Review: review})
 		if err == nil {
 			sendJSON(w, 200, result)
 		}

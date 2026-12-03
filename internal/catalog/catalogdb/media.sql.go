@@ -91,6 +91,20 @@ func (q *Queries) EditAsset(ctx context.Context, arg EditAssetParams) error {
 	return err
 }
 
+const fillDuration = `-- name: FillDuration :exec
+UPDATE media_versions SET duration_ms=? WHERE id=? AND duration_ms=0 AND status='ready'
+`
+
+type FillDurationParams struct {
+	DurationMs int64
+	ID         string
+}
+
+func (q *Queries) FillDuration(ctx context.Context, arg FillDurationParams) error {
+	_, err := q.db.ExecContext(ctx, fillDuration, arg.DurationMs, arg.ID)
+	return err
+}
+
 const listVideos = `-- name: ListVideos :many
 SELECT a.id, a.title, a.description, a.category, a.cover_object_key, a.tags, a.publication_status, a.playback_blocked, a.revision,
        (SELECT COUNT(*) FROM media_user_grants g WHERE g.asset_id = a.id) AS grant_count,
@@ -154,6 +168,39 @@ func (q *Queries) ListVideos(ctx context.Context, arg ListVideosParams) ([]ListV
 			&i.ErrorCode,
 			&i.FileSha256,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const missingDurations = `-- name: MissingDurations :many
+SELECT v.id,v.object_key FROM media_versions v JOIN media_assets a ON a.id=v.asset_id
+WHERE v.id>? AND v.status='ready' AND v.duration_ms=0 AND a.deleted_at_ms IS NULL ORDER BY v.id LIMIT 8
+`
+
+type MissingDurationsRow struct {
+	ID        string
+	ObjectKey string
+}
+
+func (q *Queries) MissingDurations(ctx context.Context, id string) ([]MissingDurationsRow, error) {
+	rows, err := q.db.QueryContext(ctx, missingDurations, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []MissingDurationsRow
+	for rows.Next() {
+		var i MissingDurationsRow
+		if err := rows.Scan(&i.ID, &i.ObjectKey); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
