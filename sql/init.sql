@@ -111,6 +111,8 @@ CREATE TABLE IF NOT EXISTS rooms (
     capacity INT NOT NULL CHECK (capacity >= 1),
     join_policy VARCHAR(16) NOT NULL CHECK (join_policy IN ('invite_only','paused')),
     status VARCHAR(16) NOT NULL CHECK (status IN ('active','ended')),
+    invite_valid_hours INT NOT NULL DEFAULT 24 CHECK (invite_valid_hours BETWEEN 1 AND 720),
+    invite_max_uses INT NOT NULL DEFAULT 0 CHECK (invite_max_uses >= 0),
     settings_version BIGINT NOT NULL,
     last_seq BIGINT NOT NULL,
     created_at_ms BIGINT NOT NULL,
@@ -131,6 +133,7 @@ CREATE TABLE IF NOT EXISTS room_members (
     room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
     user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
     status VARCHAR(16) NOT NULL,
+    membership_version BIGINT NOT NULL DEFAULT 1,
     joined_at_ms BIGINT NOT NULL,
     status_changed_at_ms BIGINT NOT NULL,
     CHECK (status IN ('active','left','removed','banned')),
@@ -172,13 +175,41 @@ CREATE TABLE IF NOT EXISTS room_events (
     room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
     seq BIGINT NOT NULL,
     event_type VARCHAR(64) NOT NULL,
-    actor_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    actor_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NULL,
     payload JSON NOT NULL,
     created_at_ms BIGINT NOT NULL,
     PRIMARY KEY (room_id,seq),
     FOREIGN KEY (room_id) REFERENCES rooms(id),
     FOREIGN KEY (actor_id) REFERENCES users(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS member_capabilities (
+    room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    capability VARCHAR(16) NOT NULL CHECK (capability IN ('play_pause','seek','rate','annotate')),
+    granted_by CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    grant_seq BIGINT NOT NULL,
+    granted_at_ms BIGINT NOT NULL,
+    expires_at_ms BIGINT NULL,
+    PRIMARY KEY (room_id,user_id,capability),
+    INDEX idx_capability_expiry (expires_at_ms,room_id),
+    FOREIGN KEY (room_id,user_id) REFERENCES room_members(room_id,user_id),
+    FOREIGN KEY (granted_by) REFERENCES users(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS room_permission_changes (
+    room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    seq BIGINT NOT NULL,
+    target_user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    action VARCHAR(40) NOT NULL,
+    capability VARCHAR(16) NOT NULL DEFAULT '',
+    before_value JSON NOT NULL,
+    after_value JSON NOT NULL,
+    effective_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (room_id,seq),
+    FOREIGN KEY (room_id,seq) REFERENCES room_events(room_id,seq),
+    FOREIGN KEY (target_user_id) REFERENCES users(id)
+) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS command_receipts (
     room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,

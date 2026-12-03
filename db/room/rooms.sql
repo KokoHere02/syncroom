@@ -9,13 +9,13 @@ SELECT * FROM rooms WHERE id=?;
 -- name: MemberState :one
 SELECT status FROM room_members WHERE room_id=? AND user_id=?;
 -- name: Members :many
-SELECT m.user_id,u.nickname FROM room_members m JOIN users u ON u.id=m.user_id
+SELECT m.user_id,u.nickname,m.membership_version FROM room_members m JOIN users u ON u.id=m.user_id
 WHERE m.room_id=? AND m.status='active' ORDER BY m.joined_at_ms,m.user_id;
 -- name: MemberCount :one
 SELECT COUNT(*) FROM room_members WHERE room_id=? AND status='active';
 -- name: NewMember :exec
 INSERT INTO room_members(room_id,user_id,status,joined_at_ms,status_changed_at_ms) VALUES (?,?,'active',?,?)
-ON DUPLICATE KEY UPDATE status='active',joined_at_ms=VALUES(joined_at_ms),status_changed_at_ms=VALUES(status_changed_at_ms);
+ON DUPLICATE KEY UPDATE membership_version=membership_version+1,status='active',joined_at_ms=VALUES(joined_at_ms),status_changed_at_ms=VALUES(status_changed_at_ms);
 -- name: NewRoom :exec
 INSERT INTO rooms(id,creator_id,owner_id,media_version_id,name,description,capacity,join_policy,status,settings_version,last_seq,created_at_ms,updated_at_ms)
 VALUES (?,?,?,?,?,?,?,?,'active',1,1,?,?);
@@ -68,3 +68,6 @@ INSERT INTO room_create_receipts(actor_id,command_id,request_hash,room_id,seq,se
 SELECT request_hash,result FROM command_receipts WHERE room_id=? AND actor_id=? AND command_id=?;
 -- name: SaveReceipt :exec
 INSERT INTO command_receipts(room_id,actor_id,command_id,command_type,request_hash,seq,result,created_at_ms) VALUES (?,?,?,?,?,?,?,?);
+
+-- name: UpdateInviteRules :exec
+UPDATE rooms SET invite_valid_hours=?, invite_max_uses=? WHERE id=?;
