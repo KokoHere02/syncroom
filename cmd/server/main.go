@@ -94,6 +94,10 @@ func run(ctx context.Context, addr string) error {
 			return err
 		}
 		rooms = room.New(db, limit, key)
+		workerCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); rooms.RunExpiry(workerCtx) }()
+		defer func() { cancel(); <-done }()
 	}
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {

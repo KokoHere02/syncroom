@@ -66,6 +66,12 @@ func (a accountEndpoints) roomRoutes(r chi.Router) {
 	r.Get("/rooms/{id}/snapshot", handle(false, false, func(r *http.Request, actor string, _ room.Command) (any, error) {
 		return a.rooms.Snapshot(r.Context(), chi.URLParam(r, "id"), actor)
 	}))
+	r.Get("/rooms/{id}/permission-changes", handle(false, false, func(r *http.Request, actor string, _ room.Command) (any, error) {
+		return a.rooms.History(r.Context(), chi.URLParam(r, "id"), actor, r.URL.Query().Get("before"))
+	}))
+	r.Get("/rooms/{id}/commands/{command}", handle(false, false, func(r *http.Request, actor string, _ room.Command) (any, error) {
+		return a.rooms.ExitReceipt(r.Context(), chi.URLParam(r, "id"), actor, chi.URLParam(r, "command"))
+	}))
 	r.Get("/rooms/{id}/invites", handle(false, false, func(r *http.Request, actor string, _ room.Command) (any, error) {
 		return a.rooms.Invites(r.Context(), chi.URLParam(r, "id"), actor)
 	}))
@@ -79,6 +85,10 @@ func (a accountEndpoints) roomRoutes(r chi.Router) {
 	}))
 	w.Post("/invites/{token}/accept", handle(true, false, func(r *http.Request, actor string, c room.Command) (any, error) {
 		return a.rooms.Accept(r.Context(), actor, chi.URLParam(r, "token"), c)
+	}))
+	w.Post("/rooms/{id}/invite-rules", handle(true, false, func(r *http.Request, actor string, c room.Command) (any, error) {
+		c.Type = "invite.rules.update"
+		return a.rooms.Apply(r.Context(), chi.URLParam(r, "id"), actor, c)
 	}))
 	w.Post("/rooms/{id}/invites", handle(true, false, func(r *http.Request, actor string, c room.Command) (any, error) {
 		c.Type = "invite.create"
@@ -184,7 +194,14 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 			return false
 		}
 		s, err := a.rooms.Snapshot(ctx, id, actor)
+		if err == nil && s.Self.Version != snap.Self.Version {
+			err = room.ErrMembership
+		}
 		if err != nil {
+			var fault *room.Fault
+			if errors.As(err, &fault) {
+				write(map[string]string{"type": "membership.ended", "message": fault.Message})
+			}
 			return false
 		}
 		events, err := a.rooms.Events(ctx, id, watermark, s.Seq)
@@ -228,7 +245,8 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			var ack room.Ack
-			if c.Type != "room.settings.update" && c.Type != "room.end" {
+			c.ConnectionVersion = snap.Self.Version
+			if !room.SocketCommand(c.Type) {
 				err = room.ErrInput
 			} else {
 				ack, err = a.rooms.Apply(ctx, id, actor, c.Command)
