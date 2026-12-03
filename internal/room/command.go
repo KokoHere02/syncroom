@@ -70,21 +70,25 @@ func (v Settings) valid() bool {
 
 type Command struct {
 	Settings
-	Target            string `json:"target_user_id,omitempty"`
-	TargetVersion     int64  `json:"target_membership_version,omitempty"`
-	Capability        string `json:"capability,omitempty"`
-	ExpectedGrant     int64  `json:"expected_grant_seq,omitempty"`
-	Expires           *int64 `json:"expires_at_ms,omitempty"`
-	LeaveAfter        bool   `json:"leave_after_transfer,omitempty"`
-	Ban               bool   `json:"ban_rejoin,omitempty"`
-	ConnectionVersion int64  `json:"-"`
-	Type              string `json:"type"`
-	ID                string `json:"command_id"`
-	MediaVersionID    string `json:"media_version_id,omitempty"`
-	ExpectedVersion   int64  `json:"expected_settings_version,omitempty"`
-	ValidHours        *int32 `json:"valid_hours,omitempty"`
-	MaxUses           *int32 `json:"max_uses,omitempty"`
-	InviteID          string `json:"invite_id,omitempty"`
+	Target            string  `json:"target_user_id,omitempty"`
+	TargetVersion     int64   `json:"target_membership_version,omitempty"`
+	Capability        string  `json:"capability,omitempty"`
+	ExpectedGrant     int64   `json:"expected_grant_seq,omitempty"`
+	Expires           *int64  `json:"expires_at_ms,omitempty"`
+	LeaveAfter        bool    `json:"leave_after_transfer,omitempty"`
+	Ban               bool    `json:"ban_rejoin,omitempty"`
+	MediaEpoch        int64   `json:"media_epoch,omitempty"`
+	PositionMS        *int64  `json:"position_ms,omitempty"`
+	Rate              float64 `json:"rate,omitempty"`
+	ShareRoom         bool    `json:"share_room,omitempty"`
+	ConnectionVersion int64   `json:"-"`
+	Type              string  `json:"type"`
+	ID                string  `json:"command_id"`
+	MediaVersionID    string  `json:"media_version_id,omitempty"`
+	ExpectedVersion   int64   `json:"expected_settings_version,omitempty"`
+	ValidHours        *int32  `json:"valid_hours,omitempty"`
+	MaxUses           *int32  `json:"max_uses,omitempty"`
+	InviteID          string  `json:"invite_id,omitempty"`
 }
 type Ack struct {
 	Type            string `json:"type"`
@@ -211,7 +215,7 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 		if !bytes.Equal(hash, receipt.RequestHash) {
 			return Ack{}, ErrReused
 		}
-		if !exitCommand(c.Type) && (state != "active" || (c.Type != "invite.accept" && actor != r.OwnerID)) {
+		if !exitCommand(c.Type) && (state != "active" || (c.Type != "invite.accept" && playbackCapability(c.Type) == "" && actor != r.OwnerID)) {
 			return Ack{}, ErrDenied
 		}
 		var ack Ack
@@ -221,7 +225,7 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Ack{}, err
 	}
-	if c.Type != "invite.accept" && (state != "active" || (c.Type != "member.leave" && actor != r.OwnerID)) {
+	if c.Type != "invite.accept" && (state != "active" || (c.Type != "member.leave" && playbackCapability(c.Type) == "" && actor != r.OwnerID)) {
 		return Ack{}, ErrDenied
 	}
 	if r.Status != "active" {
@@ -261,6 +265,12 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 	return ack, nil
 }
 func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.Room, state, actor string, c Command, now int64, ack *Ack) (string, any, error) {
+	if playbackCapability(c.Type) != "" {
+		return changePlayback(ctx, q, r, actor, c, now)
+	}
+	if c.Type == "room.media.change" {
+		return changeMedia(ctx, q, r, actor, c, now)
+	}
 	if isMemberCommand(c.Type) {
 		return "", nil, s.changeMember(ctx, q, r, actor, c, now, ack)
 	}
@@ -289,6 +299,18 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 		}{c.Settings, ack.SettingsVersion}
 		return "room.settings.changed", payload, q.UpdateSettings(ctx, roomdb.UpdateSettingsParams{ID: r.ID, Name: c.Name, Description: c.Description, Capacity: c.Capacity, JoinPolicy: c.JoinPolicy})
 	case "room.end":
+		if r.Playing {
+			duration, err := q.MediaDuration(ctx, r.MediaVersionID)
+			if err != nil {
+				return "", nil, err
+			}
+			p := timeline(r, duration)
+			p.PositionMS = p.position(now)
+			p.Playing = false
+			if err := p.save(ctx, q, r.ID, now); err != nil {
+				return "", nil, err
+			}
+		}
 		return "room.ended", map[string]int64{"ended_at_ms": now}, q.EndRoom(ctx, roomdb.EndRoomParams{ID: r.ID, EndedAtMs: sql.NullInt64{Int64: now, Valid: true}, EndedByUserID: sql.NullString{String: actor, Valid: true}})
 	case "invite.rules.update":
 		hours, uses := r.InviteValidHours, r.InviteMaxUses

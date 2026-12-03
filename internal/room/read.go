@@ -163,6 +163,8 @@ type InviteRules struct {
 	MaxUses    int32 `json:"max_uses"`
 }
 type Snapshot struct {
+	MediaEpoch  int64        `json:"media_epoch"`
+	Playback    *Playback    `json:"playback,omitempty"`
 	InviteRules *InviteRules `json:"invite_rules,omitempty"`
 	Access      string       `json:"media_access"`
 	Share       *ShareTarget `json:"share_target,omitempty"`
@@ -219,9 +221,14 @@ func (s *Service) Snapshot(ctx context.Context, id, actor string) (Snapshot, err
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return out, err
 	}
+	out.MediaEpoch = r.MediaEpoch
+	out.ServerTime = time.Now().UnixMilli()
 	out.Self.Watch = err == nil
 	out.Access = "unavailable"
 	if out.Self.Watch {
+		p := timeline(r, video.DurationMs)
+		p.finish(out.ServerTime)
+		out.Playback = &p
 		out.Title = video.Title
 		out.MediaVersionID = r.MediaVersionID
 		switch {
@@ -241,7 +248,6 @@ func (s *Service) Snapshot(ctx context.Context, id, actor string) (Snapshot, err
 	if owner {
 		out.Self.Role = "owner"
 	}
-	out.ServerTime = time.Now().UnixMilli()
 	out.Self.Version = membership.MembershipVersion
 	allGrants := map[string]grants{}
 	var records []roomdb.MemberCapability

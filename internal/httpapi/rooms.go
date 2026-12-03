@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -157,7 +158,9 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 	defer leave()
 	type clientFrame struct {
 		room.Command
-		LastSeq int64 `json:"last_seq"`
+		LastSeq    int64   `json:"last_seq"`
+		ClientMS   float64 `json:"client_ms"`
+		receivedMS int64
 	}
 	incoming := make(chan clientFrame, 8)
 	done := make(chan struct{})
@@ -171,6 +174,7 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 			if conn.ReadJSON(&c) != nil {
 				return
 			}
+			c.receivedMS = time.Now().UnixMilli()
 			select {
 			case incoming <- c:
 			case <-ctx.Done():
@@ -209,6 +213,16 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 			return false
 		}
 		for _, event := range events {
+			if event.Type == "playback.changed" || event.Type == "room.media.changed" {
+				// Historical media may have different visibility. Only expose the current anchor.
+				event.Payload = nil
+				if s.Playback != nil && event.Seq == s.Seq {
+					event.Payload, err = json.Marshal(s.Playback)
+					if err != nil {
+						return false
+					}
+				}
+			}
 			if !write(event) {
 				return false
 			}
@@ -231,6 +245,12 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case c := <-incoming:
+			if c.Type == "clock.ping" {
+				if !write(map[string]any{"type": "clock.pong", "client_ms": c.ClientMS, "received_ms": c.receivedMS, "sent_ms": time.Now().UnixMilli()}) {
+					return
+				}
+				continue
+			}
 			if c.Type == "room.seen" {
 				if c.LastSeq >= 0 && c.LastSeq < watermark {
 					watermark = c.LastSeq
