@@ -70,13 +70,21 @@ func (v Settings) valid() bool {
 
 type Command struct {
 	Settings
-	Type            string `json:"type"`
-	ID              string `json:"command_id"`
-	MediaVersionID  string `json:"media_version_id,omitempty"`
-	ExpectedVersion int64  `json:"expected_settings_version,omitempty"`
-	ValidHours      int32  `json:"valid_hours,omitempty"`
-	MaxUses         *int32 `json:"max_uses,omitempty"`
-	InviteID        string `json:"invite_id,omitempty"`
+	Target            string `json:"target_user_id,omitempty"`
+	TargetVersion     int64  `json:"target_membership_version,omitempty"`
+	Capability        string `json:"capability,omitempty"`
+	ExpectedGrant     int64  `json:"expected_grant_seq,omitempty"`
+	Expires           *int64 `json:"expires_at_ms,omitempty"`
+	LeaveAfter        bool   `json:"leave_after_transfer,omitempty"`
+	Ban               bool   `json:"ban_rejoin,omitempty"`
+	ConnectionVersion int64  `json:"-"`
+	Type              string `json:"type"`
+	ID                string `json:"command_id"`
+	MediaVersionID    string `json:"media_version_id,omitempty"`
+	ExpectedVersion   int64  `json:"expected_settings_version,omitempty"`
+	ValidHours        *int32 `json:"valid_hours,omitempty"`
+	MaxUses           *int32 `json:"max_uses,omitempty"`
+	InviteID          string `json:"invite_id,omitempty"`
 }
 type Ack struct {
 	Type            string `json:"type"`
@@ -163,7 +171,7 @@ func writeEvent(ctx context.Context, q *roomdb.Queries, id, actor, kind string, 
 	if err != nil {
 		return err
 	}
-	return q.WriteEvent(ctx, roomdb.WriteEventParams{RoomID: id, ActorID: actor, EventType: kind, Seq: seq, CreatedAtMs: now, Payload: data})
+	return q.WriteEvent(ctx, roomdb.WriteEventParams{RoomID: id, ActorID: sql.NullString{String: actor, Valid: actor != ""}, EventType: kind, Seq: seq, CreatedAtMs: now, Payload: data})
 }
 
 func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, error) {
@@ -177,8 +185,8 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 	}
 	defer tx.Rollback()
 	q := s.q.WithTx(tx)
-	if c.Type == "room.end" {
-		if _, err = q.LockOwner(ctx, actor); err != nil {
+	if c.Type == "room.owner.transfer" || c.Type == "room.end" {
+		if err = lockOwners(ctx, q, actor, c); err != nil {
 			return Ack{}, err
 		}
 	}
@@ -186,12 +194,16 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 	if err != nil {
 		return Ack{}, err
 	}
-	state, err := q.MemberState(ctx, roomdb.MemberStateParams{RoomID: id, UserID: actor})
+	membership, err := q.Membership(ctx, roomdb.MembershipParams{RoomID: id, UserID: actor})
+	state := membership.Status
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Ack{}, err
 	}
-	if state == "banned" || (c.Type != "invite.accept" && (state != "active" || r.OwnerID != actor)) {
-		return Ack{}, ErrDenied
+	if c.ConnectionVersion != 0 && c.ConnectionVersion != membership.MembershipVersion {
+		return Ack{}, ErrMembership
+	}
+	if state == "banned" {
+		return Ack{}, ErrBanned
 	}
 	hash := digest(c)
 	receipt, err := q.Receipt(ctx, roomdb.ReceiptParams{RoomID: id, ActorID: actor, CommandID: c.ID})
@@ -199,7 +211,7 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 		if !bytes.Equal(hash, receipt.RequestHash) {
 			return Ack{}, ErrReused
 		}
-		if state != "active" {
+		if !exitCommand(c.Type) && (state != "active" || (c.Type != "invite.accept" && actor != r.OwnerID)) {
 			return Ack{}, ErrDenied
 		}
 		var ack Ack
@@ -209,11 +221,17 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Ack{}, err
 	}
+	if c.Type != "invite.accept" && (state != "active" || (c.Type != "member.leave" && actor != r.OwnerID)) {
+		return Ack{}, ErrDenied
+	}
 	if r.Status != "active" {
 		return Ack{}, ErrClosed
 	}
 	now := time.Now().UnixMilli()
 	ack := Ack{Type: "ack", ID: c.ID, RoomID: id, Seq: r.LastSeq, SettingsVersion: r.SettingsVersion}
+	if err := settleExpiry(ctx, q, &ack, now); err != nil {
+		return Ack{}, err
+	}
 	event, payload, err := s.applyChange(ctx, q, r, state, actor, c, now, &ack)
 	if err != nil {
 		return Ack{}, err
@@ -237,12 +255,15 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 	if err = tx.Commit(); err != nil {
 		return Ack{}, err
 	}
-	if event != "" {
+	if ack.Seq != r.LastSeq {
 		s.live.notify(id)
 	}
 	return ack, nil
 }
 func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.Room, state, actor string, c Command, now int64, ack *Ack) (string, any, error) {
+	if isMemberCommand(c.Type) {
+		return "", nil, s.changeMember(ctx, q, r, actor, c, now, ack)
+	}
 	switch c.Type {
 	case "room.settings.update":
 		if !c.Settings.valid() {
@@ -269,6 +290,24 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 		return "room.settings.changed", payload, q.UpdateSettings(ctx, roomdb.UpdateSettingsParams{ID: r.ID, Name: c.Name, Description: c.Description, Capacity: c.Capacity, JoinPolicy: c.JoinPolicy})
 	case "room.end":
 		return "room.ended", map[string]int64{"ended_at_ms": now}, q.EndRoom(ctx, roomdb.EndRoomParams{ID: r.ID, EndedAtMs: sql.NullInt64{Int64: now, Valid: true}, EndedByUserID: sql.NullString{String: actor, Valid: true}})
+	case "invite.rules.update":
+		hours, uses := r.InviteValidHours, r.InviteMaxUses
+		if c.ValidHours == nil && c.MaxUses == nil {
+			return "", nil, ErrInput
+		}
+		if c.ValidHours != nil {
+			hours = *c.ValidHours
+		}
+		if c.MaxUses != nil {
+			uses = *c.MaxUses
+		}
+		if hours < 1 || hours > 720 || uses < 0 {
+			return "", nil, ErrInput
+		}
+		if hours == r.InviteValidHours && uses == r.InviteMaxUses {
+			return "", nil, nil
+		}
+		return "room.invite_rules.changed", nil, q.UpdateInviteRules(ctx, roomdb.UpdateInviteRulesParams{ID: r.ID, InviteValidHours: hours, InviteMaxUses: uses})
 	case "invite.create", "invite.replace":
 		if r.JoinPolicy == "paused" {
 			return "", nil, ErrPaused
@@ -292,6 +331,12 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 			}
 			// Keep generation order even for simultaneous requests or a backward clock step.
 			now = max(now, current.CreatedAtMs+1)
+		}
+		if c.ValidHours == nil {
+			c.ValidHours = &r.InviteValidHours
+		}
+		if c.MaxUses == nil && r.InviteMaxUses > 0 {
+			c.MaxUses = &r.InviteMaxUses
 		}
 		ack.InviteID = newID()
 		return "room.invites.changed", nil, s.createInvite(ctx, q, r.ID, actor, ack.InviteID, c, now)

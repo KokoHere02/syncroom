@@ -8,22 +8,34 @@ import (
 	"database/sql"
 )
 
+type MemberCapability struct {
+	RoomID      string
+	UserID      string
+	Capability  string
+	GrantedBy   string
+	GrantSeq    int64
+	GrantedAtMs int64
+	ExpiresAtMs sql.NullInt64
+}
+
 type Room struct {
-	ID              string
-	CreatorID       string
-	OwnerID         string
-	MediaVersionID  string
-	Name            string
-	Description     string
-	Capacity        int32
-	JoinPolicy      string
-	Status          string
-	SettingsVersion int64
-	LastSeq         int64
-	CreatedAtMs     int64
-	UpdatedAtMs     int64
-	EndedAtMs       sql.NullInt64
-	EndedByUserID   sql.NullString
+	ID               string
+	CreatorID        string
+	OwnerID          string
+	MediaVersionID   string
+	Name             string
+	Description      string
+	Capacity         int32
+	JoinPolicy       string
+	Status           string
+	InviteValidHours int32
+	InviteMaxUses    int32
+	SettingsVersion  int64
+	LastSeq          int64
+	CreatedAtMs      int64
+	UpdatedAtMs      int64
+	EndedAtMs        sql.NullInt64
+	EndedByUserID    sql.NullString
 }
 
 type RoomCreateReceipt struct {

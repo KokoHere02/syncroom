@@ -22,9 +22,9 @@ func tokenFor(key []byte, id string) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 func (s *Service) createInvite(ctx context.Context, q *roomdb.Queries, id, actor, inviteID string, c Command, now int64) error {
-	hours := c.ValidHours
-	if hours == 0 {
-		hours = 24
+	hours := int32(24)
+	if c.ValidHours != nil {
+		hours = *c.ValidHours
 	}
 	if hours < 1 || hours > 24*30 || (c.MaxUses != nil && *c.MaxUses < 1) {
 		return ErrInput
@@ -83,7 +83,7 @@ func (s *Service) Preview(ctx context.Context, token, actor string) (map[string]
 		return map[string]string{"room_id": r.ID, "name": r.Name}, nil
 	}
 	if state == "banned" {
-		return nil, ErrDenied
+		return nil, ErrBanned
 	}
 	if r.JoinPolicy == "paused" {
 		return nil, ErrPaused
@@ -152,13 +152,20 @@ func (s *Service) copyToken(i roomdb.RoomInvite) string {
 }
 
 type Member struct {
+	Version  int64  `json:"membership_version"`
+	Grants   grants `json:"grants,omitempty"`
 	ID       string `json:"user_id"`
 	Nickname string `json:"nickname"`
 	Presence string `json:"presence"`
 }
+type InviteRules struct {
+	ValidHours int32 `json:"valid_hours"`
+	MaxUses    int32 `json:"max_uses"`
+}
 type Snapshot struct {
-	Access string       `json:"media_access"`
-	Share  *ShareTarget `json:"share_target,omitempty"`
+	InviteRules *InviteRules `json:"invite_rules,omitempty"`
+	Access      string       `json:"media_access"`
+	Share       *ShareTarget `json:"share_target,omitempty"`
 	Settings
 	ID             string   `json:"id"`
 	OwnerID        string   `json:"owner_id"`
@@ -168,7 +175,11 @@ type Snapshot struct {
 	Title          string   `json:"title"`
 	MediaVersionID string   `json:"media_version_id,omitempty"`
 	Members        []Member `json:"members"`
+	Banned         []Member `json:"banned,omitempty"`
+	ServerTime     int64    `json:"server_time_ms"`
 	Self           struct {
+		Version int64           `json:"membership_version"`
+		Grants  grants          `json:"grants"`
 		Role    string          `json:"role"`
 		Watch   bool            `json:"can_watch"`
 		Control map[string]bool `json:"capabilities"`
@@ -189,9 +200,12 @@ func (s *Service) Snapshot(ctx context.Context, id, actor string) (Snapshot, err
 	}
 	defer tx.Rollback()
 	q := s.q.WithTx(tx)
-	state, err := q.MemberState(ctx, roomdb.MemberStateParams{RoomID: id, UserID: actor})
-	if errors.Is(err, sql.ErrNoRows) || err == nil && state != "active" {
+	membership, err := q.Membership(ctx, roomdb.MembershipParams{RoomID: id, UserID: actor})
+	if errors.Is(err, sql.ErrNoRows) {
 		return out, ErrDenied
+	}
+	if err == nil && membership.Status != "active" {
+		return out, inactiveMember(membership.Status)
 	}
 	if err != nil {
 		return out, err
@@ -227,8 +241,45 @@ func (s *Service) Snapshot(ctx context.Context, id, actor string) (Snapshot, err
 	if owner {
 		out.Self.Role = "owner"
 	}
-	allowed := owner && out.Self.Watch && r.Status == "active"
-	out.Self.Control = map[string]bool{"play_pause": allowed, "seek": allowed, "rate": allowed, "annotate": allowed}
+	out.ServerTime = time.Now().UnixMilli()
+	out.Self.Version = membership.MembershipVersion
+	allGrants := map[string]grants{}
+	var records []roomdb.MemberCapability
+	if owner {
+		records, err = q.RoomCapabilities(ctx, id)
+	} else {
+		records, err = q.UserCapabilities(ctx, roomdb.UserCapabilitiesParams{RoomID: id, UserID: actor})
+	}
+	if err != nil {
+		return out, err
+	}
+	for _, g := range records {
+		if g.ExpiresAtMs.Valid && g.ExpiresAtMs.Int64 <= out.ServerTime {
+			continue
+		}
+		if allGrants[g.UserID] == nil {
+			allGrants[g.UserID] = grants{}
+		}
+		allGrants[g.UserID][g.Capability] = Grant{g.GrantSeq, g.ExpiresAtMs.Int64}
+	}
+	out.Self.Grants = allGrants[actor]
+	if out.Self.Grants == nil {
+		out.Self.Grants = grants{}
+	}
+	out.Self.Control = map[string]bool{}
+	for _, key := range capabilityKeys {
+		out.Self.Control[key] = canControl(key, owner, r.Status == "active", out.Self.Watch, out.Self.Grants, out.ServerTime)
+	}
+	if owner && r.Status == "active" {
+		out.InviteRules = &InviteRules{ValidHours: r.InviteValidHours, MaxUses: r.InviteMaxUses}
+		banned, err := q.BannedMembers(ctx, id)
+		if err != nil {
+			return out, err
+		}
+		for _, m := range banned {
+			out.Banned = append(out.Banned, Member{ID: m.UserID, Nickname: m.Nickname, Version: m.MembershipVersion})
+		}
+	}
 	switch {
 	case r.Status == "ended":
 		out.Self.Reason = "房间已结束"
@@ -242,7 +293,11 @@ func (s *Service) Snapshot(ctx context.Context, id, actor string) (Snapshot, err
 		return out, err
 	}
 	for _, m := range members {
-		out.Members = append(out.Members, Member{m.UserID, m.Nickname, s.live.status(id, m.UserID)})
+		member := Member{ID: m.UserID, Nickname: m.Nickname, Presence: s.live.status(id, m.UserID), Version: m.MembershipVersion}
+		if owner {
+			member.Grants = allGrants[m.UserID]
+		}
+		out.Members = append(out.Members, member)
 	}
 	return out, tx.Commit()
 }

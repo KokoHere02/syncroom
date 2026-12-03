@@ -138,7 +138,7 @@ func (q *Queries) EventsAfter(ctx context.Context, arg EventsAfterParams) ([]Eve
 }
 
 const getRoom = `-- name: GetRoom :one
-SELECT id, creator_id, owner_id, media_version_id, name, description, capacity, join_policy, status, settings_version, last_seq, created_at_ms, updated_at_ms, ended_at_ms, ended_by_user_id FROM rooms WHERE id=?
+SELECT id, creator_id, owner_id, media_version_id, name, description, capacity, join_policy, status, invite_valid_hours, invite_max_uses, settings_version, last_seq, created_at_ms, updated_at_ms, ended_at_ms, ended_by_user_id FROM rooms WHERE id=?
 `
 
 func (q *Queries) GetRoom(ctx context.Context, id string) (Room, error) {
@@ -154,6 +154,8 @@ func (q *Queries) GetRoom(ctx context.Context, id string) (Room, error) {
 		&i.Capacity,
 		&i.JoinPolicy,
 		&i.Status,
+		&i.InviteValidHours,
+		&i.InviteMaxUses,
 		&i.SettingsVersion,
 		&i.LastSeq,
 		&i.CreatedAtMs,
@@ -207,7 +209,7 @@ func (q *Queries) LockOwner(ctx context.Context, id string) (string, error) {
 }
 
 const lockRoom = `-- name: LockRoom :one
-SELECT id, creator_id, owner_id, media_version_id, name, description, capacity, join_policy, status, settings_version, last_seq, created_at_ms, updated_at_ms, ended_at_ms, ended_by_user_id FROM rooms WHERE id=? FOR UPDATE
+SELECT id, creator_id, owner_id, media_version_id, name, description, capacity, join_policy, status, invite_valid_hours, invite_max_uses, settings_version, last_seq, created_at_ms, updated_at_ms, ended_at_ms, ended_by_user_id FROM rooms WHERE id=? FOR UPDATE
 `
 
 func (q *Queries) LockRoom(ctx context.Context, id string) (Room, error) {
@@ -223,6 +225,8 @@ func (q *Queries) LockRoom(ctx context.Context, id string) (Room, error) {
 		&i.Capacity,
 		&i.JoinPolicy,
 		&i.Status,
+		&i.InviteValidHours,
+		&i.InviteMaxUses,
 		&i.SettingsVersion,
 		&i.LastSeq,
 		&i.CreatedAtMs,
@@ -261,13 +265,14 @@ func (q *Queries) MemberState(ctx context.Context, arg MemberStateParams) (strin
 }
 
 const members = `-- name: Members :many
-SELECT m.user_id,u.nickname FROM room_members m JOIN users u ON u.id=m.user_id
+SELECT m.user_id,u.nickname,m.membership_version FROM room_members m JOIN users u ON u.id=m.user_id
 WHERE m.room_id=? AND m.status='active' ORDER BY m.joined_at_ms,m.user_id
 `
 
 type MembersRow struct {
-	UserID   string
-	Nickname string
+	UserID            string
+	Nickname          string
+	MembershipVersion int64
 }
 
 func (q *Queries) Members(ctx context.Context, roomID string) ([]MembersRow, error) {
@@ -279,7 +284,7 @@ func (q *Queries) Members(ctx context.Context, roomID string) ([]MembersRow, err
 	var items []MembersRow
 	for rows.Next() {
 		var i MembersRow
-		if err := rows.Scan(&i.UserID, &i.Nickname); err != nil {
+		if err := rows.Scan(&i.UserID, &i.Nickname, &i.MembershipVersion); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -390,7 +395,7 @@ func (q *Queries) NewInvite(ctx context.Context, arg NewInviteParams) error {
 
 const newMember = `-- name: NewMember :exec
 INSERT INTO room_members(room_id,user_id,status,joined_at_ms,status_changed_at_ms) VALUES (?,?,'active',?,?)
-ON DUPLICATE KEY UPDATE status='active',joined_at_ms=VALUES(joined_at_ms),status_changed_at_ms=VALUES(status_changed_at_ms)
+ON DUPLICATE KEY UPDATE membership_version=membership_version+1,status='active',joined_at_ms=VALUES(joined_at_ms),status_changed_at_ms=VALUES(status_changed_at_ms)
 `
 
 type NewMemberParams struct {
@@ -559,6 +564,21 @@ func (q *Queries) SaveReceipt(ctx context.Context, arg SaveReceiptParams) error 
 	return err
 }
 
+const updateInviteRules = `-- name: UpdateInviteRules :exec
+UPDATE rooms SET invite_valid_hours=?, invite_max_uses=? WHERE id=?
+`
+
+type UpdateInviteRulesParams struct {
+	InviteValidHours int32
+	InviteMaxUses    int32
+	ID               string
+}
+
+func (q *Queries) UpdateInviteRules(ctx context.Context, arg UpdateInviteRulesParams) error {
+	_, err := q.db.ExecContext(ctx, updateInviteRules, arg.InviteValidHours, arg.InviteMaxUses, arg.ID)
+	return err
+}
+
 const updateSettings = `-- name: UpdateSettings :exec
 UPDATE rooms SET name=?,description=?,capacity=?,join_policy=?,settings_version=settings_version+1 WHERE id=?
 `
@@ -645,7 +665,7 @@ type WriteEventParams struct {
 	RoomID      string
 	Seq         int64
 	EventType   string
-	ActorID     string
+	ActorID     sql.NullString
 	Payload     json.RawMessage
 	CreatedAtMs int64
 }
