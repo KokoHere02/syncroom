@@ -28,6 +28,12 @@ type Room struct {
 	Capacity         int32
 	JoinPolicy       string
 	Status           string
+	MediaEpoch       int64
+	PlaybackVersion  int64
+	Playing          bool
+	PositionMs       int64
+	AnchorServerMs   int64
+	PlaybackRate     float64
 	InviteValidHours int32
 	InviteMaxUses    int32
 	SettingsVersion  int64

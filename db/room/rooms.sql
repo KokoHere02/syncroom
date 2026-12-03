@@ -33,7 +33,7 @@ WHERE ((sqlc.arg(scope)='created' AND r.creator_id=sqlc.arg(viewer)) OR (sqlc.ar
 AND (r.updated_at_ms < sqlc.arg(before_ms) OR (r.updated_at_ms=sqlc.arg(before_ms) AND r.id<sqlc.arg(before_id)))
 ORDER BY r.updated_at_ms DESC,r.id DESC LIMIT 31;
 -- name: Watchable :one
-SELECT a.title,v.object_key,a.id AS asset_id,a.owner_id,a.revision,a.publication_status,
+SELECT a.title,v.duration_ms,v.object_key,a.id AS asset_id,a.owner_id,a.revision,a.publication_status,
        COALESCE(rg.room_id,'') AS granted_room FROM media_versions v JOIN media_assets a ON a.id=v.asset_id
 LEFT JOIN media_user_grants ug ON ug.asset_id=a.id AND ug.user_id=sqlc.arg(viewer)
 LEFT JOIN media_room_grants rg ON rg.asset_id=a.id AND rg.room_id=sqlc.arg(room_id)
@@ -71,3 +71,20 @@ INSERT INTO command_receipts(room_id,actor_id,command_id,command_type,request_ha
 
 -- name: UpdateInviteRules :exec
 UPDATE rooms SET invite_valid_hours=?, invite_max_uses=? WHERE id=?;
+
+-- name: SetPlayback :exec
+UPDATE rooms SET media_version_id=?,media_epoch=?,playing=?,position_ms=?,anchor_server_ms=?,playback_rate=?,playback_version=playback_version+1 WHERE id=?;
+-- name: MediaDuration :one
+SELECT duration_ms FROM media_versions WHERE id=?;
+-- name: MissingViewers :one
+SELECT COUNT(*) FROM room_members m WHERE m.room_id=sqlc.arg(room_id) AND m.status='active' AND m.user_id<>sqlc.arg(owner_id)
+AND NOT EXISTS(SELECT 1 FROM media_user_grants g WHERE g.user_id=m.user_id AND g.asset_id=sqlc.arg(asset_id));
+-- name: ShareNextAsset :exec
+INSERT INTO media_room_grants(asset_id,room_id,granted_by_user_id,granted_at_ms) VALUES (?,?,?,?);
+-- name: MarkAssetGrant :exec
+UPDATE media_assets SET revision=revision+1 WHERE id=?;
+-- name: AuditShare :exec
+INSERT INTO media_events(asset_id,version_id,actor_id,action,target_room_id,created_at_ms) VALUES (?,?,?,'grant_room',?,?);
+
+-- name: LockSwitchAsset :one
+SELECT a.id FROM media_assets a JOIN media_versions v ON v.asset_id=a.id WHERE v.id=? FOR UPDATE;

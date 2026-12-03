@@ -37,6 +37,29 @@ func (q *Queries) AdvanceRoom(ctx context.Context, arg AdvanceRoomParams) error 
 	return err
 }
 
+const auditShare = `-- name: AuditShare :exec
+INSERT INTO media_events(asset_id,version_id,actor_id,action,target_room_id,created_at_ms) VALUES (?,?,?,'grant_room',?,?)
+`
+
+type AuditShareParams struct {
+	AssetID      string
+	VersionID    string
+	ActorID      string
+	TargetRoomID sql.NullString
+	CreatedAtMs  int64
+}
+
+func (q *Queries) AuditShare(ctx context.Context, arg AuditShareParams) error {
+	_, err := q.db.ExecContext(ctx, auditShare,
+		arg.AssetID,
+		arg.VersionID,
+		arg.ActorID,
+		arg.TargetRoomID,
+		arg.CreatedAtMs,
+	)
+	return err
+}
+
 const creationReceipt = `-- name: CreationReceipt :one
 SELECT actor_id, command_id, request_hash, room_id, seq, settings_version, created_at_ms FROM room_create_receipts WHERE actor_id=? AND command_id=?
 `
@@ -138,7 +161,7 @@ func (q *Queries) EventsAfter(ctx context.Context, arg EventsAfterParams) ([]Eve
 }
 
 const getRoom = `-- name: GetRoom :one
-SELECT id, creator_id, owner_id, media_version_id, name, description, capacity, join_policy, status, invite_valid_hours, invite_max_uses, settings_version, last_seq, created_at_ms, updated_at_ms, ended_at_ms, ended_by_user_id FROM rooms WHERE id=?
+SELECT id, creator_id, owner_id, media_version_id, name, description, capacity, join_policy, status, media_epoch, playback_version, playing, position_ms, anchor_server_ms, playback_rate, invite_valid_hours, invite_max_uses, settings_version, last_seq, created_at_ms, updated_at_ms, ended_at_ms, ended_by_user_id FROM rooms WHERE id=?
 `
 
 func (q *Queries) GetRoom(ctx context.Context, id string) (Room, error) {
@@ -154,6 +177,12 @@ func (q *Queries) GetRoom(ctx context.Context, id string) (Room, error) {
 		&i.Capacity,
 		&i.JoinPolicy,
 		&i.Status,
+		&i.MediaEpoch,
+		&i.PlaybackVersion,
+		&i.Playing,
+		&i.PositionMs,
+		&i.AnchorServerMs,
+		&i.PlaybackRate,
 		&i.InviteValidHours,
 		&i.InviteMaxUses,
 		&i.SettingsVersion,
@@ -209,7 +238,7 @@ func (q *Queries) LockOwner(ctx context.Context, id string) (string, error) {
 }
 
 const lockRoom = `-- name: LockRoom :one
-SELECT id, creator_id, owner_id, media_version_id, name, description, capacity, join_policy, status, invite_valid_hours, invite_max_uses, settings_version, last_seq, created_at_ms, updated_at_ms, ended_at_ms, ended_by_user_id FROM rooms WHERE id=? FOR UPDATE
+SELECT id, creator_id, owner_id, media_version_id, name, description, capacity, join_policy, status, media_epoch, playback_version, playing, position_ms, anchor_server_ms, playback_rate, invite_valid_hours, invite_max_uses, settings_version, last_seq, created_at_ms, updated_at_ms, ended_at_ms, ended_by_user_id FROM rooms WHERE id=? FOR UPDATE
 `
 
 func (q *Queries) LockRoom(ctx context.Context, id string) (Room, error) {
@@ -225,6 +254,12 @@ func (q *Queries) LockRoom(ctx context.Context, id string) (Room, error) {
 		&i.Capacity,
 		&i.JoinPolicy,
 		&i.Status,
+		&i.MediaEpoch,
+		&i.PlaybackVersion,
+		&i.Playing,
+		&i.PositionMs,
+		&i.AnchorServerMs,
+		&i.PlaybackRate,
 		&i.InviteValidHours,
 		&i.InviteMaxUses,
 		&i.SettingsVersion,
@@ -235,6 +270,36 @@ func (q *Queries) LockRoom(ctx context.Context, id string) (Room, error) {
 		&i.EndedByUserID,
 	)
 	return i, err
+}
+
+const lockSwitchAsset = `-- name: LockSwitchAsset :one
+SELECT a.id FROM media_assets a JOIN media_versions v ON v.asset_id=a.id WHERE v.id=? FOR UPDATE
+`
+
+func (q *Queries) LockSwitchAsset(ctx context.Context, id string) (string, error) {
+	row := q.db.QueryRowContext(ctx, lockSwitchAsset, id)
+	err := row.Scan(&id)
+	return id, err
+}
+
+const markAssetGrant = `-- name: MarkAssetGrant :exec
+UPDATE media_assets SET revision=revision+1 WHERE id=?
+`
+
+func (q *Queries) MarkAssetGrant(ctx context.Context, id string) error {
+	_, err := q.db.ExecContext(ctx, markAssetGrant, id)
+	return err
+}
+
+const mediaDuration = `-- name: MediaDuration :one
+SELECT duration_ms FROM media_versions WHERE id=?
+`
+
+func (q *Queries) MediaDuration(ctx context.Context, id string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, mediaDuration, id)
+	var duration_ms int64
+	err := row.Scan(&duration_ms)
+	return duration_ms, err
 }
 
 const memberCount = `-- name: MemberCount :one
@@ -296,6 +361,24 @@ func (q *Queries) Members(ctx context.Context, roomID string) ([]MembersRow, err
 		return nil, err
 	}
 	return items, nil
+}
+
+const missingViewers = `-- name: MissingViewers :one
+SELECT COUNT(*) FROM room_members m WHERE m.room_id=? AND m.status='active' AND m.user_id<>?
+AND NOT EXISTS(SELECT 1 FROM media_user_grants g WHERE g.user_id=m.user_id AND g.asset_id=?)
+`
+
+type MissingViewersParams struct {
+	RoomID  string
+	OwnerID string
+	AssetID string
+}
+
+func (q *Queries) MissingViewers(ctx context.Context, arg MissingViewersParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, missingViewers, arg.RoomID, arg.OwnerID, arg.AssetID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
 }
 
 const myRooms = `-- name: MyRooms :many
@@ -564,6 +647,54 @@ func (q *Queries) SaveReceipt(ctx context.Context, arg SaveReceiptParams) error 
 	return err
 }
 
+const setPlayback = `-- name: SetPlayback :exec
+UPDATE rooms SET media_version_id=?,media_epoch=?,playing=?,position_ms=?,anchor_server_ms=?,playback_rate=?,playback_version=playback_version+1 WHERE id=?
+`
+
+type SetPlaybackParams struct {
+	MediaVersionID string
+	MediaEpoch     int64
+	Playing        bool
+	PositionMs     int64
+	AnchorServerMs int64
+	PlaybackRate   float64
+	ID             string
+}
+
+func (q *Queries) SetPlayback(ctx context.Context, arg SetPlaybackParams) error {
+	_, err := q.db.ExecContext(ctx, setPlayback,
+		arg.MediaVersionID,
+		arg.MediaEpoch,
+		arg.Playing,
+		arg.PositionMs,
+		arg.AnchorServerMs,
+		arg.PlaybackRate,
+		arg.ID,
+	)
+	return err
+}
+
+const shareNextAsset = `-- name: ShareNextAsset :exec
+INSERT INTO media_room_grants(asset_id,room_id,granted_by_user_id,granted_at_ms) VALUES (?,?,?,?)
+`
+
+type ShareNextAssetParams struct {
+	AssetID         string
+	RoomID          string
+	GrantedByUserID string
+	GrantedAtMs     int64
+}
+
+func (q *Queries) ShareNextAsset(ctx context.Context, arg ShareNextAssetParams) error {
+	_, err := q.db.ExecContext(ctx, shareNextAsset,
+		arg.AssetID,
+		arg.RoomID,
+		arg.GrantedByUserID,
+		arg.GrantedAtMs,
+	)
+	return err
+}
+
 const updateInviteRules = `-- name: UpdateInviteRules :exec
 UPDATE rooms SET invite_valid_hours=?, invite_max_uses=? WHERE id=?
 `
@@ -612,7 +743,7 @@ func (q *Queries) UseInvite(ctx context.Context, inviteID string) error {
 }
 
 const watchable = `-- name: Watchable :one
-SELECT a.title,v.object_key,a.id AS asset_id,a.owner_id,a.revision,a.publication_status,
+SELECT a.title,v.duration_ms,v.object_key,a.id AS asset_id,a.owner_id,a.revision,a.publication_status,
        COALESCE(rg.room_id,'') AS granted_room FROM media_versions v JOIN media_assets a ON a.id=v.asset_id
 LEFT JOIN media_user_grants ug ON ug.asset_id=a.id AND ug.user_id=?
 LEFT JOIN media_room_grants rg ON rg.asset_id=a.id AND rg.room_id=?
@@ -629,6 +760,7 @@ type WatchableParams struct {
 
 type WatchableRow struct {
 	Title             string
+	DurationMs        int64
 	ObjectKey         string
 	AssetID           string
 	OwnerID           string
@@ -647,6 +779,7 @@ func (q *Queries) Watchable(ctx context.Context, arg WatchableParams) (Watchable
 	var i WatchableRow
 	err := row.Scan(
 		&i.Title,
+		&i.DurationMs,
 		&i.ObjectKey,
 		&i.AssetID,
 		&i.OwnerID,
