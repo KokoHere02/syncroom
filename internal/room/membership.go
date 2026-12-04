@@ -30,7 +30,7 @@ func isMemberCommand(kind string) bool {
 
 // SocketCommand reports whether a command can originate from a room subscription.
 func SocketCommand(kind string) bool {
-	return playbackCapability(kind) != "" || kind == "room.media.change" || kind == "room.end" || kind == "room.settings.update" || isMemberCommand(kind)
+	return kind == "chat.send" || playbackCapability(kind) != "" || kind == "room.media.change" || kind == "room.end" || kind == "room.settings.update" || isMemberCommand(kind)
 }
 
 func lockOwners(ctx context.Context, q *roomdb.Queries, actor string, c Command) error {
@@ -102,6 +102,9 @@ func (c permissionChange) record(ctx context.Context, q *roomdb.Queries, ack *Ac
 		return err
 	}
 	if err = q.LogPermission(ctx, roomdb.LogPermissionParams{RoomID: ack.RoomID, Seq: ack.Seq, TargetUserID: c.target, Action: c.action, Capability: c.capability, BeforeValue: before, AfterValue: after, EffectiveAtMs: c.effective}); err != nil {
+		return err
+	}
+	if err = systemMessage(ctx, q, ack.RoomID, ack.Seq, now, c.target, c.action); err != nil {
 		return err
 	}
 	return q.AdvanceRoom(ctx, roomdb.AdvanceRoomParams{ID: ack.RoomID, LastSeq: ack.Seq, UpdatedAtMs: now})

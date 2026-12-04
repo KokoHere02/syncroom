@@ -67,6 +67,9 @@ func (a accountEndpoints) roomRoutes(r chi.Router) {
 	r.Get("/rooms/{id}/snapshot", handle(false, false, func(r *http.Request, actor string, _ room.Command) (any, error) {
 		return a.rooms.Snapshot(r.Context(), chi.URLParam(r, "id"), actor)
 	}))
+	r.Get("/rooms/{id}/messages", handle(false, false, func(r *http.Request, actor string, _ room.Command) (any, error) {
+		return a.rooms.Messages(r.Context(), chi.URLParam(r, "id"), actor, r.URL.Query().Get("before_seq"), r.URL.Query().Get("after_seq"))
+	}))
 	r.Get("/rooms/{id}/permission-changes", handle(false, false, func(r *http.Request, actor string, _ room.Command) (any, error) {
 		return a.rooms.History(r.Context(), chi.URLParam(r, "id"), actor, r.URL.Query().Get("before"))
 	}))

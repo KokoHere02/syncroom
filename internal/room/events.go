@@ -7,6 +7,7 @@ import (
 )
 
 type Event struct {
+	Message json.RawMessage `json:"message,omitempty"`
 	Type    string          `json:"type"`
 	Seq     int64           `json:"seq"`
 	Payload json.RawMessage `json:"payload"`
@@ -29,7 +30,14 @@ func (s *Service) Events(ctx context.Context, id string, after, through int64) (
 		if r.Seq != after+int64(i)+1 {
 			return nil, nil
 		}
-		events = append(events, Event{r.EventType, r.Seq, r.Payload})
+		events = append(events, Event{Type: r.EventType, Seq: r.Seq, Payload: r.Payload})
+	}
+	messages, err := s.q.EventMessages(ctx, roomdb.EventMessagesParams{RoomID: id, AfterSeq: after, ThroughSeq: through})
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range messages {
+		events[m.Seq-after-1].Message = m.Message
 	}
 	return events, nil
 }

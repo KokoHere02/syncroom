@@ -69,6 +69,7 @@ func (v Settings) valid() bool {
 }
 
 type Command struct {
+	Body string `json:"body,omitempty"`
 	Settings
 	Target            string  `json:"target_user_id,omitempty"`
 	TargetVersion     int64   `json:"target_membership_version,omitempty"`
@@ -91,12 +92,13 @@ type Command struct {
 	InviteID          string  `json:"invite_id,omitempty"`
 }
 type Ack struct {
-	Type            string `json:"type"`
-	ID              string `json:"command_id"`
-	RoomID          string `json:"room_id"`
-	Seq             int64  `json:"seq"`
-	SettingsVersion int64  `json:"settings_version"`
-	InviteID        string `json:"invite_id,omitempty"`
+	Message         *ChatMessage `json:"message,omitempty"`
+	Type            string       `json:"type"`
+	ID              string       `json:"command_id"`
+	RoomID          string       `json:"room_id"`
+	Seq             int64        `json:"seq"`
+	SettingsVersion int64        `json:"settings_version"`
+	InviteID        string       `json:"invite_id,omitempty"`
 }
 
 func digest(c Command) []byte {
@@ -215,7 +217,7 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 		if !bytes.Equal(hash, receipt.RequestHash) {
 			return Ack{}, ErrReused
 		}
-		if !exitCommand(c.Type) && (state != "active" || (c.Type != "invite.accept" && playbackCapability(c.Type) == "" && actor != r.OwnerID)) {
+		if !exitCommand(c.Type) && (state != "active" || (c.Type != "invite.accept" && c.Type != "chat.send" && playbackCapability(c.Type) == "" && actor != r.OwnerID)) {
 			return Ack{}, ErrDenied
 		}
 		var ack Ack
@@ -225,7 +227,7 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Ack{}, err
 	}
-	if c.Type != "invite.accept" && (state != "active" || (c.Type != "member.leave" && playbackCapability(c.Type) == "" && actor != r.OwnerID)) {
+	if c.Type != "invite.accept" && (state != "active" || (c.Type != "member.leave" && c.Type != "chat.send" && playbackCapability(c.Type) == "" && actor != r.OwnerID)) {
 		return Ack{}, ErrDenied
 	}
 	if r.Status != "active" {
@@ -243,6 +245,9 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 	if event != "" {
 		ack.Seq++
 		if err = q.AdvanceRoom(ctx, roomdb.AdvanceRoomParams{ID: id, LastSeq: ack.Seq, UpdatedAtMs: now}); err != nil {
+			return Ack{}, err
+		}
+		if err = systemMessage(ctx, q, id, ack.Seq, now, actor, event); err != nil {
 			return Ack{}, err
 		}
 		if err = writeEvent(ctx, q, id, actor, event, ack.Seq, now, payload); err != nil {
@@ -275,6 +280,8 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 		return "", nil, s.changeMember(ctx, q, r, actor, c, now, ack)
 	}
 	switch c.Type {
+	case "chat.send":
+		return sendChat(ctx, q, r, actor, c, ack, now)
 	case "room.settings.update":
 		if !c.Settings.valid() {
 			return "", nil, ErrInput
