@@ -67,6 +67,9 @@ func (a accountEndpoints) roomRoutes(r chi.Router) {
 	r.Get("/rooms/{id}/snapshot", handle(false, false, func(r *http.Request, actor string, _ room.Command) (any, error) {
 		return a.rooms.Snapshot(r.Context(), chi.URLParam(r, "id"), actor)
 	}))
+	r.Get("/rooms/{id}/annotations", handle(false, false, func(r *http.Request, actor string, _ room.Command) (any, error) {
+		return a.rooms.Annotations(r.Context(), chi.URLParam(r, "id"), actor, r.URL.Query())
+	}))
 	r.Get("/rooms/{id}/messages", handle(false, false, func(r *http.Request, actor string, _ room.Command) (any, error) {
 		return a.rooms.Messages(r.Context(), chi.URLParam(r, "id"), actor, r.URL.Query().Get("before_seq"), r.URL.Query().Get("after_seq"))
 	}))
@@ -159,8 +162,13 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	updates, leave := a.rooms.Subscribe(id, actor)
 	defer leave()
+	previews, unsubscribe := a.rooms.SubscribePreviews(id)
+	defer unsubscribe()
+	var lastPreview, lastCancel time.Time
 	type clientFrame struct {
 		room.Command
+		Gesture    string  `json:"gesture_id"`
+		Frame      int64   `json:"frame"`
 		LastSeq    int64   `json:"last_seq"`
 		ClientMS   float64 `json:"client_ms"`
 		receivedMS int64
@@ -211,7 +219,7 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 			}
 			return false
 		}
-		events, err := a.rooms.Events(ctx, id, watermark, s.Seq)
+		events, err := a.rooms.LiveEvents(ctx, actor, watermark, s)
 		if err != nil {
 			return false
 		}
@@ -239,6 +247,15 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-done:
 			return
+		case p := <-previews:
+			if a.rooms.CanDeliverPreview(ctx, id, actor, snap.Self.Version, p) {
+				if user, err := a.socketUser(ctx, cookie.Value); err != nil || user != actor {
+					return
+				}
+				if !write(p) {
+					return
+				}
+			}
 		case <-updates:
 			if !refresh() {
 				return
@@ -263,9 +280,25 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 				}
 				continue
 			}
+			transient := c.Type == "annotation.preview" || c.Type == "annotation.pointer" || c.Type == "annotation.cancel"
+			if c.Type == "annotation.cancel" {
+				if time.Since(lastCancel) < 60*time.Millisecond {
+					continue
+				}
+				lastCancel = time.Now()
+			} else if transient {
+				if time.Since(lastPreview) < 60*time.Millisecond {
+					continue
+				}
+				lastPreview = time.Now()
+			}
 			user, err := a.socketUser(ctx, cookie.Value)
 			if err != nil || user != actor {
 				return
+			}
+			if transient {
+				a.rooms.PublishPreview(ctx, id, actor, snap.Self.Version, room.Preview{Type: c.Type, Gesture: c.Gesture, Frame: c.Frame, Version: c.MediaVersionID, Epoch: c.MediaEpoch, Drawing: c.Drawing})
+				continue
 			}
 			var ack room.Ack
 			c.ConnectionVersion = snap.Self.Version

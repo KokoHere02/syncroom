@@ -46,6 +46,7 @@ func newID() string {
 }
 
 type Service struct {
+	previews  previewHub
 	db        *sql.DB
 	q         *roomdb.Queries
 	limit     int
@@ -69,7 +70,10 @@ func (v Settings) valid() bool {
 }
 
 type Command struct {
-	Body string `json:"body,omitempty"`
+	AnnotationID     string   `json:"annotation_id,omitempty"`
+	ExpectedRevision int64    `json:"expected_revision,omitempty"`
+	Drawing          *Drawing `json:"drawing,omitempty"`
+	Body             string   `json:"body,omitempty"`
 	Settings
 	Target            string  `json:"target_user_id,omitempty"`
 	TargetVersion     int64   `json:"target_membership_version,omitempty"`
@@ -92,6 +96,8 @@ type Command struct {
 	InviteID          string  `json:"invite_id,omitempty"`
 }
 type Ack struct {
+	AnnotationID    string       `json:"annotation_id,omitempty"`
+	Revision        int64        `json:"revision,omitempty"`
 	Message         *ChatMessage `json:"message,omitempty"`
 	Type            string       `json:"type"`
 	ID              string       `json:"command_id"`
@@ -217,7 +223,7 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 		if !bytes.Equal(hash, receipt.RequestHash) {
 			return Ack{}, ErrReused
 		}
-		if !exitCommand(c.Type) && (state != "active" || (c.Type != "invite.accept" && c.Type != "chat.send" && playbackCapability(c.Type) == "" && actor != r.OwnerID)) {
+		if !exitCommand(c.Type) && (state != "active" || (c.Type != "invite.accept" && c.Type != "chat.send" && !annotationCommand(c.Type) && playbackCapability(c.Type) == "" && actor != r.OwnerID)) {
 			return Ack{}, ErrDenied
 		}
 		var ack Ack
@@ -227,7 +233,7 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Ack{}, err
 	}
-	if c.Type != "invite.accept" && (state != "active" || (c.Type != "member.leave" && c.Type != "chat.send" && playbackCapability(c.Type) == "" && actor != r.OwnerID)) {
+	if c.Type != "invite.accept" && (state != "active" || (c.Type != "member.leave" && c.Type != "chat.send" && !annotationCommand(c.Type) && playbackCapability(c.Type) == "" && actor != r.OwnerID)) {
 		return Ack{}, ErrDenied
 	}
 	if r.Status != "active" {
@@ -270,6 +276,9 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 	return ack, nil
 }
 func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.Room, state, actor string, c Command, now int64, ack *Ack) (string, any, error) {
+	if annotationCommand(c.Type) {
+		return changeAnnotation(ctx, q, r, actor, c, ack, now)
+	}
 	if playbackCapability(c.Type) != "" {
 		return changePlayback(ctx, q, r, actor, c, now)
 	}

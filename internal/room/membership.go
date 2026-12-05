@@ -30,7 +30,7 @@ func isMemberCommand(kind string) bool {
 
 // SocketCommand reports whether a command can originate from a room subscription.
 func SocketCommand(kind string) bool {
-	return kind == "chat.send" || playbackCapability(kind) != "" || kind == "room.media.change" || kind == "room.end" || kind == "room.settings.update" || isMemberCommand(kind)
+	return annotationCommand(kind) || kind == "chat.send" || playbackCapability(kind) != "" || kind == "room.media.change" || kind == "room.end" || kind == "room.settings.update" || isMemberCommand(kind)
 }
 
 func lockOwners(ctx context.Context, q *roomdb.Queries, actor string, c Command) error {
