@@ -1,0 +1,133 @@
+package room
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net/url"
+	"os"
+	"testing"
+	"time"
+
+	"syncroom/internal/catalog/catalogdb"
+)
+
+func TestMySQLNotesAfterForcedArchive(t *testing.T) {
+	dsn := os.Getenv("SYNCROOM_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("requires disposable MySQL schema")
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, e := db.ExecContext(ctx, sql, args...); e != nil {
+			t.Fatal(e)
+		}
+	}
+	owner, peer, admin := newID(), newID(), newID()
+	for user, role := range map[string]string{owner: "user", peer: "user", admin: "admin"} {
+		exec("INSERT INTO users(id,username_normalized,nickname,password_hash,role,created_at_ms,updated_at_ms) VALUES(?,?,?,'$argon2id$test',?,1,1)", user, user, user, role)
+	}
+	media := func() (string, string) {
+		t.Helper()
+		a, v := newID(), newID()
+		exec("INSERT INTO media_assets(id,owner_id,title,description,created_at_ms) VALUES(?,?,'教学视频','',1)", a, owner)
+		exec("INSERT INTO media_versions(id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES(?,?,?,'ready',10000,1)", v, a, v)
+		return a, v
+	}
+	asset, a := media()
+	_, b := media()
+	s := New(db, 1, [32]byte{})
+	created, err := s.Create(ctx, owner, Command{ID: newID(), MediaVersionID: a, Settings: Settings{Name: "复习", Capacity: 3, JoinPolicy: "invite_only"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := created.RoomID
+	exec("INSERT INTO room_members(room_id,user_id,status,joined_at_ms,status_changed_at_ms) VALUES(?,?,'active',1,1)", id, peer)
+	exec("INSERT INTO media_room_grants(asset_id,room_id,granted_by_user_id,granted_at_ms) VALUES(?,?,?,1)", asset, id, owner)
+	if _, err = s.Apply(ctx, id, owner, Command{ID: newID(), Type: "room.media.change", MediaVersionID: b, MediaEpoch: 1, ShareRoom: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.ForceEnd(ctx, id, peer, newID(), "无权限"); !errors.Is(err, ErrDenied) {
+		t.Fatal(err)
+	}
+	managed, e := s.AdminRooms(ctx, admin, url.Values{"q": {"复习"}})
+	if e != nil || len(managed.Items) == 0 {
+		t.Fatal("admin room search", managed, e)
+	}
+	command := newID()
+	end, err := s.ForceEnd(ctx, id, admin, command, "测试结束")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replay, e := s.ForceEnd(ctx, id, admin, command, "测试结束"); e != nil || replay != end || replay.EndKind != "admin" {
+		t.Fatal(replay, e)
+	}
+	if _, e := s.Apply(ctx, id, owner, Command{Type: "room.end", ID: newID()}); !errors.Is(e, ErrClosed) {
+		t.Fatal(e)
+	}
+	archive, e := s.Archive(ctx, peer, id)
+	if e != nil || len(archive.Segments) != 2 || archive.Segments[0].Version != a || archive.Kind != "admin" {
+		t.Fatal(archive, e)
+	}
+	w := NoteWrite{ID: newID(), Operation: newID(), Title: "疑问", Body: "第一个画面", Anchor: &NoteAnchor{id, a, 1, 7000, ""}}
+	first, e := s.WriteNote(ctx, peer, "POST", w)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if replay, e := s.WriteNote(ctx, peer, "POST", w); e != nil || first != replay {
+		t.Fatal(replay, e)
+	}
+	w.Body += "改"
+	if _, e = s.WriteNote(ctx, peer, "POST", w); !errors.Is(e, ErrReused) {
+		t.Fatal(e)
+	}
+	for _, other := range []string{admin, owner} {
+		if _, e = s.Note(ctx, other, w.ID); !errors.Is(e, noteMissing) {
+			t.Fatal(e)
+		}
+	}
+	page, e := s.Notes(ctx, peer, url.Values{"q": {"画面"}, "room_id": {id}, "asset_id": {asset}})
+	if e != nil || len(page.Items) != 1 || page.Rooms[0].Label != "复习" {
+		t.Fatal(page, e)
+	}
+	signing := catalogdb.RoomPlaybackKeyParams{RoomID: id, Viewer: peer, VersionID: a, Personal: true}
+	catalog := catalogdb.New(db)
+	if _, e = catalog.RoomPlaybackKey(ctx, signing); e != nil {
+		t.Fatal(e)
+	}
+	exec("DELETE FROM media_room_grants WHERE room_id=? AND asset_id=?", id, asset)
+	if _, e = catalog.RoomPlaybackKey(ctx, signing); !errors.Is(e, sql.ErrNoRows) {
+		t.Fatal(e)
+	}
+	w.Revision = 1
+	w.Anchor = nil
+	w.Operation = newID()
+	if _, e = s.WriteNote(ctx, owner, "PATCH", w); !errors.Is(e, noteMissing) {
+		t.Fatal(e)
+	}
+	if _, e = s.WriteNote(ctx, peer, "PATCH", w); e != nil {
+		t.Fatal(e)
+	}
+	w.Operation = newID()
+	if _, e = s.WriteNote(ctx, peer, "PATCH", w); !errors.Is(e, noteConflict) {
+		t.Fatal(e)
+	}
+	w.Revision = 2
+	w.Operation = newID()
+	if _, e = s.WriteNote(ctx, peer, "DELETE", w); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = s.WriteNote(ctx, peer, "DELETE", w); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = s.Note(ctx, peer, w.ID); !errors.Is(e, noteMissing) {
+		t.Fatal(e)
+	}
+}

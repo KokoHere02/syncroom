@@ -46,6 +46,7 @@ func (a accountEndpoints) routes(r chi.Router) {
 	}
 	a.mediaRoutes(r)
 	a.roomRoutes(r)
+	a.studyRoutes(r)
 	r.Get("/me", a.me)
 	r.With(httprate.LimitByIP(120, time.Minute)).Get("/auth/csrf", a.csrf)
 	r.Group(func(writes chi.Router) {
