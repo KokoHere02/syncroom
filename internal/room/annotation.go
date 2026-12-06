@@ -215,6 +215,15 @@ func (s *Service) Annotations(ctx context.Context, id, actor string, params url.
 	if version != r.MediaVersionID && r.Status != "ended" {
 		return page, errMediaChanged
 	}
+	if version != r.MediaVersionID {
+		used, e := q.RoomUsedVersion(ctx, roomdb.RoomUsedVersionParams{RoomID: id, MediaVersionID: version})
+		if e != nil {
+			return page, e
+		}
+		if !used {
+			return page, ErrWatch
+		}
+	}
 	_, err = q.Watchable(ctx, roomdb.WatchableParams{Viewer: actor, RoomID: id, VersionID: version})
 	if errors.Is(err, sql.ErrNoRows) {
 		return page, ErrWatch

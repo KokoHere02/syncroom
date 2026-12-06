@@ -96,6 +96,9 @@ type Command struct {
 	InviteID          string  `json:"invite_id,omitempty"`
 }
 type Ack struct {
+	EndedAt         int64        `json:"ended_at_ms,omitempty"`
+	EndKind         string       `json:"end_kind,omitempty"`
+	FinalSeq        int64        `json:"final_seq,omitempty"`
 	AnnotationID    string       `json:"annotation_id,omitempty"`
 	Revision        int64        `json:"revision,omitempty"`
 	Message         *ChatMessage `json:"message,omitempty"`
@@ -154,6 +157,9 @@ func (s *Service) Create(ctx context.Context, actor string, c Command) (Ack, err
 	if err != nil {
 		return Ack{}, err
 	}
+	if err = q.RecordRoomMedia(ctx, roomdb.RecordRoomMediaParams{RoomID: id, MediaVersionID: c.MediaVersionID, MediaEpoch: 1, FirstSeq: 1}); err != nil {
+		return Ack{}, err
+	}
 	if err = join(ctx, q, id, actor, now); err != nil {
 		return Ack{}, err
 	}
@@ -186,7 +192,29 @@ func writeEvent(ctx context.Context, q *roomdb.Queries, id, actor, kind string, 
 	return q.WriteEvent(ctx, roomdb.WriteEventParams{RoomID: id, ActorID: sql.NullString{String: actor, Valid: actor != ""}, EventType: kind, Seq: seq, CreatedAtMs: now, Payload: data})
 }
 
+func (s *Service) ForceEnd(ctx context.Context, id, actor, commandID, reason string) (Ack, error) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" || utf8.RuneCountInString(reason) > 500 {
+		return Ack{}, &Fault{"INVALID_REASON", "请输入 1 至 500 字的结束原因", 400}
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		ack, err := s.apply(ctx, id, actor, Command{ID: commandID, Type: "admin.force_end", Body: reason}, true)
+		if err != errOwnerChanged {
+			return ack, err
+		}
+	}
+	return Ack{}, errOwnerChanged
+}
+
+var errOwnerChanged = &Fault{"OWNER_CHANGED", "房主刚刚变更，请重试", 409}
+
 func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, error) {
+	if c.Type == "admin.force_end" {
+		return Ack{}, ErrDenied
+	}
+	return s.apply(ctx, id, actor, c, false)
+}
+func (s *Service) apply(ctx context.Context, id, actor string, c Command, forced bool) (Ack, error) {
 	c.Name = strings.TrimSpace(c.Name)
 	if !uuidPattern.MatchString(id) || !uuidPattern.MatchString(c.ID) {
 		return Ack{}, ErrInput
@@ -197,6 +225,23 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 	}
 	defer tx.Rollback()
 	q := s.q.WithTx(tx)
+	var lockedOwner string
+	if forced {
+		current, e := q.GetRoom(ctx, id)
+		if e != nil {
+			return Ack{}, e
+		}
+		lockedOwner = current.OwnerID
+		if _, e = q.LockQuotaOwner(ctx, lockedOwner); e != nil {
+			return Ack{}, e
+		}
+		if _, e = q.IsActiveAdmin(ctx, actor); e != nil {
+			if errors.Is(e, sql.ErrNoRows) {
+				return Ack{}, ErrDenied
+			}
+			return Ack{}, e
+		}
+	}
 	if c.Type == "room.owner.transfer" || c.Type == "room.end" {
 		if err = lockOwners(ctx, q, actor, c); err != nil {
 			return Ack{}, err
@@ -206,6 +251,9 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 	if err != nil {
 		return Ack{}, err
 	}
+	if forced && r.OwnerID != lockedOwner {
+		return Ack{}, errOwnerChanged
+	}
 	membership, err := q.Membership(ctx, roomdb.MembershipParams{RoomID: id, UserID: actor})
 	state := membership.Status
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -214,7 +262,7 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 	if c.ConnectionVersion != 0 && c.ConnectionVersion != membership.MembershipVersion {
 		return Ack{}, ErrMembership
 	}
-	if state == "banned" {
+	if !forced && state == "banned" {
 		return Ack{}, ErrBanned
 	}
 	hash := digest(c)
@@ -223,7 +271,7 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 		if !bytes.Equal(hash, receipt.RequestHash) {
 			return Ack{}, ErrReused
 		}
-		if !exitCommand(c.Type) && (state != "active" || (c.Type != "invite.accept" && c.Type != "chat.send" && !annotationCommand(c.Type) && playbackCapability(c.Type) == "" && actor != r.OwnerID)) {
+		if !forced && !exitCommand(c.Type) && (state != "active" || (c.Type != "invite.accept" && c.Type != "chat.send" && !annotationCommand(c.Type) && playbackCapability(c.Type) == "" && actor != r.OwnerID)) {
 			return Ack{}, ErrDenied
 		}
 		var ack Ack
@@ -233,7 +281,7 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Ack{}, err
 	}
-	if c.Type != "invite.accept" && (state != "active" || (c.Type != "member.leave" && c.Type != "chat.send" && !annotationCommand(c.Type) && playbackCapability(c.Type) == "" && actor != r.OwnerID)) {
+	if !forced && c.Type != "invite.accept" && (state != "active" || (c.Type != "member.leave" && c.Type != "chat.send" && !annotationCommand(c.Type) && playbackCapability(c.Type) == "" && actor != r.OwnerID)) {
 		return Ack{}, ErrDenied
 	}
 	if r.Status != "active" {
@@ -250,6 +298,12 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 	}
 	if event != "" {
 		ack.Seq++
+		if event == "room.media.changed" {
+			err = q.RecordRoomMedia(ctx, roomdb.RecordRoomMediaParams{RoomID: id, MediaVersionID: c.MediaVersionID, MediaEpoch: r.MediaEpoch + 1, FirstSeq: ack.Seq})
+			if err != nil {
+				return Ack{}, err
+			}
+		}
 		if err = q.AdvanceRoom(ctx, roomdb.AdvanceRoomParams{ID: id, LastSeq: ack.Seq, UpdatedAtMs: now}); err != nil {
 			return Ack{}, err
 		}
@@ -314,7 +368,16 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 			Version int64 `json:"settings_version"`
 		}{c.Settings, ack.SettingsVersion}
 		return "room.settings.changed", payload, q.UpdateSettings(ctx, roomdb.UpdateSettingsParams{ID: r.ID, Name: c.Name, Description: c.Description, Capacity: c.Capacity, JoinPolicy: c.JoinPolicy})
-	case "room.end":
+	case "room.end", "admin.force_end":
+		ack.EndedAt = now
+		ack.EndKind = "owner"
+		ack.FinalSeq = ack.Seq + 1
+		if c.Type == "admin.force_end" {
+			ack.EndKind = "admin"
+			if err := q.AddForceEnd(ctx, roomdb.AddForceEndParams{RoomID: r.ID, ActorID: actor, CommandID: c.ID, Reason: c.Body, EndedAtMs: now, FinalSeq: ack.Seq + 1}); err != nil {
+				return "", nil, err
+			}
+		}
 		if r.Playing {
 			duration, err := q.MediaDuration(ctx, r.MediaVersionID)
 			if err != nil {

@@ -144,25 +144,28 @@ func (q *Queries) RevokeRoom(ctx context.Context, arg RevokeRoomParams) (int64, 
 
 const roomPlaybackKey = `-- name: RoomPlaybackKey :one
 SELECT v.object_key FROM rooms r JOIN room_members m ON m.room_id=r.id AND m.user_id=? AND m.status='active'
-JOIN media_versions v ON v.id=r.media_version_id JOIN media_assets a ON a.id=v.asset_id
+JOIN media_versions v ON v.id=? JOIN media_assets a ON a.id=v.asset_id
 LEFT JOIN media_user_grants ug ON ug.asset_id=a.id AND ug.user_id=?
 LEFT JOIN media_room_grants rg ON rg.asset_id=a.id AND rg.room_id=r.id
-WHERE r.id=? AND v.id=? AND v.status='ready' AND a.deleted_at_ms IS NULL AND a.playback_blocked=0
+WHERE r.id=? AND (v.id=r.media_version_id OR ((r.status='ended' OR ?=1) AND EXISTS (SELECT 1 FROM room_media_history h WHERE h.room_id=r.id AND h.media_version_id=v.id)))
+AND v.status='ready' AND a.deleted_at_ms IS NULL AND a.playback_blocked=0
 AND (a.publication_status='published' OR a.owner_id=? OR ug.user_id IS NOT NULL OR rg.room_id IS NOT NULL)
 `
 
 type RoomPlaybackKeyParams struct {
 	Viewer    string
-	RoomID    string
 	VersionID string
+	RoomID    string
+	Personal  interface{}
 }
 
 func (q *Queries) RoomPlaybackKey(ctx context.Context, arg RoomPlaybackKeyParams) (string, error) {
 	row := q.db.QueryRowContext(ctx, roomPlaybackKey,
 		arg.Viewer,
+		arg.VersionID,
 		arg.Viewer,
 		arg.RoomID,
-		arg.VersionID,
+		arg.Personal,
 		arg.Viewer,
 	)
 	var object_key string

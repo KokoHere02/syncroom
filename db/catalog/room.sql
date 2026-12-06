@@ -17,8 +17,9 @@ DELETE FROM media_room_grants WHERE asset_id=? AND room_id=?;
 INSERT INTO media_events(asset_id,version_id,actor_id,action,target_room_id,created_at_ms) VALUES (?,?,?,?,?,?);
 -- name: RoomPlaybackKey :one
 SELECT v.object_key FROM rooms r JOIN room_members m ON m.room_id=r.id AND m.user_id=sqlc.arg(viewer) AND m.status='active'
-JOIN media_versions v ON v.id=r.media_version_id JOIN media_assets a ON a.id=v.asset_id
+JOIN media_versions v ON v.id=sqlc.arg(version_id) JOIN media_assets a ON a.id=v.asset_id
 LEFT JOIN media_user_grants ug ON ug.asset_id=a.id AND ug.user_id=sqlc.arg(viewer)
 LEFT JOIN media_room_grants rg ON rg.asset_id=a.id AND rg.room_id=r.id
-WHERE r.id=sqlc.arg(room_id) AND v.id=sqlc.arg(version_id) AND v.status='ready' AND a.deleted_at_ms IS NULL AND a.playback_blocked=0
+WHERE r.id=sqlc.arg(room_id) AND (v.id=r.media_version_id OR ((r.status='ended' OR sqlc.arg(personal)=1) AND EXISTS (SELECT 1 FROM room_media_history h WHERE h.room_id=r.id AND h.media_version_id=v.id)))
+AND v.status='ready' AND a.deleted_at_ms IS NULL AND a.playback_blocked=0
 AND (a.publication_status='published' OR a.owner_id=sqlc.arg(viewer) OR ug.user_id IS NOT NULL OR rg.room_id IS NOT NULL);

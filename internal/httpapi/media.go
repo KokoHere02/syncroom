@@ -198,7 +198,7 @@ func (a accountEndpoints) mediaRoutes(r chi.Router) {
 			var link string
 			var err error
 			if roomID := r.URL.Query().Get("room_id"); roomID != "" {
-				link, err = a.media.RoomPlayback(r.Context(), u.ID, roomID, chi.URLParam(r, "id"))
+				link, err = a.media.RoomPlayback(r.Context(), u.ID, roomID, chi.URLParam(r, "id"), r.URL.Query().Get("personal") == "1")
 			} else {
 				link, err = a.media.ReadMedia(r.Context(), viewer(u), chi.URLParam(r, "id"), false, r.URL.Query().Get("review") == "1")
 			}
