@@ -23,4 +23,9 @@ sql:
       go:
         package: roomdb
         out: internal/room/roomdb
+        overrides:
+          - column: notes.frame_jpeg
+            go_type:
+              type: byte
+              slice: true
         omit_unused_structs: true

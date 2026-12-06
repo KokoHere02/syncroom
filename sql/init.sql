@@ -296,3 +296,58 @@ CREATE TABLE IF NOT EXISTS media_events (
     FOREIGN KEY (target_user_id) REFERENCES users(id),
     CONSTRAINT fk_media_event_room FOREIGN KEY (target_room_id) REFERENCES rooms(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS room_media_history (
+    room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    media_epoch BIGINT NOT NULL,
+    media_version_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    first_seq BIGINT NOT NULL,
+    PRIMARY KEY (room_id,media_epoch),
+    INDEX idx_room_version (room_id,media_version_id),
+    FOREIGN KEY (room_id) REFERENCES rooms(id),
+    FOREIGN KEY (media_version_id) REFERENCES media_versions(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS room_force_ends (
+    room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
+    actor_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    command_id CHAR(36) CHARACTER SET ascii NOT NULL,
+    reason VARCHAR(500) NOT NULL,
+    ended_at_ms BIGINT NOT NULL,
+    final_seq BIGINT NOT NULL,
+    FOREIGN KEY (room_id) REFERENCES rooms(id),
+    FOREIGN KEY (actor_id) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS notes (
+    user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    title VARCHAR(120) NOT NULL,
+    body TEXT NOT NULL,
+    room_id CHAR(36) CHARACTER SET ascii NOT NULL DEFAULT '',
+    room_name VARCHAR(100) NOT NULL DEFAULT '',
+    asset_id CHAR(36) CHARACTER SET ascii NOT NULL DEFAULT '',
+    media_version_id CHAR(36) CHARACTER SET ascii NOT NULL DEFAULT '',
+    media_title VARCHAR(255) NOT NULL DEFAULT '',
+    media_epoch BIGINT NOT NULL DEFAULT 0,
+    position_ms BIGINT NOT NULL DEFAULT 0,
+    annotation_id CHAR(36) CHARACTER SET ascii NOT NULL DEFAULT '',
+    revision BIGINT NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (user_id,id),
+    frame_jpeg BLOB NULL,
+    INDEX idx_notes_recent (user_id,updated_at_ms,id),
+    INDEX idx_notes_room (user_id,room_id,updated_at_ms,id),
+    INDEX idx_notes_asset (user_id,asset_id,updated_at_ms,id),
+    FOREIGN KEY (user_id) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS note_write_receipts (
+    user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    operation_id CHAR(36) CHARACTER SET ascii NOT NULL,
+    request_hash BINARY(32) NOT NULL,
+    revision BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (user_id,operation_id),
+    FOREIGN KEY (user_id) REFERENCES users(id)
+) ENGINE=InnoDB;

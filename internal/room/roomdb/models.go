@@ -18,6 +18,25 @@ type MemberCapability struct {
 	ExpiresAtMs sql.NullInt64
 }
 
+type Note struct {
+	UserID         string
+	ID             string
+	Title          string
+	Body           string
+	RoomID         string
+	RoomName       string
+	AssetID        string
+	MediaVersionID string
+	MediaTitle     string
+	MediaEpoch     int64
+	PositionMs     int64
+	AnnotationID   string
+	Revision       int64
+	CreatedAtMs    int64
+	UpdatedAtMs    int64
+	FrameJpeg      []byte
+}
+
 type Room struct {
 	ID               string
 	CreatorID        string
