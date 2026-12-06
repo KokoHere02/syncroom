@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -162,11 +163,17 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	updates, leave := a.rooms.Subscribe(id, actor)
 	defer leave()
+	peer := a.rooms.PeerSocket(id, actor)
+	defer peer.Close()
+	peer.Update(snap)
 	previews, unsubscribe := a.rooms.SubscribePreviews(id)
 	defer unsubscribe()
 	var lastPreview, lastCancel time.Time
 	type clientFrame struct {
 		room.Command
+		To         string  `json:"to"`
+		SDP        string  `json:"sdp"`
+		Attempt    string  `json:"attempt"`
 		Gesture    string  `json:"gesture_id"`
 		Frame      int64   `json:"frame"`
 		LastSeq    int64   `json:"last_seq"`
@@ -175,14 +182,15 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	incoming := make(chan clientFrame, 8)
 	done := make(chan struct{})
-	conn.SetReadLimit(8192)
+	conn.SetReadLimit(32768)
 	conn.SetReadDeadline(time.Now().Add(45 * time.Second))
 	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(45 * time.Second)) })
 	go func() {
 		defer close(done)
 		for {
 			var c clientFrame
-			if conn.ReadJSON(&c) != nil {
+			kind, data, err := conn.ReadMessage()
+			if err != nil || kind != websocket.TextMessage || json.Unmarshal(data, &c) != nil || (len(data) > 8192 && c.Type != "peer.offer" && c.Type != "peer.answer") {
 				return
 			}
 			c.receivedMS = time.Now().UnixMilli()
@@ -238,6 +246,7 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 				return false
 			}
 		}
+		peer.Update(s)
 		watermark = s.Seq
 		return write(map[string]any{"type": "snapshot", "snapshot": s}) && s.Status == "active"
 	}
@@ -247,6 +256,33 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-done:
 			return
+		case signal := <-peer.Signals():
+			if signal.Epoch == 0 {
+				continue
+			}
+			if signal.Type == "peer.join" || signal.Type == "peer.offer" {
+				user, e := a.socketUser(ctx, cookie.Value)
+				if e != nil || user != actor {
+					return
+				}
+				current, e := a.rooms.Snapshot(ctx, id, actor)
+				if e != nil || current.Self.Version != snap.Self.Version {
+					return
+				}
+				if current.Peer == nil || current.MediaEpoch != signal.Epoch {
+					continue
+				}
+				if !write(struct {
+					room.PeerSignal
+					ICE []map[string]string `json:"ice_servers"`
+				}{signal, peerICE(actor)}) {
+					return
+				}
+				continue
+			}
+			if !write(signal) {
+				return
+			}
 		case p := <-previews:
 			if a.rooms.CanDeliverPreview(ctx, id, actor, snap.Self.Version, p) {
 				if user, err := a.socketUser(ctx, cookie.Value); err != nil || user != actor {
@@ -295,6 +331,15 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 			user, err := a.socketUser(ctx, cookie.Value)
 			if err != nil || user != actor {
 				return
+			}
+			if strings.HasPrefix(c.Type, "peer.") {
+				current, e := a.rooms.Snapshot(ctx, id, actor)
+				if e != nil || current.Self.Version != snap.Self.Version {
+					return
+				}
+				peer.Update(current)
+				peer.Route(room.PeerSignal{Type: c.Type, To: c.To, SDP: c.SDP, Epoch: c.MediaEpoch, Attempt: c.Attempt})
+				continue
 			}
 			if transient {
 				a.rooms.PublishPreview(ctx, id, actor, snap.Self.Version, room.Preview{Type: c.Type, Gesture: c.Gesture, Frame: c.Frame, Version: c.MediaVersionID, Epoch: c.MediaEpoch, Drawing: c.Drawing})

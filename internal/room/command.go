@@ -46,6 +46,7 @@ func newID() string {
 }
 
 type Service struct {
+	peers     peerHub
 	previews  previewHub
 	db        *sql.DB
 	q         *roomdb.Queries
@@ -70,6 +71,8 @@ func (v Settings) valid() bool {
 }
 
 type Command struct {
+	Peer             *PeerSource `json:"peer_source,omitempty"`
+	providerLost     bool
 	AnnotationID     string   `json:"annotation_id,omitempty"`
 	ExpectedRevision int64    `json:"expected_revision,omitempty"`
 	Drawing          *Drawing `json:"drawing,omitempty"`
@@ -118,7 +121,7 @@ func digest(c Command) []byte {
 
 func (s *Service) Create(ctx context.Context, actor string, c Command) (Ack, error) {
 	c.Name = strings.TrimSpace(c.Name)
-	if !uuidPattern.MatchString(c.ID) || !uuidPattern.MatchString(c.MediaVersionID) || !c.Settings.valid() {
+	if !uuidPattern.MatchString(c.ID) || !c.Settings.valid() || (c.Peer == nil && !uuidPattern.MatchString(c.MediaVersionID)) || (c.Peer != nil && (c.MediaVersionID != "" || !c.Peer.valid())) {
 		return Ack{}, ErrInput
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -148,11 +151,17 @@ func (s *Service) Create(ctx context.Context, actor string, c Command) (Ack, err
 	if count >= int64(s.limit) {
 		return Ack{}, &Fault{"ROOM_OWNER_LIMIT_REACHED", fmt.Sprintf("已有 %d 个进行中的房间，请结束其中一个再创建", s.limit), 409}
 	}
-	if err = checkWatch(ctx, q, actor, "", c.MediaVersionID); err != nil {
-		return Ack{}, err
-	}
 	id := newID()
 	now := time.Now().UnixMilli()
+	if c.Peer != nil {
+		c.MediaVersionID = newID()
+		err = c.Peer.create(ctx, q, id, actor, c.MediaVersionID, now)
+	} else {
+		err = checkWatch(ctx, q, actor, "", c.MediaVersionID)
+	}
+	if err != nil {
+		return Ack{}, err
+	}
 	err = q.NewRoom(ctx, roomdb.NewRoomParams{ID: id, CreatorID: actor, OwnerID: actor, MediaVersionID: c.MediaVersionID, Name: c.Name, Description: c.Description, Capacity: c.Capacity, JoinPolicy: c.JoinPolicy, CreatedAtMs: now, UpdatedAtMs: now})
 	if err != nil {
 		return Ack{}, err
@@ -172,14 +181,20 @@ func (s *Service) Create(ctx context.Context, actor string, c Command) (Ack, err
 	return Ack{Type: "ack", ID: c.ID, RoomID: id, Seq: 1, SettingsVersion: 1}, tx.Commit()
 }
 func checkWatch(ctx context.Context, q *roomdb.Queries, actor, id, version string) error {
+	_, err := lockedVideo(ctx, q, actor, id, version)
+	return err
+}
+
+func lockedVideo(ctx context.Context, q *roomdb.Queries, actor, id, version string) (roomdb.WatchableRow, error) {
+	var video roomdb.WatchableRow
 	_, err := q.LockAssetForVersion(ctx, version)
 	if err == nil {
-		_, err = q.Watchable(ctx, roomdb.WatchableParams{Viewer: actor, RoomID: id, VersionID: version})
+		video, err = q.Watchable(ctx, roomdb.WatchableParams{Viewer: actor, RoomID: id, VersionID: version})
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		return ErrWatch
+		err = ErrWatch
 	}
-	return err
+	return video, err
 }
 func join(ctx context.Context, q *roomdb.Queries, id, actor string, now int64) error {
 	return q.NewMember(ctx, roomdb.NewMemberParams{RoomID: id, UserID: actor, JoinedAtMs: now, StatusChangedAtMs: now})
@@ -292,6 +307,18 @@ func (s *Service) apply(ctx context.Context, id, actor string, c Command, forced
 	if err := settleExpiry(ctx, q, &ack, now); err != nil {
 		return Ack{}, err
 	}
+	if c.Type == "room.media.change" && c.Peer != nil {
+		if c.MediaEpoch != r.MediaEpoch {
+			return Ack{}, errMediaChanged
+		}
+		if c.MediaVersionID != "" || !c.Peer.valid() {
+			return Ack{}, ErrInput
+		}
+		c.MediaVersionID = newID()
+		if err = c.Peer.create(ctx, q, r.ID, actor, c.MediaVersionID, now); err != nil {
+			return Ack{}, err
+		}
+	}
 	event, payload, err := s.applyChange(ctx, q, r, state, actor, c, now, &ack)
 	if err != nil {
 		return Ack{}, err
@@ -334,7 +361,10 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 		return changeAnnotation(ctx, q, r, actor, c, ack, now)
 	}
 	if playbackCapability(c.Type) != "" {
-		return changePlayback(ctx, q, r, actor, c, now)
+		if c.providerLost && s.hasProvider(r.ID, r.MediaEpoch, r.OwnerID) {
+			return "", nil, nil
+		}
+		return s.changePlayback(ctx, q, r, actor, c, now)
 	}
 	if c.Type == "room.media.change" {
 		return changeMedia(ctx, q, r, actor, c, now)

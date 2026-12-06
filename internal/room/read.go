@@ -163,6 +163,7 @@ type InviteRules struct {
 	MaxUses    int32 `json:"max_uses"`
 }
 type Snapshot struct {
+	Peer        *PeerSource  `json:"peer_source,omitempty"`
 	MediaEpoch  int64        `json:"media_epoch"`
 	Playback    *Playback    `json:"playback,omitempty"`
 	InviteRules *InviteRules `json:"invite_rules,omitempty"`
@@ -232,6 +233,9 @@ func (s *Service) Snapshot(ctx context.Context, id, actor string) (Snapshot, err
 		out.Title = video.Title
 		out.MediaVersionID = r.MediaVersionID
 		switch {
+		case video.PeerRoom == id:
+			out.Access = "peer"
+			out.Peer = &PeerSource{Title: video.Title, Duration: video.DurationMs, Size: video.SizeBytes, Hash: video.FileSha256}
 		case video.PublicationStatus == "published":
 			out.Access = "public"
 		case video.GrantedRoom == r.ID:

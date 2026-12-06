@@ -94,6 +94,9 @@ func run(ctx context.Context, addr string) error {
 			return err
 		}
 		rooms = room.New(db, limit, key)
+		if err = rooms.RecoverPeerPlayback(ctx); err != nil {
+			return fmt.Errorf("recover peer playback: %w", err)
+		}
 		workerCtx, cancel := context.WithCancel(ctx)
 		done := make(chan struct{})
 		go func() { defer close(done); rooms.RunExpiry(workerCtx) }()

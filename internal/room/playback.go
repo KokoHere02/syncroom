@@ -59,11 +59,12 @@ func playbackCapability(kind string) string {
 	}
 	return ""
 }
-func changePlayback(ctx context.Context, q *roomdb.Queries, r roomdb.Room, actor string, c Command, now int64) (string, any, error) {
+func (s *Service) changePlayback(ctx context.Context, q *roomdb.Queries, r roomdb.Room, actor string, c Command, now int64) (string, any, error) {
 	if c.MediaEpoch != r.MediaEpoch || c.MediaVersionID != r.MediaVersionID {
 		return "", nil, errMediaChanged
 	}
-	if err := checkWatch(ctx, q, actor, r.ID, r.MediaVersionID); err != nil {
+	video, err := lockedVideo(ctx, q, actor, r.ID, r.MediaVersionID)
+	if err != nil {
 		return "", nil, err
 	}
 	if actor != r.OwnerID {
@@ -75,10 +76,10 @@ func changePlayback(ctx context.Context, q *roomdb.Queries, r roomdb.Room, actor
 			return "", nil, ErrDenied
 		}
 	}
-	duration, err := q.MediaDuration(ctx, r.MediaVersionID)
-	if err != nil {
-		return "", nil, err
+	if c.Type == "playback.play" && video.PeerRoom != "" && !s.hasProvider(r.ID, r.MediaEpoch, r.OwnerID) {
+		return "", nil, &Fault{"PEER_OFFLINE", "等待房主恢复供片", 409}
 	}
+	duration := video.DurationMs
 	if duration <= 0 {
 		return "", nil, errDuration
 	}
@@ -131,6 +132,9 @@ func changeMedia(ctx context.Context, q *roomdb.Queries, r roomdb.Room, actor st
 	if c.MediaVersionID == r.MediaVersionID {
 		return "", nil, nil
 	}
+	if c.Peer != nil {
+		return switchTimeline(ctx, q, r, c.MediaVersionID, c.Peer.Duration, now)
+	}
 	if _, err := q.LockSwitchAsset(ctx, c.MediaVersionID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", nil, ErrWatch
@@ -171,7 +175,10 @@ func changeMedia(ctx context.Context, q *roomdb.Queries, r roomdb.Room, actor st
 			}
 		}
 	}
-	p := Playback{MediaVersionID: c.MediaVersionID, Epoch: r.MediaEpoch + 1, Version: r.PlaybackVersion, DurationMS: v.DurationMs, Rate: 1}
-	err = p.save(ctx, q, r.ID, now)
+	return switchTimeline(ctx, q, r, c.MediaVersionID, v.DurationMs, now)
+}
+func switchTimeline(ctx context.Context, q *roomdb.Queries, r roomdb.Room, version string, duration, now int64) (string, any, error) {
+	p := Playback{MediaVersionID: version, Epoch: r.MediaEpoch + 1, Version: r.PlaybackVersion, DurationMS: duration, Rate: 1}
+	err := p.save(ctx, q, r.ID, now)
 	return "room.media.changed", p, err
 }
