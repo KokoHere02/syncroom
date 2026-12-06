@@ -7,7 +7,7 @@ FROM media_assets a
 JOIN media_versions v ON v.asset_id = a.id
 JOIN users u ON u.id = a.owner_id
 LEFT JOIN media_user_grants g ON g.asset_id = a.id AND g.user_id = sqlc.arg(viewer)
-WHERE a.deleted_at_ms IS NULL
+WHERE a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL
   AND (sqlc.arg(asset_filter) = '' OR a.id = sqlc.arg(asset_filter))
   AND (sqlc.arg(version_filter) = '' OR v.id = sqlc.arg(version_filter))
   AND ((sqlc.arg(moderation) = 1 AND a.publication_status IN ('pending','published','offline','rejected'))
@@ -30,7 +30,7 @@ LIMIT ? OFFSET ?;
 -- name: LockMedia :one
 SELECT a.id, a.owner_id, a.publication_status, a.playback_blocked, a.revision, v.id AS version_id, v.status
 FROM media_assets a JOIN media_versions v ON v.asset_id = a.id
-WHERE a.id = ? AND a.deleted_at_ms IS NULL FOR UPDATE;
+WHERE a.id = ? AND a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL FOR UPDATE;
 
 -- name: UpdatePublication :exec
 UPDATE media_assets SET publication_status = ?, rights_source = CASE WHEN sqlc.arg(submitting) = 1 THEN sqlc.arg(source) ELSE rights_source END,

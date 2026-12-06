@@ -3,7 +3,7 @@ SELECT r.id,r.name FROM media_room_grants g JOIN rooms r ON r.id=g.room_id WHERE
 
 -- name: FindGrantRoom :one
 SELECT r.id,r.name FROM rooms r JOIN media_versions v ON v.id=r.media_version_id JOIN media_assets a ON a.id=v.asset_id
-WHERE r.id=? AND r.status='active' AND a.id=? AND a.owner_id=? AND a.deleted_at_ms IS NULL;
+WHERE r.id=? AND r.status='active' AND a.id=? AND a.owner_id=? AND a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL;
 
 -- name: ClearRoomGrants :exec
 DELETE FROM media_room_grants WHERE asset_id=?;
@@ -21,5 +21,5 @@ JOIN media_versions v ON v.id=sqlc.arg(version_id) JOIN media_assets a ON a.id=v
 LEFT JOIN media_user_grants ug ON ug.asset_id=a.id AND ug.user_id=sqlc.arg(viewer)
 LEFT JOIN media_room_grants rg ON rg.asset_id=a.id AND rg.room_id=r.id
 WHERE r.id=sqlc.arg(room_id) AND (v.id=r.media_version_id OR ((r.status='ended' OR sqlc.arg(personal)=1) AND EXISTS (SELECT 1 FROM room_media_history h WHERE h.room_id=r.id AND h.media_version_id=v.id)))
-AND v.status='ready' AND a.deleted_at_ms IS NULL AND a.playback_blocked=0
+AND v.status='ready' AND a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL AND a.playback_blocked=0
 AND (a.publication_status='published' OR a.owner_id=sqlc.arg(viewer) OR ug.user_id IS NOT NULL OR rg.room_id IS NOT NULL);

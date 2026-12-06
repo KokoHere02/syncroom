@@ -743,13 +743,14 @@ func (q *Queries) UseInvite(ctx context.Context, inviteID string) error {
 }
 
 const watchable = `-- name: Watchable :one
-SELECT a.title,v.duration_ms,v.object_key,a.id AS asset_id,a.owner_id,a.revision,a.publication_status,
+SELECT a.title,v.duration_ms,v.object_key,v.size_bytes,v.file_sha256,COALESCE(a.peer_room_id,'') AS peer_room,a.id AS asset_id,a.owner_id,a.revision,a.publication_status,
        COALESCE(rg.room_id,'') AS granted_room FROM media_versions v JOIN media_assets a ON a.id=v.asset_id
 LEFT JOIN media_user_grants ug ON ug.asset_id=a.id AND ug.user_id=?
 LEFT JOIN media_room_grants rg ON rg.asset_id=a.id AND rg.room_id=?
 WHERE v.id=? AND v.status='ready' AND a.deleted_at_ms IS NULL AND a.playback_blocked=0
-AND (a.publication_status='published' OR a.owner_id=?
- OR ug.user_id IS NOT NULL OR rg.room_id IS NOT NULL)
+AND ((a.peer_room_id IS NULL AND (a.publication_status='published' OR a.owner_id=?
+ OR ug.user_id IS NOT NULL OR rg.room_id IS NOT NULL))
+ OR (a.peer_room_id IS NOT NULL AND EXISTS (SELECT 1 FROM rooms pr WHERE pr.id=? AND pr.id=a.peer_room_id AND pr.status='active' AND pr.media_version_id=v.id)))
 `
 
 type WatchableParams struct {
@@ -762,6 +763,9 @@ type WatchableRow struct {
 	Title             string
 	DurationMs        int64
 	ObjectKey         string
+	SizeBytes         int64
+	FileSha256        string
+	PeerRoom          string
 	AssetID           string
 	OwnerID           string
 	Revision          int64
@@ -775,12 +779,16 @@ func (q *Queries) Watchable(ctx context.Context, arg WatchableParams) (Watchable
 		arg.RoomID,
 		arg.VersionID,
 		arg.Viewer,
+		arg.RoomID,
 	)
 	var i WatchableRow
 	err := row.Scan(
 		&i.Title,
 		&i.DurationMs,
 		&i.ObjectKey,
+		&i.SizeBytes,
+		&i.FileSha256,
+		&i.PeerRoom,
 		&i.AssetID,
 		&i.OwnerID,
 		&i.Revision,

@@ -13,6 +13,8 @@ type MediaAsset struct {
 	ID string
 	// 所有者，对应登录用户
 	OwnerID string
+	// P2P room scope; NULL for COS assets
+	PeerRoomID sql.NullString
 	// 片库显示标题
 	Title string
 	// 视频简介，可留空

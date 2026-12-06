@@ -95,7 +95,7 @@ FROM media_assets a
 JOIN media_versions v ON v.asset_id = a.id
 JOIN users u ON u.id = a.owner_id
 LEFT JOIN media_user_grants g ON g.asset_id = a.id AND g.user_id = ?
-WHERE a.deleted_at_ms IS NULL
+WHERE a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL
   AND (? = '' OR a.id = ?)
   AND (? = '' OR v.id = ?)
   AND ((? = 1 AND a.publication_status IN ('pending','published','offline','rejected'))
@@ -278,7 +278,7 @@ func (q *Queries) GrantViewer(ctx context.Context, arg GrantViewerParams) error 
 const lockMedia = `-- name: LockMedia :one
 SELECT a.id, a.owner_id, a.publication_status, a.playback_blocked, a.revision, v.id AS version_id, v.status
 FROM media_assets a JOIN media_versions v ON v.asset_id = a.id
-WHERE a.id = ? AND a.deleted_at_ms IS NULL FOR UPDATE
+WHERE a.id = ? AND a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL FOR UPDATE
 `
 
 type LockMediaRow struct {

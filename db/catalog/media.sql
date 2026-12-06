@@ -6,10 +6,10 @@ INSERT INTO media_versions (id, asset_id, object_key, status, upload_id, file_sh
 VALUES (?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: OwnedVersion :one
-SELECT v.* FROM media_versions v JOIN media_assets a ON a.id = v.asset_id WHERE v.id = ? AND a.owner_id = ? AND deleted_at_ms IS NULL;
+SELECT v.* FROM media_versions v JOIN media_assets a ON a.id = v.asset_id WHERE v.id = ? AND a.owner_id = ? AND peer_room_id IS NULL AND deleted_at_ms IS NULL;
 
 -- name: OwnedAsset :one
-SELECT * FROM media_assets WHERE id = ? AND owner_id = ? AND deleted_at_ms IS NULL;
+SELECT * FROM media_assets WHERE id = ? AND owner_id = ? AND peer_room_id IS NULL AND deleted_at_ms IS NULL;
 
 -- name: ListVideos :many
 SELECT a.id, a.title, a.description, a.category, a.cover_object_key, a.tags, a.publication_status, a.playback_blocked, a.revision,
@@ -17,14 +17,14 @@ SELECT a.id, a.title, a.description, a.category, a.cover_object_key, a.tags, a.p
        v.id AS version_id,
        v.status, v.size_bytes, v.expected_size_bytes, v.duration_ms, v.error_code, v.file_sha256
 FROM media_assets a JOIN media_versions v ON v.asset_id = a.id
-WHERE a.deleted_at_ms IS NULL AND a.owner_id = ? AND (sqlc.arg(ready_only) = 0 OR v.status = 'ready')
+WHERE a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL AND a.owner_id = ? AND (sqlc.arg(ready_only) = 0 OR v.status = 'ready')
 ORDER BY a.created_at_ms DESC, a.id DESC;
 
 -- name: EditAsset :exec
-UPDATE media_assets SET title = ?, description = ?, category = ?, tags = ? WHERE id = ? AND owner_id = ? AND deleted_at_ms IS NULL;
+UPDATE media_assets SET title = ?, description = ?, category = ?, tags = ? WHERE id = ? AND owner_id = ? AND peer_room_id IS NULL AND deleted_at_ms IS NULL;
 
 -- name: SetCover :exec
-UPDATE media_assets SET cover_object_key = ? WHERE id = ? AND owner_id = ? AND deleted_at_ms IS NULL;
+UPDATE media_assets SET cover_object_key = ? WHERE id = ? AND owner_id = ? AND peer_room_id IS NULL AND deleted_at_ms IS NULL;
 
 -- name: RestartUpload :exec
 UPDATE media_versions SET upload_id = ?, updated_at_ms = ? WHERE id = ? AND status = 'uploading';
@@ -39,14 +39,14 @@ UPDATE media_versions SET status = 'ready', upload_id = '', duration_ms = ?, siz
 UPDATE media_versions SET status = 'failed', upload_id = '', error_code = ?, updated_at_ms = ? WHERE id = ?;
 
 -- name: SampleVersion :one
-SELECT v.id FROM media_versions v JOIN media_assets a ON a.id = v.asset_id WHERE v.object_key = ? AND a.owner_id = ? AND deleted_at_ms IS NULL;
+SELECT v.id FROM media_versions v JOIN media_assets a ON a.id = v.asset_id WHERE v.object_key = ? AND a.owner_id = ? AND peer_room_id IS NULL AND deleted_at_ms IS NULL;
 
 -- name: ResumeUploading :exec
 UPDATE media_versions SET status = 'uploading', updated_at_ms = ? WHERE id = ? AND status = 'processing';
 
 -- name: PendingChecks :many
 SELECT v.id, a.owner_id FROM media_versions v JOIN media_assets a ON a.id = v.asset_id
-WHERE a.deleted_at_ms IS NULL AND v.status = 'processing' AND v.updated_at_ms < ? ORDER BY v.updated_at_ms LIMIT 10;
+WHERE a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL AND v.status = 'processing' AND v.updated_at_ms < ? ORDER BY v.updated_at_ms LIMIT 10;
 
 -- name: MissingDurations :many
 SELECT v.id,v.object_key FROM media_versions v JOIN media_assets a ON a.id=v.asset_id

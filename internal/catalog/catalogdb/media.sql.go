@@ -67,7 +67,7 @@ func (q *Queries) CreateVersion(ctx context.Context, arg CreateVersionParams) er
 }
 
 const editAsset = `-- name: EditAsset :exec
-UPDATE media_assets SET title = ?, description = ?, category = ?, tags = ? WHERE id = ? AND owner_id = ? AND deleted_at_ms IS NULL
+UPDATE media_assets SET title = ?, description = ?, category = ?, tags = ? WHERE id = ? AND owner_id = ? AND peer_room_id IS NULL AND deleted_at_ms IS NULL
 `
 
 type EditAssetParams struct {
@@ -111,7 +111,7 @@ SELECT a.id, a.title, a.description, a.category, a.cover_object_key, a.tags, a.p
        v.id AS version_id,
        v.status, v.size_bytes, v.expected_size_bytes, v.duration_ms, v.error_code, v.file_sha256
 FROM media_assets a JOIN media_versions v ON v.asset_id = a.id
-WHERE a.deleted_at_ms IS NULL AND a.owner_id = ? AND (? = 0 OR v.status = 'ready')
+WHERE a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL AND a.owner_id = ? AND (? = 0 OR v.status = 'ready')
 ORDER BY a.created_at_ms DESC, a.id DESC
 `
 
@@ -215,7 +215,7 @@ func (q *Queries) MissingDurations(ctx context.Context, id string) ([]MissingDur
 }
 
 const ownedAsset = `-- name: OwnedAsset :one
-SELECT id, owner_id, title, description, category, cover_object_key, created_at_ms, tags, publication_status, rights_source, playback_blocked, revision, deleted_at_ms FROM media_assets WHERE id = ? AND owner_id = ? AND deleted_at_ms IS NULL
+SELECT id, owner_id, peer_room_id, title, description, category, cover_object_key, created_at_ms, tags, publication_status, rights_source, playback_blocked, revision, deleted_at_ms FROM media_assets WHERE id = ? AND owner_id = ? AND peer_room_id IS NULL AND deleted_at_ms IS NULL
 `
 
 type OwnedAssetParams struct {
@@ -229,6 +229,7 @@ func (q *Queries) OwnedAsset(ctx context.Context, arg OwnedAssetParams) (MediaAs
 	err := row.Scan(
 		&i.ID,
 		&i.OwnerID,
+		&i.PeerRoomID,
 		&i.Title,
 		&i.Description,
 		&i.Category,
@@ -245,7 +246,7 @@ func (q *Queries) OwnedAsset(ctx context.Context, arg OwnedAssetParams) (MediaAs
 }
 
 const ownedVersion = `-- name: OwnedVersion :one
-SELECT v.id, v.asset_id, v.object_key, v.status, v.upload_id, v.file_sha256, v.expected_size_bytes, v.size_bytes, v.duration_ms, v.error_code, v.updated_at_ms FROM media_versions v JOIN media_assets a ON a.id = v.asset_id WHERE v.id = ? AND a.owner_id = ? AND deleted_at_ms IS NULL
+SELECT v.id, v.asset_id, v.object_key, v.status, v.upload_id, v.file_sha256, v.expected_size_bytes, v.size_bytes, v.duration_ms, v.error_code, v.updated_at_ms FROM media_versions v JOIN media_assets a ON a.id = v.asset_id WHERE v.id = ? AND a.owner_id = ? AND peer_room_id IS NULL AND deleted_at_ms IS NULL
 `
 
 type OwnedVersionParams struct {
@@ -274,7 +275,7 @@ func (q *Queries) OwnedVersion(ctx context.Context, arg OwnedVersionParams) (Med
 
 const pendingChecks = `-- name: PendingChecks :many
 SELECT v.id, a.owner_id FROM media_versions v JOIN media_assets a ON a.id = v.asset_id
-WHERE a.deleted_at_ms IS NULL AND v.status = 'processing' AND v.updated_at_ms < ? ORDER BY v.updated_at_ms LIMIT 10
+WHERE a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL AND v.status = 'processing' AND v.updated_at_ms < ? ORDER BY v.updated_at_ms LIMIT 10
 `
 
 type PendingChecksRow struct {
@@ -335,7 +336,7 @@ func (q *Queries) ResumeUploading(ctx context.Context, arg ResumeUploadingParams
 }
 
 const sampleVersion = `-- name: SampleVersion :one
-SELECT v.id FROM media_versions v JOIN media_assets a ON a.id = v.asset_id WHERE v.object_key = ? AND a.owner_id = ? AND deleted_at_ms IS NULL
+SELECT v.id FROM media_versions v JOIN media_assets a ON a.id = v.asset_id WHERE v.object_key = ? AND a.owner_id = ? AND peer_room_id IS NULL AND deleted_at_ms IS NULL
 `
 
 type SampleVersionParams struct {
@@ -351,7 +352,7 @@ func (q *Queries) SampleVersion(ctx context.Context, arg SampleVersionParams) (s
 }
 
 const setCover = `-- name: SetCover :exec
-UPDATE media_assets SET cover_object_key = ? WHERE id = ? AND owner_id = ? AND deleted_at_ms IS NULL
+UPDATE media_assets SET cover_object_key = ? WHERE id = ? AND owner_id = ? AND peer_room_id IS NULL AND deleted_at_ms IS NULL
 `
 
 type SetCoverParams struct {

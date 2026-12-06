@@ -33,13 +33,14 @@ WHERE ((sqlc.arg(scope)='created' AND r.creator_id=sqlc.arg(viewer)) OR (sqlc.ar
 AND (r.updated_at_ms < sqlc.arg(before_ms) OR (r.updated_at_ms=sqlc.arg(before_ms) AND r.id<sqlc.arg(before_id)))
 ORDER BY r.updated_at_ms DESC,r.id DESC LIMIT 31;
 -- name: Watchable :one
-SELECT a.title,v.duration_ms,v.object_key,a.id AS asset_id,a.owner_id,a.revision,a.publication_status,
+SELECT a.title,v.duration_ms,v.object_key,v.size_bytes,v.file_sha256,COALESCE(a.peer_room_id,'') AS peer_room,a.id AS asset_id,a.owner_id,a.revision,a.publication_status,
        COALESCE(rg.room_id,'') AS granted_room FROM media_versions v JOIN media_assets a ON a.id=v.asset_id
 LEFT JOIN media_user_grants ug ON ug.asset_id=a.id AND ug.user_id=sqlc.arg(viewer)
 LEFT JOIN media_room_grants rg ON rg.asset_id=a.id AND rg.room_id=sqlc.arg(room_id)
 WHERE v.id=sqlc.arg(version_id) AND v.status='ready' AND a.deleted_at_ms IS NULL AND a.playback_blocked=0
-AND (a.publication_status='published' OR a.owner_id=sqlc.arg(viewer)
- OR ug.user_id IS NOT NULL OR rg.room_id IS NOT NULL);
+AND ((a.peer_room_id IS NULL AND (a.publication_status='published' OR a.owner_id=sqlc.arg(viewer)
+ OR ug.user_id IS NOT NULL OR rg.room_id IS NOT NULL))
+ OR (a.peer_room_id IS NOT NULL AND EXISTS (SELECT 1 FROM rooms pr WHERE pr.id=sqlc.arg(room_id) AND pr.id=a.peer_room_id AND pr.status='active' AND pr.media_version_id=v.id)));
 -- name: LockAssetForVersion :one
 SELECT a.id FROM media_assets a JOIN media_versions v ON v.asset_id=a.id WHERE v.id=? FOR SHARE;
 -- name: InviteByHash :one

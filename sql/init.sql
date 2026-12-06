@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS verification_send_limits (
 CREATE TABLE IF NOT EXISTS media_assets (
     id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY COMMENT '片库条目 ID',
     owner_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '所有者，对应登录用户',
+    peer_room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NULL COMMENT 'P2P room scope; NULL for COS assets',
     title VARCHAR(200) NOT NULL COMMENT '片库显示标题',
     description TEXT NOT NULL COMMENT '视频简介，可留空',
     category VARCHAR(64) NOT NULL DEFAULT '' COMMENT '用户填写的分类',
