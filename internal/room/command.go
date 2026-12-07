@@ -71,9 +71,11 @@ func (v Settings) valid() bool {
 }
 
 type Command struct {
+	deletedOwner     bool
 	Peer             *PeerSource `json:"peer_source,omitempty"`
 	providerLost     bool
 	AnnotationID     string   `json:"annotation_id,omitempty"`
+	AssetRevision    int64    `json:"asset_revision,omitempty"`
 	ExpectedRevision int64    `json:"expected_revision,omitempty"`
 	Drawing          *Drawing `json:"drawing,omitempty"`
 	Body             string   `json:"body,omitempty"`
@@ -148,8 +150,19 @@ func (s *Service) Create(ctx context.Context, actor string, c Command) (Ack, err
 	if err != nil {
 		return Ack{}, err
 	}
-	if count >= int64(s.limit) {
-		return Ack{}, &Fault{"ROOM_OWNER_LIMIT_REACHED", fmt.Sprintf("已有 %d 个进行中的房间，请结束其中一个再创建", s.limit), 409}
+	limits, err := q.PlatformLimits(ctx)
+	if err != nil {
+		return Ack{}, err
+	}
+	ownerLimit := s.limit
+	if limits.OwnerRooms > 0 {
+		ownerLimit = int(limits.OwnerRooms)
+	}
+	if limits.RoomCapacity > 0 && c.Capacity > limits.RoomCapacity {
+		return Ack{}, ErrFull
+	}
+	if count >= int64(ownerLimit) {
+		return Ack{}, &Fault{"ROOM_OWNER_LIMIT_REACHED", fmt.Sprintf("已有 %d 个进行中的房间，请结束其中一个再创建", ownerLimit), 409}
 	}
 	id := newID()
 	now := time.Now().UnixMilli()
@@ -157,7 +170,11 @@ func (s *Service) Create(ctx context.Context, actor string, c Command) (Ack, err
 		c.MediaVersionID = newID()
 		err = c.Peer.create(ctx, q, id, actor, c.MediaVersionID, now)
 	} else {
-		err = checkWatch(ctx, q, actor, "", c.MediaVersionID)
+		var video roomdb.WatchableRow
+		video, err = lockedVideo(ctx, q, actor, "", c.MediaVersionID)
+		if err == nil && c.AssetRevision != 0 && c.AssetRevision != video.Revision {
+			return Ack{}, errMediaChanged
+		}
 	}
 	if err != nil {
 		return Ack{}, err
@@ -165,6 +182,11 @@ func (s *Service) Create(ctx context.Context, actor string, c Command) (Ack, err
 	err = q.NewRoom(ctx, roomdb.NewRoomParams{ID: id, CreatorID: actor, OwnerID: actor, MediaVersionID: c.MediaVersionID, Name: c.Name, Description: c.Description, Capacity: c.Capacity, JoinPolicy: c.JoinPolicy, CreatedAtMs: now, UpdatedAtMs: now})
 	if err != nil {
 		return Ack{}, err
+	}
+	if limits.InviteHours < 24 {
+		if err = q.UpdateInviteRules(ctx, roomdb.UpdateInviteRulesParams{ID: id, InviteValidHours: limits.InviteHours}); err != nil {
+			return Ack{}, err
+		}
 	}
 	if err = q.RecordRoomMedia(ctx, roomdb.RecordRoomMediaParams{RoomID: id, MediaVersionID: c.MediaVersionID, MediaEpoch: 1, FirstSeq: 1}); err != nil {
 		return Ack{}, err
@@ -223,6 +245,11 @@ func (s *Service) ForceEnd(ctx context.Context, id, actor, commandID, reason str
 
 var errOwnerChanged = &Fault{"OWNER_CHANGED", "房主刚刚变更，请重试", 409}
 
+func (s *Service) ArchiveDeletedOwner(ctx context.Context, id, actor string) error {
+	_, err := s.apply(ctx, id, actor, Command{ID: newID(), Type: "room.end", deletedOwner: true}, false)
+	return err
+}
+
 func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, error) {
 	if c.Type == "admin.force_end" {
 		return Ack{}, ErrDenied
@@ -257,7 +284,12 @@ func (s *Service) apply(ctx context.Context, id, actor string, c Command, forced
 			return Ack{}, e
 		}
 	}
-	if c.Type == "room.owner.transfer" || c.Type == "room.end" {
+	if c.deletedOwner {
+		var locked string
+		if err = tx.QueryRowContext(ctx, "SELECT id FROM users WHERE id=? AND status='deleted' FOR UPDATE", actor).Scan(&locked); err != nil {
+			return Ack{}, err
+		}
+	} else if c.Type == "room.owner.transfer" || c.Type == "room.end" {
 		if err = lockOwners(ctx, q, actor, c); err != nil {
 			return Ack{}, err
 		}
@@ -386,6 +418,13 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 		if err != nil {
 			return "", nil, err
 		}
+		limits, err := q.PlatformLimits(ctx)
+		if err != nil {
+			return "", nil, err
+		}
+		if limits.RoomCapacity > 0 && c.Capacity > limits.RoomCapacity && c.Capacity > r.Capacity {
+			return "", nil, ErrFull
+		}
 		if int64(c.Capacity) < count {
 			return "", nil, &Fault{"CAPACITY_TOO_SMALL", "人数上限不能低于当前成员数", 409}
 		}
@@ -432,7 +471,11 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 		if c.MaxUses != nil {
 			uses = *c.MaxUses
 		}
-		if hours < 1 || hours > 720 || uses < 0 {
+		limits, err := q.PlatformLimits(ctx)
+		if err != nil {
+			return "", nil, err
+		}
+		if hours < 1 || hours > limits.InviteHours || uses < 0 {
 			return "", nil, ErrInput
 		}
 		if hours == r.InviteValidHours && uses == r.InviteMaxUses {
@@ -464,7 +507,12 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 			now = max(now, current.CreatedAtMs+1)
 		}
 		if c.ValidHours == nil {
-			c.ValidHours = &r.InviteValidHours
+			limits, err := q.PlatformLimits(ctx)
+			if err != nil {
+				return "", nil, err
+			}
+			hours := min(r.InviteValidHours, limits.InviteHours)
+			c.ValidHours = &hours
 		}
 		if c.MaxUses == nil && r.InviteMaxUses > 0 {
 			c.MaxUses = &r.InviteMaxUses
@@ -498,7 +546,11 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 		if err != nil {
 			return "", nil, err
 		}
-		if count >= int64(r.Capacity) {
+		limits, err := q.PlatformLimits(ctx)
+		if err != nil {
+			return "", nil, err
+		}
+		if (limits.RoomCapacity > 0 && count >= int64(limits.RoomCapacity)) || count >= int64(r.Capacity) {
 			return "", nil, ErrFull
 		}
 		if err = checkWatch(ctx, q, actor, r.ID, r.MediaVersionID); err != nil {

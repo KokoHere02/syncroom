@@ -273,7 +273,7 @@ func (q *Queries) LockRoom(ctx context.Context, id string) (Room, error) {
 }
 
 const lockSwitchAsset = `-- name: LockSwitchAsset :one
-SELECT a.id FROM media_assets a JOIN media_versions v ON v.asset_id=a.id WHERE v.id=? FOR UPDATE
+SELECT a.id FROM media_assets a JOIN media_versions v ON v.asset_id=a.id WHERE v.id=? AND v.lifecycle='active' AND v.blocked=0 FOR UPDATE
 `
 
 func (q *Queries) LockSwitchAsset(ctx context.Context, id string) (string, error) {
@@ -540,6 +540,23 @@ func (q *Queries) NewRoom(ctx context.Context, arg NewRoomParams) error {
 	return err
 }
 
+const platformLimits = `-- name: PlatformLimits :one
+SELECT room_capacity,owner_rooms,invite_hours FROM platform_rules WHERE id=1 FOR SHARE
+`
+
+type PlatformLimitsRow struct {
+	RoomCapacity int32
+	OwnerRooms   int32
+	InviteHours  int32
+}
+
+func (q *Queries) PlatformLimits(ctx context.Context) (PlatformLimitsRow, error) {
+	row := q.db.QueryRowContext(ctx, platformLimits)
+	var i PlatformLimitsRow
+	err := row.Scan(&i.RoomCapacity, &i.OwnerRooms, &i.InviteHours)
+	return i, err
+}
+
 const receipt = `-- name: Receipt :one
 SELECT request_hash,result FROM command_receipts WHERE room_id=? AND actor_id=? AND command_id=?
 `
@@ -755,8 +772,8 @@ SELECT a.title,v.duration_ms,v.object_key,v.size_bytes,v.file_sha256,COALESCE(a.
        COALESCE(rg.room_id,'') AS granted_room FROM media_versions v JOIN media_assets a ON a.id=v.asset_id
 LEFT JOIN media_user_grants ug ON ug.asset_id=a.id AND ug.user_id=?
 LEFT JOIN media_room_grants rg ON rg.asset_id=a.id AND rg.room_id=?
-WHERE v.id=? AND v.status='ready' AND a.deleted_at_ms IS NULL AND a.playback_blocked=0
-AND ((a.peer_room_id IS NULL AND (a.publication_status='published' OR a.owner_id=?
+WHERE v.id=? AND v.status='ready' AND v.blocked=0 AND v.lifecycle IN ('active','history') AND (?<>'' OR v.lifecycle='active') AND a.deleted_at_ms IS NULL AND a.playback_blocked=0
+AND ((a.peer_room_id IS NULL AND ((a.publication_status='published' AND (v.lifecycle='active' OR v.was_public)) OR a.owner_id=?
  OR ug.user_id IS NOT NULL OR rg.room_id IS NOT NULL))
  OR (a.peer_room_id IS NOT NULL AND EXISTS (SELECT 1 FROM rooms pr WHERE pr.id=? AND pr.id=a.peer_room_id AND pr.status='active' AND pr.media_version_id=v.id)))
 `
@@ -786,6 +803,7 @@ func (q *Queries) Watchable(ctx context.Context, arg WatchableParams) (Watchable
 		arg.Viewer,
 		arg.RoomID,
 		arg.VersionID,
+		arg.RoomID,
 		arg.Viewer,
 		arg.RoomID,
 	)

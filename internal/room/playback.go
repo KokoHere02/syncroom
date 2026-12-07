@@ -148,6 +148,9 @@ func changeMedia(ctx context.Context, q *roomdb.Queries, r roomdb.Room, actor st
 	if err != nil {
 		return "", nil, err
 	}
+	if c.AssetRevision != 0 && v.Revision != c.AssetRevision {
+		return "", nil, errMediaChanged
+	}
 	if v.DurationMs <= 0 {
 		return "", nil, errDuration
 	}

@@ -154,7 +154,15 @@ func (s *Service) changeMember(ctx context.Context, q *roomdb.Queries, r roomdb.
 		if err != nil {
 			return err
 		}
-		if count >= int64(s.limit) {
+		limits, err := q.PlatformLimits(ctx)
+		if err != nil {
+			return err
+		}
+		ownerLimit := s.limit
+		if limits.OwnerRooms > 0 {
+			ownerLimit = int(limits.OwnerRooms)
+		}
+		if count >= int64(ownerLimit) {
 			return &Fault{"ROOM_OWNER_LIMIT_REACHED", "对方的进行中房间已达上限，请选择其他成员", 409}
 		}
 		video, e := q.Watchable(ctx, roomdb.WatchableParams{RoomID: r.ID, Viewer: actor, VersionID: r.MediaVersionID})

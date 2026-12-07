@@ -22,11 +22,15 @@ func tokenFor(key []byte, id string) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 func (s *Service) createInvite(ctx context.Context, q *roomdb.Queries, id, actor, inviteID string, c Command, now int64) error {
-	hours := int32(24)
+	limits, limitErr := q.PlatformLimits(ctx)
+	if limitErr != nil {
+		return limitErr
+	}
+	hours := min(int32(24), limits.InviteHours)
 	if c.ValidHours != nil {
 		hours = *c.ValidHours
 	}
-	if hours < 1 || hours > 24*30 || (c.MaxUses != nil && *c.MaxUses < 1) {
+	if hours < 1 || hours > limits.InviteHours || (c.MaxUses != nil && *c.MaxUses < 1) {
 		return ErrInput
 	}
 	hash := sha256.Sum256([]byte(tokenFor(s.inviteKey[:], inviteID)))
@@ -163,6 +167,7 @@ type InviteRules struct {
 	MaxUses    int32 `json:"max_uses"`
 }
 type Snapshot struct {
+	AssetID     string       `json:"asset_id,omitempty"`
 	Peer        *PeerSource  `json:"peer_source,omitempty"`
 	MediaEpoch  int64        `json:"media_epoch"`
 	Playback    *Playback    `json:"playback,omitempty"`
@@ -232,6 +237,7 @@ func (s *Service) Snapshot(ctx context.Context, id, actor string) (Snapshot, err
 		out.Playback = &p
 		out.Title = video.Title
 		out.MediaVersionID = r.MediaVersionID
+		out.AssetID = video.AssetID
 		switch {
 		case video.PeerRoom == id:
 			out.Access = "peer"
@@ -329,6 +335,13 @@ type Page struct {
 
 func (s *Service) List(ctx context.Context, actor, scope, cursor, asset string) (Page, error) {
 	p := Page{Items: []Summary{}, Limit: s.limit}
+	limits, limitErr := s.q.PlatformLimits(ctx)
+	if limitErr != nil {
+		return p, limitErr
+	}
+	if limits.OwnerRooms > 0 {
+		p.Limit = int(limits.OwnerRooms)
+	}
 	if (scope != "created" && scope != "joined" && !(scope == "all" && asset != "")) ||
 		(asset != "" && !uuidPattern.MatchString(asset)) {
 		return p, ErrInput

@@ -190,7 +190,9 @@ func TestMySQLAnnotationRevisionsAndRecovery(t *testing.T) {
 		t.Fatal("rollback failed", ack)
 	}
 	otherVersion := newID()
-	exec("INSERT INTO media_versions(id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES (?,?,?,'ready',6000,2)", otherVersion, asset, otherVersion)
+	secondAsset := newID()
+	exec("INSERT INTO media_assets(id,owner_id,title,description,publication_status,created_at_ms) VALUES (?,?,'second lesson','','published',2)", secondAsset, owner)
+	exec("INSERT INTO media_versions(id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES (?,?,?,'ready',6000,2)", otherVersion, secondAsset, otherVersion)
 	apply(owner, Command{Type: "room.media.change", MediaEpoch: 1, MediaVersionID: otherVersion})
 	view := url.Values{"media_version_id": {otherVersion}}
 	page, err = s.Annotations(ctx, room.RoomID, owner, view)
