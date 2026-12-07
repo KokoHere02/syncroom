@@ -39,6 +39,8 @@ var (
 )
 
 type objectStore interface {
+	Delete(context.Context, string) error
+	DeleteCovers(context.Context, string, string) error
 	Begin(context.Context, string) (string, error)
 	Abort(context.Context, string, string) error
 	Parts(context.Context, string, string) ([]cos.Object, error)
@@ -212,11 +214,16 @@ func newID() string {
 }
 
 func (s *Service) save(ctx context.Context, owner string, m Metadata, v catalogdb.CreateVersionParams) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if v.ExpectedSizeBytes > 0 {
+		if err = s.reserve(ctx, tx, owner, v.ExpectedSizeBytes); err != nil {
+			return err
+		}
+	}
 	q := s.q.WithTx(tx)
 	err = q.CreateAsset(ctx, catalogdb.CreateAssetParams{
 		ID: v.AssetID, OwnerID: owner, CreatedAtMs: v.UpdatedAtMs,
@@ -228,6 +235,12 @@ func (s *Service) save(ctx context.Context, owner string, m Metadata, v catalogd
 	if err = q.CreateVersion(ctx, v); err != nil {
 		return err
 	}
+	if _, err = tx.ExecContext(ctx, "UPDATE media_assets SET current_version_id=? WHERE id=?", v.ID, v.AssetID); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE media_versions SET created_at_ms=? WHERE id=?", v.UpdatedAtMs, v.ID); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -235,20 +248,12 @@ func (s *Service) Start(ctx context.Context, owner string, m Metadata, size int6
 	if !m.valid() || !digestPattern.MatchString(sha) {
 		return "", ErrInput
 	}
-	if size <= 0 || size > s.maxBytes {
+	if size <= 0 {
 		return "", ErrSize
 	}
 	v := catalogdb.CreateVersionParams{ID: newID(), AssetID: newID(), Status: "uploading", ExpectedSizeBytes: size, FileSha256: sha, UpdatedAtMs: time.Now().UnixMilli()}
 	v.ObjectKey = "media/" + v.ID + ".mp4"
-	var err error
-	v.UploadID, err = s.store.Begin(ctx, v.ObjectKey)
-	if err != nil {
-		return "", err
-	}
-	if err = s.save(ctx, owner, m, v); err != nil {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		_ = s.store.Abort(cleanup, v.ObjectKey, v.UploadID)
+	if err := s.save(ctx, owner, m, v); err != nil {
 		return "", err
 	}
 	return v.ID, nil
@@ -296,6 +301,22 @@ func partLength(total int64, n int) int64 {
 	return min(left, PartSize)
 }
 
+func (s *Service) beginUpload(ctx context.Context, v catalogdb.MediaVersion) (string, error) {
+	fresh, err := s.store.Begin(ctx, v.ObjectKey)
+	if err != nil {
+		return "", err
+	}
+	if err = s.q.RestartUpload(ctx, catalogdb.RestartUploadParams{ID: v.ID, UploadID: fresh, UpdatedAtMs: time.Now().UnixMilli()}); err != nil {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if abortErr := s.store.Abort(cleanup, v.ObjectKey, fresh); abortErr != nil && !storage.Missing(abortErr) {
+			slog.Warn("multipart abort deferred to bucket lifecycle", "version_id", v.ID)
+		}
+		return "", err
+	}
+	return fresh, nil
+}
+
 func (s *Service) Parts(ctx context.Context, owner, id string) ([]int, error) {
 	unlock := s.lock(id)
 	defer unlock()
@@ -303,22 +324,20 @@ func (s *Service) Parts(ctx context.Context, owner, id string) ([]int, error) {
 	if err != nil {
 		return nil, err
 	}
+	if v.UpdatedAtMs < time.Now().Add(-24*time.Hour).UnixMilli() {
+		return nil, ErrExpired
+	}
 	if v.Status != "uploading" {
 		return nil, ErrState
 	}
-	parts, err := s.store.Parts(ctx, v.ObjectKey, v.UploadID)
-	if storage.Missing(err) {
+	var parts []cos.Object
+	if v.UploadID != "" {
+		parts, err = s.store.Parts(ctx, v.ObjectKey, v.UploadID)
+	}
+	if v.UploadID == "" || storage.Missing(err) {
 		// The bucket lifecycle may have discarded an idle multipart session.
-		fresh, err := s.store.Begin(ctx, v.ObjectKey)
-		if err != nil {
-			return nil, err
-		}
-		err = s.q.RestartUpload(ctx, catalogdb.RestartUploadParams{ID: id, UploadID: fresh, UpdatedAtMs: time.Now().UnixMilli()})
-		if err != nil {
-			_ = s.store.Abort(ctx, v.ObjectKey, fresh)
-			return nil, err
-		}
-		return []int{}, nil
+		_, err = s.beginUpload(ctx, v)
+		return []int{}, err
 	}
 	if err != nil {
 		return nil, err
@@ -333,9 +352,14 @@ func (s *Service) Parts(ctx context.Context, owner, id string) ([]int, error) {
 }
 
 func (s *Service) PartURL(ctx context.Context, owner, id string, n int, md5 string) (string, error) {
+	unlock := s.lock(id)
+	defer unlock()
 	v, err := s.version(ctx, owner, id)
 	if err != nil {
 		return "", err
+	}
+	if v.UpdatedAtMs < time.Now().Add(-24*time.Hour).UnixMilli() {
+		return "", ErrExpired
 	}
 	if v.Status != "uploading" {
 		return "", ErrState
@@ -344,6 +368,15 @@ func (s *Service) PartURL(ctx context.Context, owner, id string, n int, md5 stri
 	size := partLength(v.ExpectedSizeBytes, n)
 	if err != nil || len(sum) != 16 || size == 0 {
 		return "", ErrInput
+	}
+	if v.UploadID == "" {
+		v.UploadID, err = s.beginUpload(ctx, v)
+		if err != nil {
+			return "", err
+		}
+	}
+	if _, err = s.db.ExecContext(ctx, "UPDATE media_versions SET updated_at_ms=? WHERE id=? AND storage_state='allocated'", time.Now().UnixMilli(), id); err != nil {
+		return "", err
 	}
 	return s.store.SignPart(ctx, v.ObjectKey, v.UploadID, n, size, md5)
 }
@@ -377,6 +410,9 @@ func (s *Service) Finish(ctx context.Context, owner, id string) error {
 		return storage.ErrUnsupported
 	}
 	// After a lost completion response the immutable object may already exist.
+	if v.Status == "uploading" && v.UploadID == "" {
+		return ErrIncomplete
+	}
 	size, err := s.store.Size(ctx, v.ObjectKey)
 	if storage.Missing(err) && v.UploadID != "" {
 		parts, e := s.store.Parts(ctx, v.ObjectKey, v.UploadID)
@@ -436,6 +472,9 @@ func (s *Service) RecoverChecks(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		}
+		if err := s.cleanupVersions(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("media cleanup pending")
 		}
 		versions, err := s.q.MissingDurations(ctx, afterID)
 		if err == nil {

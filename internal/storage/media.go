@@ -66,6 +66,40 @@ func (s *Store) Abort(ctx context.Context, key, id string) error {
 	return err
 }
 
+func (s *Store) Delete(ctx context.Context, key string) error {
+	_, err := s.client.Object.Delete(ctx, key)
+	if Missing(err) {
+		return nil
+	}
+	return err
+}
+
+// DeleteCovers removes cover revisions under a deleted asset's exclusive prefix.
+func (s *Store) DeleteCovers(ctx context.Context, asset, sample string) error {
+	prefix := "covers/" + asset + "/"
+	options := &cos.BucketGetOptions{Prefix: prefix, MaxKeys: 100}
+	for {
+		page, _, err := s.client.Bucket.Get(ctx, options)
+		if err != nil {
+			return err
+		}
+		for _, item := range page.Contents {
+			if item.Key != sample && strings.HasPrefix(item.Key, prefix) {
+				if err = s.Delete(ctx, item.Key); err != nil {
+					return err
+				}
+			}
+		}
+		if !page.IsTruncated {
+			return nil
+		}
+		if page.NextMarker == "" || page.NextMarker == options.Marker {
+			return errors.New("invalid cover pagination")
+		}
+		options.Marker = page.NextMarker
+	}
+}
+
 func Missing(err error) bool {
 	var e *cos.ErrorResponse
 	return errors.As(err, &e) && e.Response != nil && e.Response.StatusCode == 404

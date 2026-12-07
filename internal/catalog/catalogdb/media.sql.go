@@ -111,7 +111,7 @@ SELECT a.id, a.title, a.description, a.category, a.cover_object_key, a.tags, a.p
        v.id AS version_id,
        v.status, v.size_bytes, v.expected_size_bytes, v.duration_ms, v.error_code, v.file_sha256
 FROM media_assets a JOIN media_versions v ON v.asset_id = a.id
-WHERE a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL AND a.owner_id = ? AND (? = 0 OR v.status = 'ready')
+WHERE v.lifecycle='active' AND a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL AND a.owner_id = ? AND (? = 0 OR v.status = 'ready')
 ORDER BY a.created_at_ms DESC, a.id DESC
 `
 
@@ -215,7 +215,7 @@ func (q *Queries) MissingDurations(ctx context.Context, id string) ([]MissingDur
 }
 
 const ownedAsset = `-- name: OwnedAsset :one
-SELECT id, owner_id, peer_room_id, title, description, category, cover_object_key, created_at_ms, tags, publication_status, rights_source, playback_blocked, revision, deleted_at_ms FROM media_assets WHERE id = ? AND owner_id = ? AND peer_room_id IS NULL AND deleted_at_ms IS NULL
+SELECT id, owner_id, peer_room_id, title, description, category, cover_object_key, created_at_ms, tags, publication_status, rights_source, playback_blocked, revision, deleted_at_ms, curated, catalog_category, catalog_tags, current_version_id, published_version_id FROM media_assets WHERE id = ? AND owner_id = ? AND peer_room_id IS NULL AND deleted_at_ms IS NULL
 `
 
 type OwnedAssetParams struct {
@@ -241,12 +241,17 @@ func (q *Queries) OwnedAsset(ctx context.Context, arg OwnedAssetParams) (MediaAs
 		&i.PlaybackBlocked,
 		&i.Revision,
 		&i.DeletedAtMs,
+		&i.Curated,
+		&i.CatalogCategory,
+		&i.CatalogTags,
+		&i.CurrentVersionID,
+		&i.PublishedVersionID,
 	)
 	return i, err
 }
 
 const ownedVersion = `-- name: OwnedVersion :one
-SELECT v.id, v.asset_id, v.object_key, v.status, v.upload_id, v.file_sha256, v.expected_size_bytes, v.size_bytes, v.duration_ms, v.error_code, v.updated_at_ms FROM media_versions v JOIN media_assets a ON a.id = v.asset_id WHERE v.id = ? AND a.owner_id = ? AND peer_room_id IS NULL AND deleted_at_ms IS NULL
+SELECT v.id, v.asset_id, v.object_key, v.status, v.upload_id, v.file_sha256, v.expected_size_bytes, v.size_bytes, v.duration_ms, v.error_code, v.updated_at_ms, v.version_no, v.lifecycle, v.was_public, v.blocked, v.operation_id, v.operation_revision, v.review_note, v.created_at_ms, v.failed_at_ms, v.storage_state FROM media_versions v JOIN media_assets a ON a.id = v.asset_id WHERE (v.storage_state='allocated' OR v.status='failed') AND v.id = ? AND a.owner_id = ? AND peer_room_id IS NULL AND deleted_at_ms IS NULL
 `
 
 type OwnedVersionParams struct {
@@ -269,13 +274,23 @@ func (q *Queries) OwnedVersion(ctx context.Context, arg OwnedVersionParams) (Med
 		&i.DurationMs,
 		&i.ErrorCode,
 		&i.UpdatedAtMs,
+		&i.VersionNo,
+		&i.Lifecycle,
+		&i.WasPublic,
+		&i.Blocked,
+		&i.OperationID,
+		&i.OperationRevision,
+		&i.ReviewNote,
+		&i.CreatedAtMs,
+		&i.FailedAtMs,
+		&i.StorageState,
 	)
 	return i, err
 }
 
 const pendingChecks = `-- name: PendingChecks :many
 SELECT v.id, a.owner_id FROM media_versions v JOIN media_assets a ON a.id = v.asset_id
-WHERE a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL AND v.status = 'processing' AND v.updated_at_ms < ? ORDER BY v.updated_at_ms LIMIT 10
+WHERE a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL AND v.storage_state='allocated' AND v.status = 'processing' AND v.updated_at_ms < ? ORDER BY v.updated_at_ms LIMIT 10
 `
 
 type PendingChecksRow struct {
@@ -367,17 +382,22 @@ func (q *Queries) SetCover(ctx context.Context, arg SetCoverParams) error {
 }
 
 const setFailed = `-- name: SetFailed :exec
-UPDATE media_versions SET status = 'failed', upload_id = '', error_code = ?, updated_at_ms = ? WHERE id = ?
+UPDATE media_versions SET status = 'failed', storage_state=IF(expected_size_bytes>0,'cleanup','released'),failed_at_ms=COALESCE(failed_at_ms,CAST(? AS SIGNED)), error_code = ?, updated_at_ms = ? WHERE id = ?
 `
 
 type SetFailedParams struct {
-	ErrorCode   string
 	UpdatedAtMs int64
+	ErrorCode   string
 	ID          string
 }
 
 func (q *Queries) SetFailed(ctx context.Context, arg SetFailedParams) error {
-	_, err := q.db.ExecContext(ctx, setFailed, arg.ErrorCode, arg.UpdatedAtMs, arg.ID)
+	_, err := q.db.ExecContext(ctx, setFailed,
+		arg.UpdatedAtMs,
+		arg.ErrorCode,
+		arg.UpdatedAtMs,
+		arg.ID,
+	)
 	return err
 }
 

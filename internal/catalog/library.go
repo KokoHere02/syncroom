@@ -68,11 +68,15 @@ func (s *Service) Browse(ctx context.Context, v Viewer, f Filter) (Page, error) 
 }
 
 func catalogItem(r catalogdb.BrowseCatalogRow) CatalogItem {
+	if r.Curated {
+		r.Category = r.CatalogCategory
+		r.Tags = r.CatalogTags
+	}
 	return CatalogItem{
 		Video: Video{
 			Metadata: Metadata{Title: r.Title, Category: r.Category, Description: r.Description, Tags: r.Tags},
 			ID:       r.ID, VersionID: r.VersionID, Status: r.Status, DurationMS: r.DurationMs, Size: r.SizeBytes,
-			HasCover: r.CoverObjectKey != "", Publication: r.PublicationStatus, Blocked: r.PlaybackBlocked, Revision: r.Revision,
+			HasCover: r.CoverObjectKey != "", Publication: r.PublicationStatus, Blocked: r.PlaybackBlocked || r.VersionBlocked, Revision: r.Revision,
 		},
 		Provider: r.Provider, RightsSource: r.RightsSource, CreatedAtMS: r.CreatedAtMs,
 	}
@@ -158,6 +162,16 @@ func recordEvent(ctx context.Context, q *catalogdb.Queries, a catalogdb.LockMedi
 }
 
 func updateStatus(ctx context.Context, q *catalogdb.Queries, a catalogdb.LockMediaRow, status, source string, blocked bool) error {
+	if status != "published" && a.PublicationStatus == "published" {
+		if err := q.WithdrawVersionReview(ctx, a.ID); err != nil {
+			return err
+		}
+	}
+	if status == "published" {
+		if err := q.MarkPublicVersion(ctx, a.VersionID); err != nil {
+			return err
+		}
+	}
 	return q.UpdatePublication(ctx, catalogdb.UpdatePublicationParams{ID: a.ID, PublicationStatus: status, Submitting: source != "", Source: source, PlaybackBlocked: blocked})
 }
 
@@ -364,7 +378,7 @@ func (s *Service) Recipient(ctx context.Context, owner, id, identifier string) (
 	return Person{p.ID, p.Nickname}, nil
 }
 
-// ReviewSummary combines current queue sizes with seven UTC days of submissions.
+// ReviewSummary combines current queue sizes with seven Shanghai calendar days.
 type ReviewSummary struct {
 	Counts  map[string]int64 `json:"counts"`
 	Days    [7]int64         `json:"days"`
@@ -373,8 +387,8 @@ type ReviewSummary struct {
 
 func (s *Service) ReviewSummary(ctx context.Context) (ReviewSummary, error) {
 	const dayMS int64 = 86400000
-	start := time.Now().UnixMilli()/dayMS - 6
-	result := ReviewSummary{StartMS: start * dayMS, Counts: map[string]int64{"pending": 0, "published": 0, "rejected": 0, "offline": 0}}
+	start := (time.Now().UnixMilli()+28800000)/dayMS - 6
+	result := ReviewSummary{StartMS: start*dayMS - 28800000, Counts: map[string]int64{"pending": 0, "published": 0, "rejected": 0, "offline": 0}}
 	counts, err := s.q.PublicationCounts(ctx)
 	if err != nil {
 		return result, err

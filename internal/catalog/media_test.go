@@ -26,6 +26,9 @@ func TestPartBoundaries(t *testing.T) {
 	}
 }
 
+func (s *testObjects) Delete(context.Context, string) error               { return nil }
+func (s *testObjects) DeleteCovers(context.Context, string, string) error { return nil }
+
 type testObjects struct {
 	parts        []cos.Object
 	completed    bool
@@ -113,6 +116,9 @@ func TestMySQLPrivateResumableVideo(t *testing.T) {
 	}
 	if _, err = s.Play(ctx, owner, id); !errors.Is(err, ErrState) {
 		t.Fatal("unfinished playback", err)
+	}
+	if _, err = s.Parts(ctx, owner, id); err != nil {
+		t.Fatal(err)
 	}
 	store.parts = []cos.Object{{PartNumber: 1, Size: PartSize, ETag: "first"}}
 	resumed := New(db, store, PartSize*2, "")

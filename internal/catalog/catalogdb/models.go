@@ -36,7 +36,12 @@ type MediaAsset struct {
 	// 管理操作并发校验版本，避免处理已变更的投稿
 	Revision int64
 	// 删除时间，UTC 毫秒；空值表示仍在片库
-	DeletedAtMs sql.NullInt64
+	DeletedAtMs        sql.NullInt64
+	Curated            bool
+	CatalogCategory    string
+	CatalogTags        string
+	CurrentVersionID   sql.NullString
+	PublishedVersionID sql.NullString
 }
 
 type MediaVersion struct {
@@ -61,5 +66,15 @@ type MediaVersion struct {
 	// 不可播放的原因，供刷新后展示
 	ErrorCode string
 	// 最近一次业务状态变化时间，UTC 毫秒
-	UpdatedAtMs int64
+	UpdatedAtMs       int64
+	VersionNo         int32
+	Lifecycle         string
+	WasPublic         bool
+	Blocked           bool
+	OperationID       sql.NullString
+	OperationRevision int64
+	ReviewNote        string
+	CreatedAtMs       int64
+	FailedAtMs        sql.NullInt64
+	StorageState      string
 }

@@ -87,7 +87,7 @@ func (q *Queries) AssetGrants(ctx context.Context, assetID string) ([]AssetGrant
 }
 
 const browseCatalog = `-- name: BrowseCatalog :many
-SELECT a.id, a.owner_id, a.title, a.description, a.category, a.tags, a.publication_status,
+SELECT a.id, a.owner_id, a.title, a.description, a.curated,a.catalog_category,a.catalog_tags,a.category,a.tags,v.blocked version_blocked, a.publication_status,
        a.cover_object_key, a.revision, a.playback_blocked, v.id AS version_id,
        v.object_key, v.status, v.duration_ms, v.size_bytes, a.created_at_ms, u.nickname AS provider,
        CASE WHEN a.owner_id = ? OR ? = 1 THEN a.rights_source ELSE '' END AS rights_source
@@ -96,22 +96,24 @@ JOIN media_versions v ON v.asset_id = a.id
 JOIN users u ON u.id = a.owner_id
 LEFT JOIN media_user_grants g ON g.asset_id = a.id AND g.user_id = ?
 WHERE a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL
+  AND ((?='' AND v.lifecycle='active') OR (?<>'' AND (v.lifecycle IN ('active','history') OR (v.lifecycle IN ('candidate','pending','rejected') AND (a.owner_id=? OR (?=1 AND v.lifecycle='pending'))))))
+  AND (v.blocked=0 OR (?='' AND (?=1 OR a.owner_id=?)))
   AND (? = '' OR a.id = ?)
   AND (? = '' OR v.id = ?)
-  AND ((? = 1 AND a.publication_status IN ('pending','published','offline','rejected'))
+  AND ((? = 1 AND ((v.lifecycle='pending' AND a.publication_status='published') OR (v.lifecycle='active' AND a.publication_status IN ('pending','published','offline','rejected'))))
        OR (? = 0 AND (
           (a.owner_id = ? AND (v.status = 'ready' OR ? = 1))
-          OR (v.status = 'ready' AND a.playback_blocked = 0 AND (a.publication_status = 'published' OR g.user_id IS NOT NULL
-            OR EXISTS (SELECT 1 FROM media_room_grants rg JOIN rooms r ON r.id=rg.room_id
-                       WHERE rg.asset_id=a.id AND r.id=? AND r.owner_id=? AND r.status='active'))))))
+          OR (v.status = 'ready' AND a.playback_blocked = 0 AND ((a.publication_status = 'published' AND (v.lifecycle='active' OR v.was_public=1)) OR (v.lifecycle IN ('active','history') AND g.user_id IS NOT NULL)
+            OR (v.lifecycle IN ('active','history') AND EXISTS (SELECT 1 FROM media_room_grants rg JOIN rooms r ON r.id=rg.room_id
+                       WHERE rg.asset_id=a.id AND r.id=? AND r.owner_id=? AND r.status='active')))))))
   AND (? = 'all'
        OR (? = 'public' AND a.publication_status = 'published')
        OR (? = 'private' AND a.publication_status <> 'published')
        OR (? = 1 AND a.publication_status = ?))
   AND (LOCATE(LOWER(?),LOWER(a.title)) > 0
-       OR LOCATE(LOWER(?),LOWER(a.tags)) > 0
-       OR LOCATE(LOWER(?),LOWER(a.category)) > 0)
-  AND (? = '' OR LOWER(a.category) = LOWER(?))
+       OR LOCATE(LOWER(?),LOWER(IF(a.curated,a.catalog_tags,a.tags))) > 0
+       OR LOCATE(LOWER(?),LOWER(u.nickname))>0 OR LOCATE(LOWER(?),LOWER(IF(a.curated,a.catalog_category,a.category))) > 0)
+  AND (? = '' OR LOWER(IF(a.curated,a.catalog_category,a.category)) = LOWER(?))
 ORDER BY a.created_at_ms DESC, a.id DESC
 LIMIT ? OFFSET ?
 `
@@ -119,8 +121,8 @@ LIMIT ? OFFSET ?
 type BrowseCatalogParams struct {
 	Viewer         string
 	Moderation     interface{}
-	AssetFilter    string
 	VersionFilter  string
+	AssetFilter    string
 	SingleItem     interface{}
 	PickerRoom     string
 	Scope          string
@@ -135,8 +137,12 @@ type BrowseCatalogRow struct {
 	OwnerID           string
 	Title             string
 	Description       string
+	Curated           bool
+	CatalogCategory   string
+	CatalogTags       string
 	Category          string
 	Tags              string
+	VersionBlocked    bool
 	PublicationStatus string
 	CoverObjectKey    string
 	Revision          int64
@@ -154,6 +160,13 @@ type BrowseCatalogRow struct {
 func (q *Queries) BrowseCatalog(ctx context.Context, arg BrowseCatalogParams) ([]BrowseCatalogRow, error) {
 	rows, err := q.db.QueryContext(ctx, browseCatalog,
 		arg.Viewer,
+		arg.Moderation,
+		arg.Viewer,
+		arg.VersionFilter,
+		arg.VersionFilter,
+		arg.Viewer,
+		arg.Moderation,
+		arg.VersionFilter,
 		arg.Moderation,
 		arg.Viewer,
 		arg.AssetFilter,
@@ -174,6 +187,7 @@ func (q *Queries) BrowseCatalog(ctx context.Context, arg BrowseCatalogParams) ([
 		arg.Keyword,
 		arg.Keyword,
 		arg.Keyword,
+		arg.Keyword,
 		arg.CategoryFilter,
 		arg.CategoryFilter,
 		arg.Limit,
@@ -191,8 +205,12 @@ func (q *Queries) BrowseCatalog(ctx context.Context, arg BrowseCatalogParams) ([
 			&i.OwnerID,
 			&i.Title,
 			&i.Description,
+			&i.Curated,
+			&i.CatalogCategory,
+			&i.CatalogTags,
 			&i.Category,
 			&i.Tags,
+			&i.VersionBlocked,
 			&i.PublicationStatus,
 			&i.CoverObjectKey,
 			&i.Revision,
@@ -282,7 +300,7 @@ func (q *Queries) GrantViewer(ctx context.Context, arg GrantViewerParams) error 
 const lockMedia = `-- name: LockMedia :one
 SELECT a.id, a.owner_id, a.publication_status, a.playback_blocked, a.revision, v.id AS version_id, v.status
 FROM media_assets a JOIN media_versions v ON v.asset_id = a.id
-WHERE a.id = ? AND a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL FOR UPDATE
+WHERE a.id = ? AND v.lifecycle='active' AND a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL FOR UPDATE
 `
 
 type LockMediaRow struct {
@@ -308,6 +326,15 @@ func (q *Queries) LockMedia(ctx context.Context, id string) (LockMediaRow, error
 		&i.Status,
 	)
 	return i, err
+}
+
+const markPublicVersion = `-- name: MarkPublicVersion :exec
+UPDATE media_versions SET was_public=1 WHERE id=?
+`
+
+func (q *Queries) MarkPublicVersion(ctx context.Context, id string) error {
+	_, err := q.db.ExecContext(ctx, markPublicVersion, id)
+	return err
 }
 
 const publicationCounts = `-- name: PublicationCounts :many
@@ -389,7 +416,7 @@ func (q *Queries) RevokeViewer(ctx context.Context, arg RevokeViewerParams) (int
 }
 
 const submissionTrend = `-- name: SubmissionTrend :many
-SELECT CAST(FLOOR(created_at_ms / 86400000) AS SIGNED) AS day_number, COUNT(*) AS amount
+SELECT CAST(FLOOR((created_at_ms+28800000) / 86400000) AS SIGNED) AS day_number, COUNT(*) AS amount
 FROM media_events WHERE action = 'submit' AND created_at_ms >= ?
 GROUP BY day_number ORDER BY day_number
 `
@@ -423,7 +450,7 @@ func (q *Queries) SubmissionTrend(ctx context.Context, createdAtMs int64) ([]Sub
 }
 
 const updatePublication = `-- name: UpdatePublication :exec
-UPDATE media_assets SET publication_status = ?, rights_source = CASE WHEN ? = 1 THEN ? ELSE rights_source END,
+UPDATE media_assets SET publication_status = ?, published_version_id=IF(?='published',current_version_id,NULL), rights_source = CASE WHEN ? = 1 THEN ? ELSE rights_source END,
 playback_blocked = ?, revision = revision + 1 WHERE id = ?
 `
 
@@ -438,10 +465,20 @@ type UpdatePublicationParams struct {
 func (q *Queries) UpdatePublication(ctx context.Context, arg UpdatePublicationParams) error {
 	_, err := q.db.ExecContext(ctx, updatePublication,
 		arg.PublicationStatus,
+		arg.PublicationStatus,
 		arg.Submitting,
 		arg.Source,
 		arg.PlaybackBlocked,
 		arg.ID,
 	)
+	return err
+}
+
+const withdrawVersionReview = `-- name: WithdrawVersionReview :exec
+UPDATE media_versions SET lifecycle='candidate' WHERE asset_id=? AND lifecycle='pending'
+`
+
+func (q *Queries) WithdrawVersionReview(ctx context.Context, assetID string) error {
+	_, err := q.db.ExecContext(ctx, withdrawVersionReview, assetID)
 	return err
 }

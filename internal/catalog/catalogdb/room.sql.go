@@ -148,8 +148,8 @@ JOIN media_versions v ON v.id=? JOIN media_assets a ON a.id=v.asset_id
 LEFT JOIN media_user_grants ug ON ug.asset_id=a.id AND ug.user_id=?
 LEFT JOIN media_room_grants rg ON rg.asset_id=a.id AND rg.room_id=r.id
 WHERE r.id=? AND (v.id=r.media_version_id OR ((r.status='ended' OR ?=1) AND EXISTS (SELECT 1 FROM room_media_history h WHERE h.room_id=r.id AND h.media_version_id=v.id)))
-AND v.status='ready' AND a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL AND a.playback_blocked=0
-AND (a.publication_status='published' OR a.owner_id=? OR ug.user_id IS NOT NULL OR rg.room_id IS NOT NULL)
+AND v.blocked=0 AND v.lifecycle IN ('active','history') AND v.status='ready' AND a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL AND a.playback_blocked=0
+AND ((a.publication_status='published' AND (v.lifecycle='active' OR v.was_public)) OR a.owner_id=? OR ug.user_id IS NOT NULL OR rg.room_id IS NOT NULL)
 `
 
 type RoomPlaybackKeyParams struct {
