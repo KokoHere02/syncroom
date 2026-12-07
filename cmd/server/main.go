@@ -18,20 +18,58 @@ import (
 	"github.com/alexedwards/scs/v2"
 
 	"syncroom/internal/auth"
+	"syncroom/internal/catalog"
 	"syncroom/internal/httpapi"
+	"syncroom/internal/operations"
+	"syncroom/internal/personal"
 	"syncroom/internal/room"
 )
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "HTTP listen address")
+	recoveryUser := flag.String("recover-user", "", "issue a one-time reset link after manual identity verification (user UUID)")
+	ticket := flag.String("recovery-ticket", "", "manual verification ticket reference")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *recoveryUser != "" {
+		if *ticket == "" {
+			slog.Error("recovery ticket required")
+			os.Exit(1)
+		}
+		if err := manualRecovery(ctx, *recoveryUser, *ticket); err != nil {
+			slog.Error("cannot issue recovery link")
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(ctx, *addr); err != nil {
 		slog.Error("server stopped", "error", err)
 		os.Exit(1)
 	}
+}
+
+func manualRecovery(ctx context.Context, user, ticket string) error {
+	db, e := openDatabase(ctx)
+	if e != nil {
+		return e
+	}
+	if db == nil {
+		return errors.New("database required")
+	}
+	defer db.Close()
+	a, e := auth.NewAccounts(db)
+	if e != nil {
+		return e
+	}
+	link, e := a.ManualReset(ctx, user)
+	if e != nil {
+		return e
+	}
+	slog.Info("manual recovery issued", "user_id", user, "ticket", ticket)
+	_, e = fmt.Fprintln(os.Stdout, link)
+	return e
 }
 
 func run(ctx context.Context, addr string) error {
@@ -70,7 +108,11 @@ func run(ctx context.Context, addr string) error {
 	} else {
 		slog.Warn("login unavailable until DB_USER is configured in .env")
 	}
-	media, err := mediaService(db)
+	fileLimit, err := configuredFileLimit()
+	if err != nil {
+		return err
+	}
+	media, err := mediaService(db, fileLimit)
 	if err != nil {
 		return err
 	}
@@ -80,6 +122,7 @@ func run(ctx context.Context, addr string) error {
 		go func() { defer close(done); media.RecoverChecks(workerCtx) }()
 		defer func() { cancel(); <-done }()
 	}
+	var ops *operations.Service
 	var rooms *room.Service
 	if db != nil {
 		limit := 3
@@ -93,6 +136,7 @@ func run(ctx context.Context, addr string) error {
 		if err != nil {
 			return err
 		}
+		ops = operations.New(db, fileLimit, limit)
 		rooms = room.New(db, limit, key)
 		if err = rooms.RecoverPeerPlayback(ctx); err != nil {
 			return fmt.Errorf("recover peer playback: %w", err)
@@ -100,7 +144,25 @@ func run(ctx context.Context, addr string) error {
 		workerCtx, cancel := context.WithCancel(ctx)
 		done := make(chan struct{})
 		go func() { defer close(done); rooms.RunExpiry(workerCtx) }()
+		statsDone := make(chan struct{})
+		go func() { defer close(statsDone); ops.Run(workerCtx) }()
+		defer func() { cancel(); <-statsDone }()
 		defer func() { cancel(); <-done }()
+	}
+	var space *personal.Service
+	if accounts != nil {
+		space = personal.New(db)
+		workerCtx, cancel := context.WithCancel(ctx)
+		mailDone, cleanupDone := make(chan struct{}), make(chan struct{})
+		go func() { defer close(mailDone); accounts.RunResetMail(workerCtx) }()
+		purge := func(ctx context.Context, user string) error {
+			if media != nil {
+				return media.PurgeDeletedMedia(ctx, user)
+			}
+			return catalog.PurgeWithoutStorage(ctx, db, user)
+		}
+		go func() { defer close(cleanupDone); accounts.RunDeletions(workerCtx, rooms.ArchiveDeletedOwner, purge) }()
+		defer func() { cancel(); <-mailDone; <-cleanupDone }()
 	}
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -108,7 +170,7 @@ func run(ctx context.Context, addr string) error {
 	}
 	server := &http.Server{
 		BaseContext:       func(net.Listener) context.Context { return ctx },
-		Handler:           httpapi.NewRoomRouter(accounts, sessions, media, rooms),
+		Handler:           httpapi.NewPlatformRouter(accounts, sessions, media, rooms, space, ops),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       time.Minute,
 	}

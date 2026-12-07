@@ -133,7 +133,7 @@ func (a accountEndpoints) socketUser(ctx context.Context, token string) (string,
 	if id == "" || !a.sessions.Deadline(session).After(time.Now()) {
 		return "", room.ErrDenied
 	}
-	u, err := a.accounts.Current(ctx, id, a.sessions.GetInt64(session, "auth_version"))
+	u, err := a.accounts.DeviceIdentity(ctx, id, a.sessions.GetString(session, "device_id"), a.sessions.GetInt64(session, "auth_version"))
 	return u.ID, err
 }
 func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
@@ -150,6 +150,17 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	actor, err := a.socketUser(ctx, cookie.Value)
 	if err != nil {
+		sendError(w, 401, "请重新登录")
+		return
+	}
+	loaded, err := a.sessions.Load(ctx, cookie.Value)
+	if err != nil {
+		SessionError(w, r, err)
+		return
+	}
+	unregister := a.security.subscribe(actor, a.sessions.GetString(loaded, "device_id"), cancel)
+	defer unregister()
+	if _, err = a.socketUser(ctx, cookie.Value); err != nil {
 		sendError(w, 401, "请重新登录")
 		return
 	}
@@ -360,7 +371,12 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 			if !room.SocketCommand(c.Type) {
 				err = room.ErrInput
 			} else {
-				ack, err = a.rooms.Apply(ctx, id, actor, c.Command)
+				gate := a.security.gate(actor)
+				gate.RLock()
+				if _, err = a.socketUser(ctx, cookie.Value); err == nil {
+					ack, err = a.rooms.Apply(ctx, id, actor, c.Command)
+				}
+				gate.RUnlock()
 			}
 			if err != nil {
 				f := roomFault(err)

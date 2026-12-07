@@ -3,6 +3,7 @@ package httpapi
 import (
 	"crypto/rand"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"hash/maphash"
@@ -20,10 +21,15 @@ import (
 	"github.com/go-chi/httprate"
 	"syncroom/internal/auth"
 	"syncroom/internal/catalog"
+	"syncroom/internal/operations"
+	"syncroom/internal/personal"
 	"syncroom/internal/room"
 )
 
 type accountEndpoints struct {
+	ops      *operations.Service
+	space    *personal.Service
+	security *sessionChanges
 	rooms    *room.Service
 	media    *catalog.Service
 	accounts *auth.Accounts
@@ -44,6 +50,9 @@ func (a accountEndpoints) routes(r chi.Router) {
 	if a.sessions != nil {
 		r.Use(serializeSession(a.sessions.Cookie.Name), a.sessions.LoadAndSave)
 	}
+	r.Use(a.orderWrites)
+	a.operationRoutes(r)
+	a.personalRoutes(r)
 	a.mediaRoutes(r)
 	a.roomRoutes(r)
 	a.studyRoutes(r)
@@ -184,6 +193,13 @@ func (a accountEndpoints) login(w http.ResponseWriter, r *http.Request) {
 			SessionError(w, r, err)
 			return
 		}
+		device, err := a.accounts.OpenDevice(r.Context(), user.ID, version, a.sessions.Token(r.Context()), r.UserAgent())
+		if err != nil {
+			_ = a.sessions.Destroy(r.Context())
+			SessionError(w, r, err)
+			return
+		}
+		a.sessions.Put(r.Context(), "device_id", device)
 		a.sessions.Put(r.Context(), "user_id", user.ID)
 		a.sessions.Put(r.Context(), "auth_version", version)
 		a.sessions.Put(r.Context(), "csrf", rand.Text())
@@ -205,7 +221,7 @@ func (a accountEndpoints) identity(w http.ResponseWriter, r *http.Request) (auth
 		sendError(w, http.StatusUnauthorized, "请先登录")
 		return auth.Identity{}, false
 	}
-	user, err := a.accounts.Current(ctx, id, a.sessions.GetInt64(ctx, "auth_version"))
+	user, err := a.accounts.DeviceIdentity(ctx, id, a.sessions.GetString(ctx, "device_id"), a.sessions.GetInt64(ctx, "auth_version"))
 	if errors.Is(err, auth.ErrCredentials) {
 		if err := a.sessions.Destroy(ctx); err != nil {
 			SessionError(w, r, err)
@@ -218,10 +234,24 @@ func (a accountEndpoints) identity(w http.ResponseWriter, r *http.Request) (auth
 		SessionError(w, r, err)
 		return auth.Identity{}, false
 	}
+	if expected := r.Header.Get("X-Account-ID"); expected != "" && expected != user.ID {
+		sendError(w, 409, "当前账号已切换，请刷新页面")
+		return auth.Identity{}, false
+	}
 	return user, true
 }
 
 func (a accountEndpoints) logout(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if device := a.sessions.GetString(ctx, "device_id"); device != "" {
+		user := a.sessions.GetString(ctx, "user_id")
+		err := a.accounts.RevokeDevice(ctx, user, device)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			SessionError(w, r, err)
+			return
+		}
+		a.security.disconnect(user, device)
+	}
 	if err := a.sessions.Destroy(r.Context()); err != nil {
 		SessionError(w, r, err)
 		return

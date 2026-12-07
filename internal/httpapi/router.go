@@ -9,6 +9,8 @@ import (
 	"github.com/go-chi/chi/v5"
 	"syncroom/internal/auth"
 	"syncroom/internal/catalog"
+	"syncroom/internal/operations"
+	"syncroom/internal/personal"
 	"syncroom/internal/room"
 )
 
@@ -20,10 +22,19 @@ func NewRouter(accounts *auth.Accounts, sessions *scs.SessionManager) http.Handl
 func NewMediaRouter(accounts *auth.Accounts, sessions *scs.SessionManager, media *catalog.Service) http.Handler {
 	return NewRoomRouter(accounts, sessions, media, nil)
 }
-func NewRoomRouter(accounts *auth.Accounts, sessions *scs.SessionManager, media *catalog.Service, rooms *room.Service) http.Handler {
+func NewRoomRouter(accounts *auth.Accounts, sessions *scs.SessionManager, media *catalog.Service, rooms *room.Service, spaces ...*personal.Service) http.Handler {
+	var space *personal.Service
+	if len(spaces) > 0 {
+		space = spaces[0]
+	}
+	return NewPlatformRouter(accounts, sessions, media, rooms, space, nil)
+}
+func NewPlatformRouter(accounts *auth.Accounts, sessions *scs.SessionManager, media *catalog.Service, rooms *room.Service, space *personal.Service, ops *operations.Service) http.Handler {
 	router := chi.NewRouter()
 	router.Get("/api/v1/health", health)
-	endpoints := accountEndpoints{accounts: accounts, sessions: sessions, media: media, rooms: rooms}
+	endpoints := accountEndpoints{accounts: accounts, sessions: sessions, media: media, rooms: rooms, security: newSessionChanges()}
+	endpoints.space = space
+	endpoints.ops = ops
 	router.Get("/ws/rooms/{id}", endpoints.roomSocket)
 	router.Route("/api/v1", endpoints.routes)
 	return router

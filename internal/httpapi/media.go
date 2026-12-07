@@ -40,7 +40,12 @@ func (a accountEndpoints) mediaHandler(optional bool, action mediaAction) http.H
 			return
 		}
 		err := action(w, r, user)
+		var quota *catalog.QuotaError
 		switch {
+		case errors.As(err, &quota):
+			sendJSON(w, 409, map[string]any{"code": "STORAGE_QUOTA", "message": "剩余存储空间不足", "remaining_bytes": quota.Remaining})
+		case errors.Is(err, catalog.ErrFileLimit):
+			sendError(w, 413, "单文件超过上传上限")
 		case err == nil:
 		case errors.Is(err, sql.ErrNoRows):
 			sendError(w, 404, "视频不存在或无权访问")
@@ -89,6 +94,7 @@ func sendMediaServiceError(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 func (a accountEndpoints) mediaRoutes(r chi.Router) {
+	a.versionRoutes(r)
 	a.libraryRoutes(r)
 	r.Get("/media", a.mediaAction(func(w http.ResponseWriter, r *http.Request, u auth.Identity) error {
 		videos, err := a.media.List(r.Context(), u.ID, r.URL.Query().Get("scope") == "library")
