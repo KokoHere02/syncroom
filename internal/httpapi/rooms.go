@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/gorilla/websocket"
+	"syncroom/internal/catalog"
 	"syncroom/internal/room"
 )
 
@@ -63,7 +64,16 @@ func (a accountEndpoints) roomRoutes(r chi.Router) {
 	}
 	r.Get("/me/rooms", handle(false, false, func(r *http.Request, actor string, _ room.Command) (any, error) {
 		q := r.URL.Query()
-		return a.rooms.List(r.Context(), actor, q.Get("scope"), q.Get("cursor"))
+		asset := q.Get("asset_id")
+		if asset != "" {
+			if a.media == nil {
+				return nil, room.ErrWatch
+			}
+			if _, err := a.media.Detail(r.Context(), catalog.Viewer{ID: actor}, asset, false); err != nil {
+				return nil, err
+			}
+		}
+		return a.rooms.List(r.Context(), actor, q.Get("scope"), q.Get("cursor"), asset)
 	}))
 	r.Get("/rooms/{id}/snapshot", handle(false, false, func(r *http.Request, actor string, _ room.Command) (any, error) {
 		return a.rooms.Snapshot(r.Context(), chi.URLParam(r, "id"), actor)

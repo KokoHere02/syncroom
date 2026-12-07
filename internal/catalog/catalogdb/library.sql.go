@@ -89,7 +89,7 @@ func (q *Queries) AssetGrants(ctx context.Context, assetID string) ([]AssetGrant
 const browseCatalog = `-- name: BrowseCatalog :many
 SELECT a.id, a.owner_id, a.title, a.description, a.category, a.tags, a.publication_status,
        a.cover_object_key, a.revision, a.playback_blocked, v.id AS version_id,
-       v.object_key, v.status, v.duration_ms, u.nickname AS provider,
+       v.object_key, v.status, v.duration_ms, v.size_bytes, a.created_at_ms, u.nickname AS provider,
        CASE WHEN a.owner_id = ? OR ? = 1 THEN a.rights_source ELSE '' END AS rights_source
 FROM media_assets a
 JOIN media_versions v ON v.asset_id = a.id
@@ -145,6 +145,8 @@ type BrowseCatalogRow struct {
 	ObjectKey         string
 	Status            string
 	DurationMs        int64
+	SizeBytes         int64
+	CreatedAtMs       int64
 	Provider          string
 	RightsSource      string
 }
@@ -199,6 +201,8 @@ func (q *Queries) BrowseCatalog(ctx context.Context, arg BrowseCatalogParams) ([
 			&i.ObjectKey,
 			&i.Status,
 			&i.DurationMs,
+			&i.SizeBytes,
+			&i.CreatedAtMs,
 			&i.Provider,
 			&i.RightsSource,
 		); err != nil {

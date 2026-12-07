@@ -327,9 +327,10 @@ type Page struct {
 	Limit int       `json:"owner_limit"`
 }
 
-func (s *Service) List(ctx context.Context, actor, scope, cursor string) (Page, error) {
+func (s *Service) List(ctx context.Context, actor, scope, cursor, asset string) (Page, error) {
 	p := Page{Items: []Summary{}, Limit: s.limit}
-	if scope != "created" && scope != "joined" {
+	if (scope != "created" && scope != "joined" && !(scope == "all" && asset != "")) ||
+		(asset != "" && !uuidPattern.MatchString(asset)) {
 		return p, ErrInput
 	}
 	before := int64(math.MaxInt64)
@@ -343,7 +344,7 @@ func (s *Service) List(ctx context.Context, actor, scope, cursor string) (Page, 
 		before = n
 		id = part
 	}
-	rows, err := s.q.MyRooms(ctx, roomdb.MyRoomsParams{Viewer: actor, Scope: scope, BeforeMs: before, BeforeID: id})
+	rows, err := s.q.MyRooms(ctx, roomdb.MyRoomsParams{Viewer: actor, Scope: scope, AssetFilter: asset, BeforeMs: before, BeforeID: id})
 	if err != nil {
 		return p, err
 	}

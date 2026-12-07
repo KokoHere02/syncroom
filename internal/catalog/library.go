@@ -23,6 +23,7 @@ type CatalogItem struct {
 	Video
 	Provider     string `json:"provider"`
 	RightsSource string `json:"rights_source,omitempty"`
+	CreatedAtMS  int64  `json:"created_at_ms,omitempty"`
 }
 type Page struct {
 	Items []CatalogItem `json:"items"`
@@ -70,10 +71,10 @@ func catalogItem(r catalogdb.BrowseCatalogRow) CatalogItem {
 	return CatalogItem{
 		Video: Video{
 			Metadata: Metadata{Title: r.Title, Category: r.Category, Description: r.Description, Tags: r.Tags},
-			ID:       r.ID, VersionID: r.VersionID, Status: r.Status, DurationMS: r.DurationMs,
+			ID:       r.ID, VersionID: r.VersionID, Status: r.Status, DurationMS: r.DurationMs, Size: r.SizeBytes,
 			HasCover: r.CoverObjectKey != "", Publication: r.PublicationStatus, Blocked: r.PlaybackBlocked, Revision: r.Revision,
 		},
-		Provider: r.Provider, RightsSource: r.RightsSource,
+		Provider: r.Provider, RightsSource: r.RightsSource, CreatedAtMS: r.CreatedAtMs,
 	}
 }
 

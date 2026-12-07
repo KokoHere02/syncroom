@@ -29,7 +29,11 @@ UPDATE rooms SET last_seq=?,updated_at_ms=? WHERE id=?;
 SELECT r.id,r.name,r.status,r.owner_id,r.creator_id,r.updated_at_ms,r.ended_at_ms,
  (SELECT COUNT(*) FROM room_members m WHERE m.room_id=r.id AND m.status='active') AS member_count
 FROM rooms r JOIN room_members me ON r.id=me.room_id AND me.user_id=sqlc.arg(viewer) AND me.status='active'
-WHERE ((sqlc.arg(scope)='created' AND r.creator_id=sqlc.arg(viewer)) OR (sqlc.arg(scope)='joined' AND r.creator_id<>sqlc.arg(viewer)))
+WHERE (sqlc.arg(scope)='all' OR (sqlc.arg(scope)='created' AND r.creator_id=sqlc.arg(viewer)) OR (sqlc.arg(scope)='joined' AND r.creator_id<>sqlc.arg(viewer)))
+AND (sqlc.arg(asset_filter)='' OR EXISTS (
+  SELECT 1 FROM room_media_history h JOIN media_versions v ON v.id=h.media_version_id
+  WHERE h.room_id=r.id AND v.asset_id=sqlc.arg(asset_filter)
+))
 AND (r.updated_at_ms < sqlc.arg(before_ms) OR (r.updated_at_ms=sqlc.arg(before_ms) AND r.id<sqlc.arg(before_id)))
 ORDER BY r.updated_at_ms DESC,r.id DESC LIMIT 31;
 -- name: Watchable :one

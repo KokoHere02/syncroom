@@ -1,7 +1,7 @@
 -- name: BrowseCatalog :many
 SELECT a.id, a.owner_id, a.title, a.description, a.category, a.tags, a.publication_status,
        a.cover_object_key, a.revision, a.playback_blocked, v.id AS version_id,
-       v.object_key, v.status, v.duration_ms, u.nickname AS provider,
+       v.object_key, v.status, v.duration_ms, v.size_bytes, a.created_at_ms, u.nickname AS provider,
        CASE WHEN a.owner_id = sqlc.arg(viewer) OR sqlc.arg(moderation) = 1 THEN a.rights_source ELSE '' END AS rights_source
 FROM media_assets a
 JOIN media_versions v ON v.asset_id = a.id

@@ -385,16 +385,21 @@ const myRooms = `-- name: MyRooms :many
 SELECT r.id,r.name,r.status,r.owner_id,r.creator_id,r.updated_at_ms,r.ended_at_ms,
  (SELECT COUNT(*) FROM room_members m WHERE m.room_id=r.id AND m.status='active') AS member_count
 FROM rooms r JOIN room_members me ON r.id=me.room_id AND me.user_id=? AND me.status='active'
-WHERE ((?='created' AND r.creator_id=?) OR (?='joined' AND r.creator_id<>?))
+WHERE (?='all' OR (?='created' AND r.creator_id=?) OR (?='joined' AND r.creator_id<>?))
+AND (?='' OR EXISTS (
+  SELECT 1 FROM room_media_history h JOIN media_versions v ON v.id=h.media_version_id
+  WHERE h.room_id=r.id AND v.asset_id=?
+))
 AND (r.updated_at_ms < ? OR (r.updated_at_ms=? AND r.id<?))
 ORDER BY r.updated_at_ms DESC,r.id DESC LIMIT 31
 `
 
 type MyRoomsParams struct {
-	Viewer   string
-	Scope    interface{}
-	BeforeMs int64
-	BeforeID string
+	Viewer      string
+	Scope       interface{}
+	AssetFilter string
+	BeforeMs    int64
+	BeforeID    string
 }
 
 type MyRoomsRow struct {
@@ -412,9 +417,12 @@ func (q *Queries) MyRooms(ctx context.Context, arg MyRoomsParams) ([]MyRoomsRow,
 	rows, err := q.db.QueryContext(ctx, myRooms,
 		arg.Viewer,
 		arg.Scope,
+		arg.Scope,
 		arg.Viewer,
 		arg.Scope,
 		arg.Viewer,
+		arg.AssetFilter,
+		arg.AssetFilter,
 		arg.BeforeMs,
 		arg.BeforeMs,
 		arg.BeforeID,
