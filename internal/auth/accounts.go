@@ -34,10 +34,14 @@ type Identity struct {
 
 // Accounts verifies credentials and rechecks existing session identities.
 type Accounts struct {
-	codes     codes
-	users     *accountdb.Queries
-	hashSlots chan struct{}
-	dummyHash string
+	db         *sql.DB
+	resetQueue chan string
+	notices    chan string
+	mail       func(context.Context, string, string, string) error
+	codes      codes
+	users      *accountdb.Queries
+	hashSlots  chan struct{}
+	dummyHash  string
 }
 
 // NewAccounts prepares password verification for real and unknown accounts.
@@ -47,6 +51,7 @@ func NewAccounts(db *sql.DB) (*Accounts, error) {
 		return nil, err
 	}
 	return &Accounts{
+		db: db, resetQueue: make(chan string, 32), notices: make(chan string, 32), mail: sendMail,
 		users: accountdb.New(db), hashSlots: make(chan struct{}, 2), dummyHash: dummyHash,
 		codes: newCodes(sendLimits{db}.reserve, deliverCode),
 	}, nil

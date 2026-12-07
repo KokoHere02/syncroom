@@ -50,6 +50,14 @@ func deliverCode(ctx context.Context, method, to, purpose, code string) error {
 }
 
 func sendEmail(ctx context.Context, to, purpose, code string) error {
+	action := "登录"
+	if purpose == "register" {
+		action = "注册"
+	}
+	return sendMail(ctx, to, "同幕共学 · "+action+"验证码", fmt.Sprintf("你的%s验证码是 %s，5 分钟内有效。", action, code))
+}
+
+func sendMail(ctx context.Context, to, subject, body string) error {
 	host, port, security := os.Getenv("SMTP_HOST"), os.Getenv("SMTP_PORT"), strings.ToLower(os.Getenv("SMTP_SECURITY"))
 	from, err := mail.ParseAddress(os.Getenv("SMTP_FROM"))
 	if err != nil || host == "" || (security != "tls" && security != "starttls") {
@@ -92,12 +100,8 @@ func sendEmail(ctx context.Context, to, purpose, code string) error {
 	if err != nil {
 		return err
 	}
-	action := "登录"
-	if purpose == "register" {
-		action = "注册"
-	}
-	title := mime.BEncoding.Encode("UTF-8", "同幕共学 · "+action+"验证码")
-	_, err = fmt.Fprintf(writer, "From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n你的%s验证码是 %s，5 分钟内有效。\r\n", from.String(), to, title, action, code)
+	title := mime.BEncoding.Encode("UTF-8", subject)
+	_, err = fmt.Fprintf(writer, "From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n%s\r\n", from.String(), to, title, body)
 	if err != nil {
 		return err
 	}
