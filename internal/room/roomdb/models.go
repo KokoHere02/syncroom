@@ -92,3 +92,25 @@ type RoomInvite struct {
 	UsedCount       int32
 	RevokedAtMs     sql.NullInt64
 }
+
+type RoomVoiceSession struct {
+	ID                string
+	RoomID            string
+	UserID            string
+	DeviceID          string
+	OperationID       string
+	IssuedEpoch       int64
+	MembershipVersion int64
+	ActiveSlot        sql.NullInt16
+	Desired           bool
+	Applied           bool
+	Connected         bool
+	Speaking          bool
+	LastSeenMs        int64
+}
+
+type RoomVoiceState struct {
+	RoomID      string
+	Epoch       int64
+	ClosedEpoch int64
+}

@@ -14,16 +14,17 @@ CREATE TABLE IF NOT EXISTS users (
     updated_at_ms       BIGINT NOT NULL,
 
     PRIMARY KEY (id),
+    INDEX idx_users_created(created_at_ms),
     UNIQUE KEY uq_users_phone (phone_e164),
     UNIQUE KEY uq_users_email (email_normalized),
     UNIQUE KEY uq_users_username (username_normalized),
 
     CONSTRAINT chk_users_id CHECK (CHAR_LENGTH(id) = 36 AND IS_UUID(id)),
-    CONSTRAINT chk_users_login_identifier CHECK (
+    CONSTRAINT chk_users_login_identifier CHECK (status='deleted' OR
         phone_e164 IS NOT NULL OR email_normalized IS NOT NULL OR username_normalized IS NOT NULL
     ),
     CONSTRAINT chk_users_phone CHECK (
-        CHAR_LENGTH(phone_e164) = 14 AND REGEXP_LIKE(phone_e164, '^[+]861[3-9][0-9]{9}$')
+        CHAR_LENGTH(phone_e164) = 14 AND REGEXP_LIKE(phone_e164, _ascii'^[+]861[3-9][0-9]{9}$')
     ),
     CONSTRAINT chk_users_email CHECK (
         CHAR_LENGTH(email_normalized) > 0 AND email_normalized = LOWER(TRIM(email_normalized))
@@ -33,8 +34,8 @@ CREATE TABLE IF NOT EXISTS users (
         AND NOT REGEXP_LIKE(username_normalized, '[A-Z]', 'c')
     ),
     CONSTRAINT chk_users_nickname CHECK (CHAR_LENGTH(TRIM(nickname)) > 0),
-    CONSTRAINT chk_users_password_hash CHECK (password_hash LIKE '$argon2id$_%'),
-    CONSTRAINT chk_users_status CHECK (status IN ('active', 'disabled')),
+    CONSTRAINT chk_users_password_hash CHECK ((status='deleted' AND password_hash=_ascii'') OR password_hash LIKE _ascii'$argon2id$_%'),
+    CONSTRAINT chk_users_status CHECK (status IN ('active', 'disabled', 'deleted')),
     CONSTRAINT chk_users_role CHECK (role IN ('user', 'operator', 'admin')),
     CONSTRAINT chk_users_auth_version CHECK (auth_version >= 1),
     CONSTRAINT chk_users_timestamps CHECK (created_at_ms >= 0 AND updated_at_ms >= created_at_ms)
@@ -46,6 +47,65 @@ CREATE TABLE IF NOT EXISTS sessions (
     expiry DATETIME(6) NOT NULL,
     INDEX idx_sessions_expiry (expiry)
 ) ENGINE = InnoDB;
+
+CREATE TABLE IF NOT EXISTS account_sessions (
+  id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+  user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+  token_hash CHAR(43) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE,
+  device_name VARCHAR(80) NOT NULL,
+  auth_version BIGINT NOT NULL,
+  created_at_ms BIGINT NOT NULL,
+  last_seen_ms BIGINT NOT NULL,
+  INDEX(user_id,auth_version)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+  token_hash BINARY(32) PRIMARY KEY,
+  user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL UNIQUE,
+  auth_version BIGINT NOT NULL,
+  expires_at_ms BIGINT NOT NULL,
+  manual BOOLEAN NOT NULL DEFAULT FALSE
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS user_preferences (
+  user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
+  volume_percent INT NOT NULL DEFAULT 100,
+  show_annotations BOOLEAN NOT NULL DEFAULT TRUE,
+  message_notifications BOOLEAN NOT NULL DEFAULT TRUE,
+  revision BIGINT NOT NULL DEFAULT 0
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS video_favorites (
+  user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+  asset_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+  created_at_ms BIGINT NOT NULL,
+  PRIMARY KEY(user_id,asset_id),
+  INDEX(user_id,created_at_ms,asset_id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS study_visits (
+  visit_order BIGINT AUTO_INCREMENT PRIMARY KEY,
+  id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+  user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+  version_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+  room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL DEFAULT '',
+  source VARCHAR(12) NOT NULL,
+  last_seen_ms BIGINT NOT NULL,
+  seq BIGINT NOT NULL DEFAULT 0,
+  position_ms BIGINT NOT NULL DEFAULT 0,
+  UNIQUE KEY(user_id,id),
+  INDEX(user_id,last_seen_ms,id),
+  INDEX(user_id,version_id,visit_order)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS account_deletions (
+  user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
+  requested_at_ms BIGINT NOT NULL,
+  completed_at_ms BIGINT NULL,
+  last_asset_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL DEFAULT '',
+  attempts INT NOT NULL DEFAULT 0,
+  retry_at_ms BIGINT NOT NULL DEFAULT 0
+) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS verification_send_limits (
     recipient_hash BINARY(32) PRIMARY KEY,
@@ -69,6 +129,11 @@ CREATE TABLE IF NOT EXISTS media_assets (
     playback_blocked BOOLEAN NOT NULL DEFAULT FALSE COMMENT '运营下架时暂停签发，重新通过审核时解除',
     revision BIGINT NOT NULL DEFAULT 1 COMMENT '管理操作并发校验版本，避免处理已变更的投稿',
     deleted_at_ms BIGINT NULL COMMENT '删除时间，UTC 毫秒；空值表示仍在片库',
+    curated BOOLEAN NOT NULL DEFAULT FALSE,
+    catalog_category VARCHAR(64) NOT NULL DEFAULT '',
+    catalog_tags VARCHAR(256) NOT NULL DEFAULT '',
+    current_version_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NULL,
+    published_version_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NULL,
     INDEX idx_media_publication (publication_status, deleted_at_ms, created_at_ms),
     INDEX idx_media_owner (owner_id, created_at_ms, id),
     FOREIGN KEY (owner_id) REFERENCES users(id)
@@ -86,16 +151,70 @@ CREATE TABLE IF NOT EXISTS media_versions (
     duration_ms BIGINT NOT NULL DEFAULT 0 COMMENT '校验通过后的实际时长，毫秒',
     error_code VARCHAR(48) NOT NULL DEFAULT '' COMMENT '不可播放的原因，供刷新后展示',
     updated_at_ms BIGINT NOT NULL COMMENT '最近一次业务状态变化时间，UTC 毫秒',
+    version_no INT NOT NULL DEFAULT 1,
+    lifecycle VARCHAR(16) NOT NULL DEFAULT 'active',
+    was_public BOOLEAN NOT NULL DEFAULT FALSE,
+    blocked BOOLEAN NOT NULL DEFAULT FALSE,
+    operation_id VARCHAR(64) CHARACTER SET ascii NULL,
+    operation_revision BIGINT NOT NULL DEFAULT 0,
+    review_note VARCHAR(500) NOT NULL DEFAULT '',
+    created_at_ms BIGINT NOT NULL DEFAULT 0,
+    failed_at_ms BIGINT NULL,
+    storage_state VARCHAR(16) NOT NULL DEFAULT 'allocated',
+    UNIQUE KEY uq_asset_version(asset_id,version_no),
+    UNIQUE KEY uq_asset_operation(asset_id,operation_id),
+    INDEX idx_version_created (created_at_ms), INDEX idx_version_failed(failed_at_ms),
     INDEX idx_media_recovery (status, updated_at_ms),
     FOREIGN KEY (asset_id) REFERENCES media_assets(id),
     CHECK (status IN ('uploading', 'processing', 'ready', 'failed'))
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
+CREATE TABLE IF NOT EXISTS platform_rules (
+ id INT PRIMARY KEY, revision BIGINT NOT NULL DEFAULT 1, room_capacity INT NOT NULL DEFAULT 0,
+ owner_rooms INT NOT NULL DEFAULT 0, invite_hours INT NOT NULL DEFAULT 720,
+ file_bytes BIGINT NOT NULL DEFAULT 0, storage_bytes BIGINT NOT NULL DEFAULT 0
+) ENGINE=InnoDB;
+INSERT IGNORE INTO platform_rules(id) VALUES(1);
+
+CREATE TABLE IF NOT EXISTS catalog_terms (
+ id BIGINT AUTO_INCREMENT PRIMARY KEY, kind VARCHAR(12) NOT NULL, name VARCHAR(64) NOT NULL,
+ active BOOLEAN NOT NULL DEFAULT TRUE, revision BIGINT NOT NULL DEFAULT 1,
+ sort_order INT NOT NULL DEFAULT 0, UNIQUE(kind,name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS asset_terms (
+ asset_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+ term_id BIGINT NOT NULL, PRIMARY KEY(asset_id,term_id), FOREIGN KEY(term_id) REFERENCES catalog_terms(id)
+) ENGINE=InnoDB;
+CREATE TABLE IF NOT EXISTS collections (
+ id CHAR(36) CHARACTER SET ascii PRIMARY KEY,title VARCHAR(120) NOT NULL,description VARCHAR(1000) NOT NULL,
+ revision BIGINT NOT NULL DEFAULT 1, public_revision BIGINT NOT NULL DEFAULT 0,
+ public_title VARCHAR(120) NOT NULL DEFAULT '',public_description VARCHAR(1000) NOT NULL DEFAULT ''
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS collection_items (
+ collection_id CHAR(36) CHARACTER SET ascii NOT NULL, revision BIGINT NOT NULL,position INT NOT NULL,
+ asset_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+ PRIMARY KEY(collection_id,revision,position),UNIQUE(collection_id,revision,asset_id)
+) ENGINE=InnoDB;
+CREATE TABLE IF NOT EXISTS reports (
+ id CHAR(36) CHARACTER SET ascii PRIMARY KEY, reporter CHAR(36) CHARACTER SET ascii NOT NULL,
+ operation_id CHAR(36) CHARACTER SET ascii NOT NULL, kind VARCHAR(12) NOT NULL,
+ target_id CHAR(36) CHARACTER SET ascii NOT NULL,version_id CHAR(36) CHARACTER SET ascii NOT NULL DEFAULT '',
+ position_ms BIGINT NOT NULL DEFAULT 0,event_seq BIGINT NOT NULL DEFAULT 0,
+ title VARCHAR(200) NOT NULL,reason VARCHAR(24) NOT NULL, detail VARCHAR(1000) NOT NULL,
+ status VARCHAR(16) NOT NULL DEFAULT 'open',assignee CHAR(36) CHARACTER SET ascii NOT NULL DEFAULT '',
+ revision BIGINT NOT NULL DEFAULT 1,outcome VARCHAR(500) NOT NULL DEFAULT '',
+ created_at_ms BIGINT NOT NULL,closed_at_ms BIGINT NULL, UNIQUE(reporter,operation_id),
+ INDEX(status,created_at_ms,id), INDEX(reporter,created_at_ms,id), INDEX(created_at_ms), INDEX(closed_at_ms)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 CREATE TABLE IF NOT EXISTS operation_audit (
  id BIGINT AUTO_INCREMENT PRIMARY KEY,actor CHAR(36) CHARACTER SET ascii NOT NULL,
  action VARCHAR(48) NOT NULL,target VARCHAR(64) NOT NULL,details JSON NOT NULL,at_ms BIGINT NOT NULL,
  INDEX(target,id), INDEX(action,at_ms)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS platform_daily (
+ day_start_ms BIGINT PRIMARY KEY,captured_at_ms BIGINT NOT NULL,users_count BIGINT NOT NULL,
+ rooms_count BIGINT NOT NULL,videos_count BIGINT NOT NULL,used_bytes BIGINT NOT NULL,reserved_bytes BIGINT NOT NULL
+) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS media_user_grants (
     asset_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '授权的视频',
@@ -135,6 +254,7 @@ CREATE TABLE IF NOT EXISTS rooms (
     CHECK ((status='active' AND ended_at_ms IS NULL AND ended_by_user_id IS NULL) OR (status='ended' AND ended_at_ms IS NOT NULL AND ended_by_user_id IS NOT NULL AND ended_at_ms>=created_at_ms)),
     CHECK (settings_version>=1 AND last_seq>=1),
     INDEX idx_rooms_quota (owner_id,status,id),
+    INDEX idx_rooms_created(created_at_ms), INDEX idx_rooms_ended(ended_at_ms),
     INDEX idx_rooms_creator (creator_id,updated_at_ms,id),
     FOREIGN KEY (creator_id) REFERENCES users(id),
     FOREIGN KEY (owner_id) REFERENCES users(id),
@@ -191,7 +311,7 @@ CREATE TABLE IF NOT EXISTS room_events (
     actor_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NULL,
     payload JSON NOT NULL,
     created_at_ms BIGINT NOT NULL,
-    PRIMARY KEY (room_id,seq),
+    PRIMARY KEY (room_id,seq), INDEX idx_room_events_created(created_at_ms,room_id),
     FOREIGN KEY (room_id) REFERENCES rooms(id),
     FOREIGN KEY (actor_id) REFERENCES users(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
@@ -234,7 +354,7 @@ CREATE TABLE IF NOT EXISTS room_messages (
 CREATE TABLE IF NOT EXISTS member_capabilities (
     room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
     user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
-    capability VARCHAR(16) NOT NULL CHECK (capability IN ('play_pause','seek','rate','annotate')),
+    capability VARCHAR(16) NOT NULL CHECK (capability IN ('play_pause','seek','rate','annotate','publish_audio')),
     granted_by CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
     grant_seq BIGINT NOT NULL,
     granted_at_ms BIGINT NOT NULL,
@@ -243,6 +363,32 @@ CREATE TABLE IF NOT EXISTS member_capabilities (
     INDEX idx_capability_expiry (expires_at_ms,room_id),
     FOREIGN KEY (room_id,user_id) REFERENCES room_members(room_id,user_id),
     FOREIGN KEY (granted_by) REFERENCES users(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS room_voice_state (
+    room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
+    epoch BIGINT NOT NULL DEFAULT 1,
+    closed_epoch BIGINT NOT NULL DEFAULT 0,
+    FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS room_voice_sessions (
+    id CHAR(36) CHARACTER SET ascii PRIMARY KEY,
+    room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    device_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    operation_id CHAR(36) CHARACTER SET ascii NOT NULL,
+    issued_epoch BIGINT NOT NULL DEFAULT 0,
+    membership_version BIGINT NOT NULL,
+    active_slot TINYINT DEFAULT 1 CHECK (active_slot IS NULL OR active_slot=1),
+    desired BOOLEAN NOT NULL,
+    applied BOOLEAN NOT NULL DEFAULT FALSE,
+    connected BOOLEAN NOT NULL DEFAULT FALSE,
+    speaking BOOLEAN NOT NULL DEFAULT FALSE,
+    last_seen_ms BIGINT NOT NULL,
+    UNIQUE KEY one_voice_terminal(room_id,user_id,active_slot),
+    UNIQUE KEY voice_operation(room_id,user_id,operation_id),
+    FOREIGN KEY (room_id,user_id) REFERENCES room_members(room_id,user_id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS room_permission_changes (
