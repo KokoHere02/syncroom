@@ -15,7 +15,16 @@ import (
 )
 
 // ChatMessage is one committed item in the room discussion.
+type Quote struct {
+	Seq   int64  `json:"seq"`
+	Body  string `json:"body"`
+	Actor string `json:"actor_id"`
+	Name  string `json:"nickname"`
+}
 type ChatMessage struct {
+	Quote     *Quote `json:"quote,omitempty"`
+	Status    string `json:"question_status,omitempty"`
+	Revision  int64  `json:"revision,omitempty"`
 	Seq       int64  `json:"seq"`
 	Kind      string `json:"kind"`
 	Body      string `json:"body"`
@@ -42,6 +51,13 @@ func qMessage(id string, m ChatMessage, data []byte) roomdb.AddMessageParams {
 }
 
 func sendChat(ctx context.Context, q *roomdb.Queries, r roomdb.Room, actor string, c Command, ack *Ack, now int64) (string, any, error) {
+	limit, err := chatLimit(ctx, q, r.ID, actor)
+	if err != nil {
+		return "", nil, err
+	}
+	if limit.Muted {
+		return "", nil, errMuted
+	}
 	body := strings.TrimSpace(c.Body)
 	if body == "" || utf8.RuneCountInString(body) > 1000 {
 		return "", nil, &Fault{"CHAT_TEXT_INVALID", "请输入 1 至 1000 字的消息", 400}
@@ -58,6 +74,20 @@ func sendChat(ctx context.Context, q *roomdb.Queries, r roomdb.Room, actor strin
 		return "", nil, err
 	}
 	m := ChatMessage{Seq: ack.Seq + 1, Kind: "text", Body: body, Created: now, Actor: actor, Name: name, CommandID: c.ID}
+	if c.ReplyTo != 0 {
+		original, e := getMessage(ctx, q, r.ID, c.ReplyTo)
+		if e != nil {
+			return "", nil, e
+		}
+		if original.Kind == "system" {
+			return "", nil, ErrInput
+		}
+		excerpt := []rune(original.Body)
+		if len(excerpt) > 100 {
+			excerpt = excerpt[:100]
+		}
+		m.Quote = &Quote{original.Seq, string(excerpt), original.Actor, original.Name}
+	}
 	if c.PositionMS != nil || c.MediaVersionID != "" || c.MediaEpoch != 0 {
 		if c.MediaEpoch != r.MediaEpoch || c.MediaVersionID != r.MediaVersionID {
 			return "", nil, errMediaChanged
@@ -73,12 +103,18 @@ func sendChat(ctx context.Context, q *roomdb.Queries, r roomdb.Room, actor strin
 			return "", nil, &Fault{"CHAT_TIME_INVALID", "请重新选择视频时间点", 400}
 		}
 		m.Kind = "question"
+		m.Status = "open"
 		m.Version = c.MediaVersionID
 		m.Epoch = c.MediaEpoch
 		m.Position = c.PositionMS
 	}
 	if err = saveMessage(ctx, q, r.ID, m); err != nil {
 		return "", nil, err
+	}
+	if m.Kind == "question" {
+		if err = q.IndexQuestion(ctx, roomdb.IndexQuestionParams{RoomID: r.ID, Seq: m.Seq, Status: m.Status}); err != nil {
+			return "", nil, err
+		}
 	}
 	ack.Message = &m
 	return "chat.message", nil, nil
@@ -110,6 +146,10 @@ type ChatPage struct {
 
 // Messages reads membership, the room watermark and one cursor page in the same snapshot.
 func (s *Service) Messages(ctx context.Context, id, actor, before, after string) (ChatPage, error) {
+	return s.Discussion(ctx, id, actor, before, after, "", "")
+}
+
+func (s *Service) Discussion(ctx context.Context, id, actor, before, after, filter, around string) (ChatPage, error) {
 	page := ChatPage{Items: []json.RawMessage{}}
 	if before != "" && after != "" {
 		return page, ErrInput
@@ -144,7 +184,18 @@ func (s *Service) Messages(ctx context.Context, id, actor, before, after string)
 	}
 	page.Through = r.LastSeq
 	var rows []json.RawMessage
-	if after != "" {
+	if filter != "" {
+		if after != "" || around != "" || (filter != "all" && filter != "open" && filter != "answered") {
+			return page, ErrInput
+		}
+		rows, err = q.FilterQuestions(ctx, roomdb.FilterQuestionsParams{RoomID: id, StateFilter: filter, BeforeSeq: cursor})
+	} else if around != "" {
+		target, e := strconv.ParseInt(around, 10, 64)
+		if e != nil || target < 1 || target >= math.MaxInt64 || before != "" || after != "" {
+			return page, ErrInput
+		}
+		rows, err = q.MessagesBefore(ctx, roomdb.MessagesBeforeParams{RoomID: id, BeforeSeq: target + 1})
+	} else if after != "" {
 		rows, err = q.MessagesAfter(ctx, roomdb.MessagesAfterParams{RoomID: id, AfterSeq: cursor, ThroughSeq: r.LastSeq})
 	} else {
 		rows, err = q.MessagesBefore(ctx, roomdb.MessagesBeforeParams{RoomID: id, BeforeSeq: cursor})

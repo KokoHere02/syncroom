@@ -156,24 +156,29 @@ func (s *Service) copyToken(i roomdb.RoomInvite) string {
 }
 
 type Member struct {
-	Version  int64  `json:"membership_version"`
-	Grants   grants `json:"grants,omitempty"`
-	ID       string `json:"user_id"`
-	Nickname string `json:"nickname"`
-	Presence string `json:"presence"`
+	Muted        bool   `json:"muted,omitempty"`
+	MuteRevision int64  `json:"mute_revision,omitempty"`
+	Version      int64  `json:"membership_version"`
+	Grants       grants `json:"grants,omitempty"`
+	ID           string `json:"user_id"`
+	Nickname     string `json:"nickname"`
+	Presence     string `json:"presence"`
 }
 type InviteRules struct {
 	ValidHours int32 `json:"valid_hours"`
 	MaxUses    int32 `json:"max_uses"`
 }
 type Snapshot struct {
-	AssetID     string       `json:"asset_id,omitempty"`
-	Peer        *PeerSource  `json:"peer_source,omitempty"`
-	MediaEpoch  int64        `json:"media_epoch"`
-	Playback    *Playback    `json:"playback,omitempty"`
-	InviteRules *InviteRules `json:"invite_rules,omitempty"`
-	Access      string       `json:"media_access"`
-	Share       *ShareTarget `json:"share_target,omitempty"`
+	Requests    []capabilityRequest `json:"capability_requests,omitempty"`
+	Undo        *historyStep        `json:"undo,omitempty"`
+	Redo        *historyStep        `json:"redo,omitempty"`
+	AssetID     string              `json:"asset_id,omitempty"`
+	Peer        *PeerSource         `json:"peer_source,omitempty"`
+	MediaEpoch  int64               `json:"media_epoch"`
+	Playback    *Playback           `json:"playback,omitempty"`
+	InviteRules *InviteRules        `json:"invite_rules,omitempty"`
+	Access      string              `json:"media_access"`
+	Share       *ShareTarget        `json:"share_target,omitempty"`
 	Settings
 	ID             string   `json:"id"`
 	OwnerID        string   `json:"owner_id"`
@@ -308,8 +313,33 @@ func (s *Service) Snapshot(ctx context.Context, id, actor string) (Snapshot, err
 	if err != nil {
 		return out, err
 	}
+	limits, err := q.RoomChatLimits(ctx, roomdb.RoomChatLimitsParams{RoomID: id, Viewer: actor, OwnerView: owner})
+	if err != nil {
+		return out, err
+	}
+	limitMap := make(map[string]roomdb.RoomChatLimit, len(limits))
+	for _, limit := range limits {
+		limitMap[limit.UserID] = limit
+	}
+	if r.Status == "active" {
+		requests, err := q.RoomRequests(ctx, roomdb.RoomRequestsParams{RoomID: id, Viewer: actor, OwnerView: owner})
+		if err != nil {
+			return out, err
+		}
+		for _, v := range requests {
+			out.Requests = append(out.Requests, capabilityRequest{v.ID, v.UserID, v.Capability, v.State})
+		}
+		if out.Self.Control["annotate"] {
+			if out.Undo, _, err = historyCandidate(ctx, q, r, actor, "applied"); err != nil {
+				return out, err
+			}
+			if out.Redo, _, err = historyCandidate(ctx, q, r, actor, "undone"); err != nil {
+				return out, err
+			}
+		}
+	}
 	for _, m := range members {
-		member := Member{ID: m.UserID, Nickname: m.Nickname, Presence: s.live.status(id, m.UserID), Version: m.MembershipVersion}
+		member := Member{Muted: limitMap[m.UserID].Muted, MuteRevision: limitMap[m.UserID].Revision, ID: m.UserID, Nickname: m.Nickname, Presence: s.live.status(id, m.UserID), Version: m.MembershipVersion}
 		if owner {
 			member.Grants = allGrants[m.UserID]
 		}

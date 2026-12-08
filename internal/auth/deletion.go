@@ -110,6 +110,9 @@ func (a *Accounts) DeleteAccount(ctx context.Context, id, password, preview stri
 	if _, e = tx.ExecContext(ctx, `UPDATE room_messages SET message=JSON_SET(message,'$.nickname','已注销用户') WHERE actor_id=?`, id); e != nil {
 		return e
 	}
+	if _, e = tx.ExecContext(ctx, `UPDATE room_messages SET message=JSON_SET(message,'$.quote.nickname','已注销用户') WHERE message->>'$.quote.actor_id'=?`, id); e != nil {
+		return e
+	}
 	if _, e = tx.ExecContext(ctx, `UPDATE room_messages m JOIN room_events e ON e.room_id=m.room_id AND e.seq=m.seq LEFT JOIN room_permission_changes p ON p.room_id=m.room_id AND p.seq=m.seq SET m.message=JSON_SET(m.message,'$.body','已注销用户的房间操作') WHERE COALESCE(p.target_user_id,e.actor_id)=? AND JSON_UNQUOTE(JSON_EXTRACT(m.message,'$.kind'))='system'`, id); e != nil {
 		return e
 	}

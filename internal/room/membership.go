@@ -22,7 +22,7 @@ func exitCommand(kind string) bool {
 }
 func isMemberCommand(kind string) bool {
 	switch kind {
-	case "member.leave", "room.owner.transfer", "member.remove", "member.unban", "member.capability.grant", "member.capability.revoke":
+	case "member.chat.mute", "member.chat.unmute", "member.leave", "room.owner.transfer", "member.remove", "member.unban", "member.capability.grant", "member.capability.revoke":
 		return true
 	}
 	return false
@@ -30,7 +30,7 @@ func isMemberCommand(kind string) bool {
 
 // SocketCommand reports whether a command can originate from a room subscription.
 func SocketCommand(kind string) bool {
-	return annotationCommand(kind) || kind == "chat.send" || playbackCapability(kind) != "" || kind == "room.media.change" || kind == "room.end" || kind == "room.settings.update" || isMemberCommand(kind)
+	return participantCommand(kind) || kind == "capability.request.decide" || kind == "room.media.change" || kind == "room.end" || kind == "room.settings.update" || isMemberCommand(kind)
 }
 
 func lockOwners(ctx context.Context, q *roomdb.Queries, actor string, c Command) error {
@@ -139,6 +139,29 @@ func (s *Service) changeMember(ctx context.Context, q *roomdb.Queries, r roomdb.
 	}
 	rights := grantMap(rows)
 	change := permissionChange{actor: actor, target: target, action: c.Type, effective: now}
+	if c.Type == "member.chat.mute" || c.Type == "member.chat.unmute" {
+		limit, err := chatLimit(ctx, q, r.ID, target)
+		if err != nil {
+			return err
+		}
+		if limit.Revision != c.ExpectedRevision {
+			return errGrantChanged
+		}
+		muted := c.Type == "member.chat.mute"
+		if limit.Muted == muted {
+			return nil
+		}
+		if err = q.SaveChatLimit(ctx, roomdb.SaveChatLimitParams{RoomID: r.ID, UserID: target, Muted: muted, Revision: ack.Seq + 1}); err != nil {
+			return err
+		}
+		change.before, change.after = limit.Muted, muted
+		return change.record(ctx, q, ack, "member.chat.changed", nil, now)
+	}
+	if c.Type == "member.capability.grant" {
+		if err = q.GrantedRequests(ctx, roomdb.GrantedRequestsParams{RoomID: r.ID, UserID: target, MembershipVersion: m.MembershipVersion, Capability: c.Capability}); err != nil {
+			return err
+		}
+	}
 	if c.Type == "member.capability.grant" || c.Type == "member.capability.revoke" {
 		return changeGrant(ctx, q, ack, c, change, rights, now)
 	}
@@ -200,6 +223,19 @@ func (s *Service) changeMember(ctx context.Context, q *roomdb.Queries, r roomdb.
 			return err
 		}
 		change.after = map[string]string{"status": state}
+	}
+	if err = q.CloseRequests(ctx, roomdb.CloseRequestsParams{RoomID: r.ID, MemberFilter: target}); err != nil {
+		return err
+	}
+	if c.Type == "room.owner.transfer" {
+		if err = q.ClearOwnerMute(ctx, roomdb.ClearOwnerMuteParams{RoomID: r.ID, UserID: target}); err != nil {
+			return err
+		}
+		if c.LeaveAfter {
+			if err = q.CloseRequests(ctx, roomdb.CloseRequestsParams{RoomID: r.ID, MemberFilter: actor}); err != nil {
+				return err
+			}
+		}
 	}
 	if err = q.ClearGrants(ctx, roomdb.ClearGrantsParams{RoomID: r.ID, UserID: target}); err != nil {
 		return err

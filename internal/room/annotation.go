@@ -32,7 +32,7 @@ type Annotation struct {
 }
 
 func annotationCommand(kind string) bool {
-	return kind == "annotation.create" || kind == "annotation.update" || kind == "annotation.delete"
+	return kind == "annotation.undo" || kind == "annotation.redo" || kind == "annotation.create" || kind == "annotation.update" || kind == "annotation.delete"
 }
 
 var errDrawing = &Fault{"ANNOTATION_INVALID", "请检查批注的画面位置、时间及内容", 400}
@@ -115,6 +115,9 @@ func changeAnnotation(ctx context.Context, q *roomdb.Queries, r roomdb.Room, act
 			return "", nil, ErrDenied
 		}
 	}
+	if c.Type == "annotation.undo" || c.Type == "annotation.redo" {
+		return restoreAnnotation(ctx, q, r, actor, c, ack)
+	}
 	if !uuidPattern.MatchString(c.AnnotationID) {
 		return "", nil, errDrawing
 	}
@@ -160,6 +163,18 @@ func changeAnnotation(ctx context.Context, q *roomdb.Queries, r roomdb.Room, act
 		return "", nil, err
 	}
 	err = q.AppendAnnotation(ctx, roomdb.AppendAnnotationParams{RoomID: r.ID, MediaVersionID: r.MediaVersionID, AnnotationID: a.ID, AuthorID: a.Author, Seq: ack.Seq + 1, Revision: a.Revision, AtMs: at, Deleted: deleted, Annotation: data})
+	if err != nil {
+		return "", nil, err
+	}
+	if err = q.DiscardRedo(ctx, roomdb.DiscardRedoParams{RoomID: r.ID, MediaVersionID: r.MediaVersionID, ActorID: actor}); err != nil {
+		return "", nil, err
+	}
+	if err = q.InvalidateForeignOperations(ctx, roomdb.InvalidateForeignOperationsParams{RoomID: r.ID, AnnotationID: a.ID, ActorID: actor}); err != nil {
+		return "", nil, err
+	}
+	if err = q.NewAnnotationOperation(ctx, roomdb.NewAnnotationOperationParams{RoomID: r.ID, Seq: ack.Seq + 1, MediaVersionID: r.MediaVersionID, ActorID: actor, AnnotationID: a.ID, Kind: c.Type, OriginalRevision: a.Revision}); err != nil {
+		return "", nil, err
+	}
 	ack.AnnotationID = a.ID
 	ack.Revision = a.Revision
 	// The durable room event carries no drawing. LiveEvents attaches it after checking the viewer.

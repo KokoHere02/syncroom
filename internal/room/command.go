@@ -71,6 +71,11 @@ func (v Settings) valid() bool {
 }
 
 type Command struct {
+	RequestID        string `json:"request_id,omitempty"`
+	Decision         string `json:"decision,omitempty"`
+	ReplyTo          int64  `json:"reply_to_seq,omitempty"`
+	MessageSeq       int64  `json:"message_seq,omitempty"`
+	OperationSeq     int64  `json:"operation_seq,omitempty"`
 	deletedOwner     bool
 	Peer             *PeerSource `json:"peer_source,omitempty"`
 	providerLost     bool
@@ -318,7 +323,7 @@ func (s *Service) apply(ctx context.Context, id, actor string, c Command, forced
 		if !bytes.Equal(hash, receipt.RequestHash) {
 			return Ack{}, ErrReused
 		}
-		if !forced && !exitCommand(c.Type) && (state != "active" || (c.Type != "invite.accept" && c.Type != "chat.send" && !annotationCommand(c.Type) && playbackCapability(c.Type) == "" && actor != r.OwnerID)) {
+		if !forced && !exitCommand(c.Type) && (state != "active" || (c.Type != "invite.accept" && !participantCommand(c.Type) && actor != r.OwnerID)) {
 			return Ack{}, ErrDenied
 		}
 		var ack Ack
@@ -328,7 +333,7 @@ func (s *Service) apply(ctx context.Context, id, actor string, c Command, forced
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Ack{}, err
 	}
-	if !forced && c.Type != "invite.accept" && (state != "active" || (c.Type != "member.leave" && c.Type != "chat.send" && !annotationCommand(c.Type) && playbackCapability(c.Type) == "" && actor != r.OwnerID)) {
+	if !forced && c.Type != "invite.accept" && (state != "active" || (c.Type != "member.leave" && !participantCommand(c.Type) && actor != r.OwnerID)) {
 		return Ack{}, ErrDenied
 	}
 	if r.Status != "active" {
@@ -405,6 +410,10 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 		return "", nil, s.changeMember(ctx, q, r, actor, c, now, ack)
 	}
 	switch c.Type {
+	case "capability.request.create", "capability.request.cancel", "capability.request.decide":
+		return s.capabilityRequest(ctx, q, r, actor, c, ack, now)
+	case "chat.question.set_status":
+		return questionStatus(ctx, q, r, actor, c)
 	case "chat.send":
 		return sendChat(ctx, q, r, actor, c, ack, now)
 	case "room.settings.update":
@@ -438,6 +447,9 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 		}{c.Settings, ack.SettingsVersion}
 		return "room.settings.changed", payload, q.UpdateSettings(ctx, roomdb.UpdateSettingsParams{ID: r.ID, Name: c.Name, Description: c.Description, Capacity: c.Capacity, JoinPolicy: c.JoinPolicy})
 	case "room.end", "admin.force_end":
+		if err := q.CloseRequests(ctx, roomdb.CloseRequestsParams{RoomID: r.ID}); err != nil {
+			return "", nil, err
+		}
 		ack.EndedAt = now
 		ack.EndKind = "owner"
 		ack.FinalSeq = ack.Seq + 1
