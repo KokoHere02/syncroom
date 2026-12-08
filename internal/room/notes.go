@@ -27,6 +27,7 @@ type NoteAnchor struct {
 	Annotation string `json:"annotation_id,omitempty"`
 }
 type Note struct {
+	SourceRoom string      `json:"source_room,omitempty"`
 	Frame      []byte      `json:"frame,omitempty"`
 	Global     bool        `json:"global,omitempty"`
 	ID         string      `json:"id"`
@@ -61,7 +62,7 @@ var noteConflict = &Fault{"NOTE_CONFLICT", "笔记已在其他设备修改，请
 var noteMissing = &Fault{"NOTE_NOT_FOUND", "笔记不存在或已删除", 404}
 
 func presentNote(row roomdb.Note) Note {
-	n := Note{ID: row.ID, Title: row.Title, Body: row.Body, RoomName: row.RoomName, MediaTitle: row.MediaTitle, Asset: row.AssetID, Revision: row.Revision, Updated: row.UpdatedAtMs}
+	n := Note{SourceRoom: row.RoomID, ID: row.ID, Title: row.Title, Body: row.Body, RoomName: row.RoomName, MediaTitle: row.MediaTitle, Asset: row.AssetID, Revision: row.Revision, Updated: row.UpdatedAtMs}
 	n.Frame = row.FrameJpeg
 	n.Global = row.PositionMs < 0
 	if row.RoomID != "" && !n.Global {
