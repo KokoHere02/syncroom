@@ -91,6 +91,12 @@ CREATE TABLE IF NOT EXISTS media_versions (
     CHECK (status IN ('uploading', 'processing', 'ready', 'failed'))
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
+CREATE TABLE IF NOT EXISTS operation_audit (
+ id BIGINT AUTO_INCREMENT PRIMARY KEY,actor CHAR(36) CHARACTER SET ascii NOT NULL,
+ action VARCHAR(48) NOT NULL,target VARCHAR(64) NOT NULL,details JSON NOT NULL,at_ms BIGINT NOT NULL,
+ INDEX(target,id), INDEX(action,at_ms)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS media_user_grants (
     asset_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '授权的视频',
     user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '获得观看权的指定用户',
@@ -352,3 +358,74 @@ CREATE TABLE IF NOT EXISTS note_write_receipts (
     PRIMARY KEY (user_id,operation_id),
     FOREIGN KEY (user_id) REFERENCES users(id)
 ) ENGINE=InnoDB;
+
+
+CREATE TABLE IF NOT EXISTS room_questions (
+    room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    seq BIGINT NOT NULL,
+    status VARCHAR(12) NOT NULL,
+    PRIMARY KEY(room_id,seq),
+    KEY question_status(room_id,status,seq),
+    FOREIGN KEY(room_id,seq) REFERENCES room_messages(room_id,seq) ON DELETE CASCADE
+) ENGINE=InnoDB;
+INSERT INTO room_questions(room_id,seq,status)
+SELECT m.room_id,m.seq,COALESCE(m.message->>'$.question_status','open') FROM room_messages m
+LEFT JOIN room_questions q ON q.room_id=m.room_id AND q.seq=m.seq
+WHERE q.seq IS NULL AND m.message->>'$.kind'='question';
+
+CREATE TABLE IF NOT EXISTS capability_requests (
+    id CHAR(36) CHARACTER SET ascii PRIMARY KEY,
+    room_id CHAR(36) CHARACTER SET ascii NOT NULL,
+    user_id CHAR(36) CHARACTER SET ascii NOT NULL,
+    membership_version BIGINT NOT NULL,
+    capability VARCHAR(16) NOT NULL,
+    state VARCHAR(16) NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    pending_slot TINYINT GENERATED ALWAYS AS (CASE WHEN state='pending' THEN 1 ELSE NULL END) VIRTUAL,
+    UNIQUE KEY one_pending(room_id,user_id,membership_version,capability,pending_slot),
+    KEY request_queue(room_id,user_id,membership_version,capability,state),
+    FOREIGN KEY (room_id,user_id) REFERENCES room_members(room_id,user_id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS room_chat_limits (
+    room_id CHAR(36) CHARACTER SET ascii NOT NULL,
+    user_id CHAR(36) CHARACTER SET ascii NOT NULL,
+    muted BOOLEAN NOT NULL,
+    revision BIGINT NOT NULL,
+    PRIMARY KEY(room_id,user_id),
+    FOREIGN KEY (room_id,user_id) REFERENCES room_members(room_id,user_id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS annotation_operations (
+    room_id CHAR(36) CHARACTER SET ascii NOT NULL,
+    seq BIGINT NOT NULL,
+    media_version_id CHAR(36) CHARACTER SET ascii NOT NULL,
+    actor_id CHAR(36) CHARACTER SET ascii NOT NULL,
+    annotation_id CHAR(36) CHARACTER SET ascii NOT NULL,
+    kind VARCHAR(24) NOT NULL,
+    state VARCHAR(12) NOT NULL,
+    original_revision BIGINT NOT NULL,
+    PRIMARY KEY(room_id,seq),
+    KEY actor_stack(room_id,media_version_id,actor_id,state,seq),
+    KEY object_history(room_id,annotation_id),
+    FOREIGN KEY(room_id,seq) REFERENCES room_annotation_changes(room_id,seq) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS note_shares (
+    id CHAR(36) CHARACTER SET ascii PRIMARY KEY,
+    author_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    note_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    scope VARCHAR(8) NOT NULL,
+    target_id CHAR(36) CHARACTER SET ascii NOT NULL,
+    revision BIGINT NOT NULL,
+    title VARCHAR(120) NOT NULL,
+    body TEXT NOT NULL,
+    media_title VARCHAR(255) NOT NULL,
+    media_version_id CHAR(36) CHARACTER SET ascii NOT NULL,
+    source_room CHAR(36) CHARACTER SET ascii NOT NULL,
+    position_ms BIGINT NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    revoked BOOLEAN NOT NULL DEFAULT FALSE,
+    KEY recipient(scope,target_id,revoked,created_at_ms),
+    FOREIGN KEY(author_id,note_id) REFERENCES notes(user_id,id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

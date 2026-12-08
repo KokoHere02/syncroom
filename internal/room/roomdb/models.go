@@ -63,6 +63,13 @@ type Room struct {
 	EndedByUserID    sql.NullString
 }
 
+type RoomChatLimit struct {
+	RoomID   string
+	UserID   string
+	Muted    bool
+	Revision int64
+}
+
 type RoomCreateReceipt struct {
 	ActorID         string
 	CommandID       string
