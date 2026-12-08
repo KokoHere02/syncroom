@@ -47,6 +47,7 @@ func (s *Service) expireRoom(ctx context.Context, id string) error {
 	}
 	if err = tx.Commit(); err == nil && ack.Seq != r.LastSeq {
 		s.live.notify(id)
+		s.wakeVoice()
 	}
 	return err
 }

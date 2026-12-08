@@ -97,6 +97,15 @@ func (a accountEndpoints) roomRoutes(r chi.Router) {
 		return a.rooms.Preview(r.Context(), chi.URLParam(r, "token"), actor)
 	}))
 	w := r.With(a.checkCSRF)
+	w.Post("/rooms/{id}/voice/join", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		handle(true, false, func(r *http.Request, actor string, c room.Command) (any, error) {
+			return a.rooms.JoinVoice(r.Context(), chi.URLParam(r, "id"), actor, a.sessions.GetString(r.Context(), "device_id"), c)
+		})(w, r)
+	})
+	w.Post("/rooms/{id}/voice/leave", handle(true, false, func(r *http.Request, actor string, c room.Command) (any, error) {
+		return struct{}{}, a.rooms.LeaveVoice(r.Context(), chi.URLParam(r, "id"), actor, a.sessions.GetString(r.Context(), "device_id"), c.VoiceSession)
+	}))
 	w.Post("/rooms", handle(true, false, func(r *http.Request, actor string, c room.Command) (any, error) {
 		c.Type = "room.create"
 		return a.rooms.Create(r.Context(), actor, c)

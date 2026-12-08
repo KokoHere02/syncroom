@@ -138,12 +138,18 @@ func run(ctx context.Context, addr string) error {
 		}
 		ops = operations.New(db, fileLimit, limit)
 		rooms = room.New(db, limit, key)
+		if err = rooms.ConfigureVoice(os.Getenv("LIVEKIT_URL"), os.Getenv("LIVEKIT_INTERNAL_URL"), os.Getenv("LIVEKIT_API_KEY"), os.Getenv("LIVEKIT_API_SECRET")); err != nil {
+			slog.Warn("room voice disabled", "error", err)
+		}
 		if err = rooms.RecoverPeerPlayback(ctx); err != nil {
 			return fmt.Errorf("recover peer playback: %w", err)
 		}
 		workerCtx, cancel := context.WithCancel(ctx)
 		done := make(chan struct{})
 		go func() { defer close(done); rooms.RunExpiry(workerCtx) }()
+		voiceDone := make(chan struct{})
+		go func() { defer close(voiceDone); rooms.RunVoice(workerCtx) }()
+		defer func() { cancel(); <-voiceDone }()
 		statsDone := make(chan struct{})
 		go func() { defer close(statsDone); ops.Run(workerCtx) }()
 		defer func() { cancel(); <-statsDone }()

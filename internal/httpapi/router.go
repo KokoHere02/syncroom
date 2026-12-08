@@ -35,6 +35,9 @@ func NewPlatformRouter(accounts *auth.Accounts, sessions *scs.SessionManager, me
 	endpoints := accountEndpoints{accounts: accounts, sessions: sessions, media: media, rooms: rooms, security: newSessionChanges()}
 	endpoints.space = space
 	endpoints.ops = ops
+	if rooms != nil {
+		router.Post("/api/v1/livekit/webhook", rooms.VoiceWebhook)
+	}
 	router.Get("/ws/rooms/{id}", endpoints.roomSocket)
 	router.Route("/api/v1", endpoints.routes)
 	return router

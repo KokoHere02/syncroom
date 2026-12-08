@@ -70,6 +70,9 @@ func grantMap(rows []roomdb.MemberCapability) grants {
 var capabilityKeys = [...]string{"play_pause", "seek", "rate", "annotate"}
 
 func knownCapability(key string) bool {
+	if key == publishAudio {
+		return true
+	}
 	for _, k := range capabilityKeys {
 		if k == key {
 			return true
@@ -77,9 +80,12 @@ func knownCapability(key string) bool {
 	}
 	return false
 }
-func canControl(key string, owner, active, watch bool, permissions grants, now int64) bool {
+func hasGrant(key string, permissions grants, now int64) bool {
 	g, ok := permissions[key]
-	return knownCapability(key) && active && watch && (owner || ok && (g.Expires == 0 || now < g.Expires))
+	return ok && (g.Expires == 0 || g.Expires > now)
+}
+func canControl(key string, owner, active, watch bool, permissions grants, now int64) bool {
+	return key != publishAudio && knownCapability(key) && active && watch && (owner || hasGrant(key, permissions, now))
 }
 
 type permissionChange struct {
@@ -156,6 +162,9 @@ func (s *Service) changeMember(ctx context.Context, q *roomdb.Queries, r roomdb.
 		}
 		change.before, change.after = limit.Muted, muted
 		return change.record(ctx, q, ack, "member.chat.changed", nil, now)
+	}
+	if c.Type == "member.capability.grant" && c.Capability == publishAudio && s.voice == nil {
+		return voiceUnavailable
 	}
 	if c.Type == "member.capability.grant" {
 		if err = q.GrantedRequests(ctx, roomdb.GrantedRequestsParams{RoomID: r.ID, UserID: target, MembershipVersion: m.MembershipVersion, Capability: c.Capability}); err != nil {

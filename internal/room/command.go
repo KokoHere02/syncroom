@@ -46,6 +46,7 @@ func newID() string {
 }
 
 type Service struct {
+	voice     *voiceMedia
 	peers     peerHub
 	previews  previewHub
 	db        *sql.DB
@@ -71,6 +72,8 @@ func (v Settings) valid() bool {
 }
 
 type Command struct {
+	VoiceSession     string `json:"voice_session_id,omitempty"`
+	ReplaceSession   string `json:"replace_session,omitempty"`
 	RequestID        string `json:"request_id,omitempty"`
 	Decision         string `json:"decision,omitempty"`
 	ReplyTo          int64  `json:"reply_to_seq,omitempty"`
@@ -375,6 +378,11 @@ func (s *Service) apply(ctx context.Context, id, actor string, c Command, forced
 			return Ack{}, err
 		}
 		if err = writeEvent(ctx, q, id, actor, event, ack.Seq, now, payload); err != nil {
+			return Ack{}, err
+		}
+	}
+	if s.voice != nil && (c.Capability == publishAudio || c.Type == "capability.request.decide" || c.Type == "member.remove" || c.Type == "member.leave" || c.Type == "room.owner.transfer" || c.Type == "room.end" || c.Type == "admin.force_end") {
+		if err = refreshVoice(ctx, q, id, time.Now()); err != nil {
 			return Ack{}, err
 		}
 	}

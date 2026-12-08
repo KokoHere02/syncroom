@@ -169,6 +169,7 @@ type InviteRules struct {
 	MaxUses    int32 `json:"max_uses"`
 }
 type Snapshot struct {
+	Voice       *voiceSnapshot      `json:"voice,omitempty"`
 	Requests    []capabilityRequest `json:"capability_requests,omitempty"`
 	Undo        *historyStep        `json:"undo,omitempty"`
 	Redo        *historyStep        `json:"redo,omitempty"`
@@ -344,6 +345,12 @@ func (s *Service) Snapshot(ctx context.Context, id, actor string) (Snapshot, err
 			member.Grants = allGrants[m.UserID]
 		}
 		out.Members = append(out.Members, member)
+	}
+	if s.voice != nil && r.Status == "active" {
+		out.Voice, err = voiceSnapshotFor(ctx, q, r, actor, owner || hasGrant(publishAudio, out.Self.Grants, out.ServerTime))
+		if err != nil {
+			return out, err
+		}
 	}
 	return out, tx.Commit()
 }

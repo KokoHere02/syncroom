@@ -41,11 +41,23 @@ func (s *Service) capabilityRequest(ctx context.Context, q *roomdb.Queries, r ro
 		if err != nil {
 			return "", nil, err
 		}
+		if c.Capability == publishAudio {
+			if s.voice == nil {
+				return "", nil, voiceUnavailable
+			}
+			session, e := q.CurrentVoiceSession(ctx, roomdb.CurrentVoiceSessionParams{RoomID: r.ID, UserID: actor})
+			if errors.Is(e, sql.ErrNoRows) || (e == nil && !session.Connected) {
+				return "", nil, &Fault{"VOICE_JOIN_REQUIRED", "请先加入语音再申请发言", 409}
+			}
+			if e != nil {
+				return "", nil, e
+			}
+		}
 		rights, err := q.UserCapabilities(ctx, roomdb.UserCapabilitiesParams{RoomID: r.ID, UserID: actor})
 		if err != nil {
 			return "", nil, err
 		}
-		if canControl(c.Capability, false, true, true, grantMap(rights), now) {
+		if hasGrant(c.Capability, grantMap(rights), now) {
 			return "", nil, errGrantChanged
 		}
 		last, err := q.LastCapabilityRequest(ctx, roomdb.LastCapabilityRequestParams{RoomID: r.ID, UserID: actor, MembershipVersion: m.MembershipVersion, Capability: c.Capability})
