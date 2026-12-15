@@ -347,7 +347,12 @@ func (s *Service) Snapshot(ctx context.Context, id, actor string) (Snapshot, err
 		out.Members = append(out.Members, member)
 	}
 	if s.voice != nil && r.Status == "active" {
-		out.Voice, err = voiceSnapshotFor(ctx, q, r, actor, owner || hasGrant(publishAudio, out.Self.Grants, out.ServerTime))
+		out.Voice, err = voiceSnapshotFor(
+			ctx, q, r, actor,
+			owner || hasGrant(publishAudio, out.Self.Grants, out.ServerTime),
+			owner || hasGrant(publishVideo, out.Self.Grants, out.ServerTime),
+			owner || hasGrant(publishScreen, out.Self.Grants, out.ServerTime),
+		)
 		if err != nil {
 			return out, err
 		}

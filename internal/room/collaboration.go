@@ -20,7 +20,8 @@ type capabilityRequest struct {
 
 func participantCommand(t string) bool {
 	switch t {
-	case "chat.send", "chat.question.set_status", "capability.request.create", "capability.request.cancel":
+	case "chat.send", "chat.question.set_status", "capability.request.create", "capability.request.cancel",
+		"screen_share.start", "screen_share.stop":
 		return true
 	}
 	return annotationCommand(t) || playbackCapability(t) != ""
@@ -41,15 +42,11 @@ func (s *Service) capabilityRequest(ctx context.Context, q *roomdb.Queries, r ro
 		if err != nil {
 			return "", nil, err
 		}
-		if c.Capability == publishAudio {
+		if isMediaCapability(c.Capability) {
 			if s.voice == nil {
 				return "", nil, voiceUnavailable
 			}
-			session, e := q.CurrentVoiceSession(ctx, roomdb.CurrentVoiceSessionParams{RoomID: r.ID, UserID: actor})
-			if errors.Is(e, sql.ErrNoRows) || (e == nil && !session.Connected) {
-				return "", nil, &Fault{"VOICE_JOIN_REQUIRED", "请先加入语音再申请发言", 409}
-			}
-			if e != nil {
+			if _, e := requireVoiceSession(ctx, q, r.ID, actor); e != nil {
 				return "", nil, e
 			}
 		}

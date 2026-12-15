@@ -92,6 +92,8 @@ type Command struct {
 	TargetVersion     int64   `json:"target_membership_version,omitempty"`
 	Capability        string  `json:"capability,omitempty"`
 	ExpectedGrant     int64   `json:"expected_grant_seq,omitempty"`
+	ExpectedShare     int64   `json:"expected_share_revision,omitempty"`
+	ShareID           string  `json:"share_id,omitempty"`
 	Expires           *int64  `json:"expires_at_ms,omitempty"`
 	LeaveAfter        bool    `json:"leave_after_transfer,omitempty"`
 	Ban               bool    `json:"ban_rejoin,omitempty"`
@@ -121,6 +123,8 @@ type Ack struct {
 	Seq             int64        `json:"seq"`
 	SettingsVersion int64        `json:"settings_version"`
 	InviteID        string       `json:"invite_id,omitempty"`
+	ShareID         string       `json:"share_id,omitempty"`
+	ShareRevision   int64        `json:"share_revision,omitempty"`
 }
 
 func digest(c Command) []byte {
@@ -381,9 +385,20 @@ func (s *Service) apply(ctx context.Context, id, actor string, c Command, forced
 			return Ack{}, err
 		}
 	}
-	if s.voice != nil && (c.Capability == publishAudio || c.Type == "capability.request.decide" || c.Type == "member.remove" || c.Type == "member.leave" || c.Type == "room.owner.transfer" || c.Type == "room.end" || c.Type == "admin.force_end") {
-		if err = refreshVoice(ctx, q, id, time.Now()); err != nil {
-			return Ack{}, err
+	mediaChanged := isMediaCapability(c.Capability) || isScreenShareCommand(c.Type) ||
+		c.Type == "capability.request.decide" || c.Type == "member.remove" ||
+		c.Type == "member.leave" || c.Type == "room.owner.transfer" ||
+		c.Type == "room.end" || c.Type == "admin.force_end"
+	if s.voice != nil && mediaChanged {
+		refreshAt := time.Now()
+		endedShare, shareEnded, refreshErr := refreshVoice(ctx, q, id, refreshAt)
+		if refreshErr != nil {
+			return Ack{}, refreshErr
+		}
+		if shareEnded {
+			if err = writeScreenShareEvent(ctx, q, id, endedShare.SharerUserID, endedShare, &ack, refreshAt.UnixMilli()); err != nil {
+				return Ack{}, err
+			}
 		}
 	}
 	data, err := json.Marshal(ack)
@@ -398,6 +413,9 @@ func (s *Service) apply(ctx context.Context, id, actor string, c Command, forced
 	}
 	if ack.Seq != r.LastSeq {
 		s.live.notify(id)
+	}
+	if s.voice != nil && mediaChanged {
+		s.wakeVoice()
 	}
 	return ack, nil
 }
@@ -420,6 +438,8 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 	switch c.Type {
 	case "capability.request.create", "capability.request.cancel", "capability.request.decide":
 		return s.capabilityRequest(ctx, q, r, actor, c, ack, now)
+	case "screen_share.start", "screen_share.stop":
+		return s.changeScreenShare(ctx, q, r, actor, c, ack, now)
 	case "chat.question.set_status":
 		return questionStatus(ctx, q, r, actor, c)
 	case "chat.send":
@@ -455,6 +475,15 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 		}{c.Settings, ack.SettingsVersion}
 		return "room.settings.changed", payload, q.UpdateSettings(ctx, roomdb.UpdateSettingsParams{ID: r.ID, Name: c.Name, Description: c.Description, Capacity: c.Capacity, JoinPolicy: c.JoinPolicy})
 	case "room.end", "admin.force_end":
+		endedShare, shareEnded, err := endScreenShareForRoom(ctx, q, r.ID, "room_closed", now)
+		if err != nil {
+			return "", nil, err
+		}
+		if shareEnded {
+			if err = writeScreenShareEvent(ctx, q, r.ID, actor, endedShare, ack, now); err != nil {
+				return "", nil, err
+			}
+		}
 		if err := q.CloseRequests(ctx, roomdb.CloseRequestsParams{RoomID: r.ID}); err != nil {
 			return "", nil, err
 		}

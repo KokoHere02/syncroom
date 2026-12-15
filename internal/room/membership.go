@@ -70,7 +70,7 @@ func grantMap(rows []roomdb.MemberCapability) grants {
 var capabilityKeys = [...]string{"play_pause", "seek", "rate", "annotate"}
 
 func knownCapability(key string) bool {
-	if key == publishAudio {
+	if isMediaCapability(key) {
 		return true
 	}
 	for _, k := range capabilityKeys {
@@ -85,7 +85,7 @@ func hasGrant(key string, permissions grants, now int64) bool {
 	return ok && (g.Expires == 0 || g.Expires > now)
 }
 func canControl(key string, owner, active, watch bool, permissions grants, now int64) bool {
-	return key != publishAudio && knownCapability(key) && active && watch && (owner || hasGrant(key, permissions, now))
+	return !isMediaCapability(key) && knownCapability(key) && active && watch && (owner || hasGrant(key, permissions, now))
 }
 
 type permissionChange struct {
@@ -163,7 +163,7 @@ func (s *Service) changeMember(ctx context.Context, q *roomdb.Queries, r roomdb.
 		change.before, change.after = limit.Muted, muted
 		return change.record(ctx, q, ack, "member.chat.changed", nil, now)
 	}
-	if c.Type == "member.capability.grant" && c.Capability == publishAudio && s.voice == nil {
+	if c.Type == "member.capability.grant" && isMediaCapability(c.Capability) && s.voice == nil {
 		return voiceUnavailable
 	}
 	if c.Type == "member.capability.grant" {
@@ -180,6 +180,8 @@ func (s *Service) changeMember(ctx context.Context, q *roomdb.Queries, r roomdb.
 	change.before = map[string]any{"status": m.Status, "grants": rights}
 	event := "room.members.changed"
 	var public any
+	var endedShare roomdb.RoomScreenShare
+	var shareEnded bool
 	switch c.Type {
 	case "room.owner.transfer":
 		count, err := q.ActiveOwned(ctx, target)
@@ -220,6 +222,10 @@ func (s *Service) changeMember(ctx context.Context, q *roomdb.Queries, r roomdb.
 		event = "room.owner.changed"
 		public = map[string]any{"owner_id": target, "previous_owner_id": actor, "left": c.LeaveAfter}
 		change.after = public
+		endedShare, shareEnded, err = endScreenShareForRoom(ctx, q, r.ID, "owner_changed", now)
+		if err != nil {
+			return err
+		}
 	default:
 		state := "removed"
 		if c.Type == "member.leave" {
@@ -232,6 +238,14 @@ func (s *Service) changeMember(ctx context.Context, q *roomdb.Queries, r roomdb.
 			return err
 		}
 		change.after = map[string]string{"status": state}
+		reason := "removed"
+		if c.Type == "member.leave" {
+			reason = "left"
+		}
+		endedShare, shareEnded, err = endScreenShareForUser(ctx, q, r.ID, target, reason, now)
+		if err != nil {
+			return err
+		}
 	}
 	if err = q.CloseRequests(ctx, roomdb.CloseRequestsParams{RoomID: r.ID, MemberFilter: target}); err != nil {
 		return err
@@ -249,7 +263,18 @@ func (s *Service) changeMember(ctx context.Context, q *roomdb.Queries, r roomdb.
 	if err = q.ClearGrants(ctx, roomdb.ClearGrantsParams{RoomID: r.ID, UserID: target}); err != nil {
 		return err
 	}
-	return change.record(ctx, q, ack, event, public, now)
+	if !shareEnded && s.voice != nil {
+		if err = q.BumpVoiceMediaRevision(ctx, r.ID); err != nil {
+			return err
+		}
+	}
+	if err = change.record(ctx, q, ack, event, public, now); err != nil {
+		return err
+	}
+	if shareEnded {
+		return writeScreenShareEvent(ctx, q, r.ID, actor, endedShare, ack, now)
+	}
+	return nil
 }
 func changeGrant(ctx context.Context, q *roomdb.Queries, ack *Ack, c Command, change permissionChange, rights grants, now int64) error {
 	if !knownCapability(c.Capability) {
@@ -263,12 +288,19 @@ func changeGrant(ctx context.Context, q *roomdb.Queries, ack *Ack, c Command, ch
 	if exists {
 		change.before = old
 	}
+	var endedShare roomdb.RoomScreenShare
+	var shareEnded bool
 	if c.Type == "member.capability.grant" {
 		if c.Expires != nil {
 			return &Fault{"INVALID_EXPIRY", "新授权持续至撤销，请省略截止时间", 400}
 		}
 		if exists && old.Expires == 0 {
 			return nil
+		}
+		if isMediaCapability(c.Capability) {
+			if _, err := requireVoiceSession(ctx, q, ack.RoomID, change.target); err != nil {
+				return err
+			}
 		}
 		next := Grant{Seq: ack.Seq + 1}
 		if err := q.SetGrant(ctx, roomdb.SetGrantParams{RoomID: ack.RoomID, UserID: change.target, Capability: c.Capability, GrantedBy: change.actor, GrantSeq: next.Seq, GrantedAtMs: now}); err != nil {
@@ -282,6 +314,24 @@ func changeGrant(ctx context.Context, q *roomdb.Queries, ack *Ack, c Command, ch
 		if err := q.DeleteGrant(ctx, roomdb.DeleteGrantParams{RoomID: ack.RoomID, UserID: change.target, Capability: c.Capability}); err != nil {
 			return err
 		}
+		if c.Capability == publishScreen {
+			var err error
+			endedShare, shareEnded, err = endScreenShareForUser(ctx, q, ack.RoomID, change.target, "revoked", now)
+			if err != nil {
+				return err
+			}
+		}
 	}
-	return change.record(ctx, q, ack, "member.capabilities.changed", nil, now)
+	if isMediaCapability(c.Capability) && !(c.Capability == publishScreen && shareEnded) {
+		if err := q.BumpVoiceMediaRevision(ctx, ack.RoomID); err != nil {
+			return err
+		}
+	}
+	if err := change.record(ctx, q, ack, "member.capabilities.changed", nil, now); err != nil {
+		return err
+	}
+	if shareEnded {
+		return writeScreenShareEvent(ctx, q, ack.RoomID, change.actor, endedShare, ack, now)
+	}
+	return nil
 }
