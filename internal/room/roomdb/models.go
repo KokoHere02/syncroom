@@ -93,6 +93,19 @@ type RoomInvite struct {
 	RevokedAtMs     sql.NullInt64
 }
 
+type RoomScreenShare struct {
+	RoomID          string
+	ShareID         string
+	SharerUserID    string
+	SharerSessionID string
+	Revision        int64
+	State           string
+	TrackSid        sql.NullString
+	StartedAtMs     int64
+	UpdatedAtMs     int64
+	EndReason       string
+}
+
 type RoomVoiceSession struct {
 	ID                string
 	RoomID            string
@@ -107,10 +120,16 @@ type RoomVoiceSession struct {
 	Connected         bool
 	Speaking          bool
 	LastSeenMs        int64
+	CameraOn          bool
+	CameraTrackSid    sql.NullString
+	ScreenSharing     bool
+	ScreenTrackSid    sql.NullString
 }
 
 type RoomVoiceState struct {
-	RoomID      string
-	Epoch       int64
-	ClosedEpoch int64
+	RoomID        string
+	Epoch         int64
+	ClosedEpoch   int64
+	ReadyEpoch    int64
+	MediaRevision int64
 }

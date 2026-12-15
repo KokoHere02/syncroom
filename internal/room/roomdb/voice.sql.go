@@ -7,6 +7,7 @@ package roomdb
 
 import (
 	"context"
+	"database/sql"
 	"time"
 )
 
@@ -35,8 +36,17 @@ func (q *Queries) AdvanceVoiceEpoch(ctx context.Context, roomID string) error {
 	return err
 }
 
+const bumpVoiceMediaRevision = `-- name: BumpVoiceMediaRevision :exec
+UPDATE room_voice_state SET media_revision=media_revision+1 WHERE room_id=?
+`
+
+func (q *Queries) BumpVoiceMediaRevision(ctx context.Context, roomID string) error {
+	_, err := q.db.ExecContext(ctx, bumpVoiceMediaRevision, roomID)
+	return err
+}
+
 const cancelVoiceRequest = `-- name: CancelVoiceRequest :exec
-UPDATE capability_requests SET state='cancelled' WHERE room_id=? AND user_id=? AND capability='publish_audio' AND state='pending'
+UPDATE capability_requests SET state='cancelled' WHERE room_id=? AND user_id=? AND capability IN ('publish_audio','publish_video','publish_screen') AND state='pending'
 `
 
 type CancelVoiceRequestParams struct {
@@ -50,7 +60,7 @@ func (q *Queries) CancelVoiceRequest(ctx context.Context, arg CancelVoiceRequest
 }
 
 const closeVoiceSession = `-- name: CloseVoiceSession :exec
-UPDATE room_voice_sessions SET active_slot=NULL,connected=false,applied=false,speaking=false WHERE id=?
+UPDATE room_voice_sessions SET active_slot=NULL,connected=false,applied=false,speaking=false,camera_on=false,camera_track_sid=NULL,screen_sharing=false,screen_track_sid=NULL WHERE id=?
 `
 
 func (q *Queries) CloseVoiceSession(ctx context.Context, id string) error {
@@ -74,7 +84,7 @@ func (q *Queries) ConfirmClosedEpoch(ctx context.Context, arg ConfirmClosedEpoch
 }
 
 const currentVoiceSession = `-- name: CurrentVoiceSession :one
-SELECT id, room_id, user_id, device_id, operation_id, issued_epoch, membership_version, active_slot, desired, applied, connected, speaking, last_seen_ms FROM room_voice_sessions WHERE room_id=? AND user_id=? AND active_slot=1
+SELECT id, room_id, user_id, device_id, operation_id, issued_epoch, membership_version, active_slot, desired, applied, connected, speaking, last_seen_ms, camera_on, camera_track_sid, screen_sharing, screen_track_sid FROM room_voice_sessions WHERE room_id=? AND user_id=? AND active_slot=1
 `
 
 type CurrentVoiceSessionParams struct {
@@ -99,6 +109,10 @@ func (q *Queries) CurrentVoiceSession(ctx context.Context, arg CurrentVoiceSessi
 		&i.Connected,
 		&i.Speaking,
 		&i.LastSeenMs,
+		&i.CameraOn,
+		&i.CameraTrackSid,
+		&i.ScreenSharing,
+		&i.ScreenTrackSid,
 	)
 	return i, err
 }
@@ -129,6 +143,75 @@ func (q *Queries) EligibleVoiceDevice(ctx context.Context, arg EligibleVoiceDevi
 	return membership_version, err
 }
 
+const endScreenShareForRoom = `-- name: EndScreenShareForRoom :execrows
+UPDATE room_screen_shares SET state='ended',revision=revision+1,updated_at_ms=?,end_reason=?
+WHERE room_id=? AND state<>'ended'
+`
+
+type EndScreenShareForRoomParams struct {
+	UpdatedAtMs int64
+	EndReason   string
+	RoomID      string
+}
+
+func (q *Queries) EndScreenShareForRoom(ctx context.Context, arg EndScreenShareForRoomParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, endScreenShareForRoom, arg.UpdatedAtMs, arg.EndReason, arg.RoomID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const endScreenShareForSession = `-- name: EndScreenShareForSession :execrows
+UPDATE room_screen_shares SET state='ended',revision=revision+1,updated_at_ms=?,end_reason=?
+WHERE room_id=? AND sharer_session_id=? AND state<>'ended'
+`
+
+type EndScreenShareForSessionParams struct {
+	UpdatedAtMs     int64
+	EndReason       string
+	RoomID          string
+	SharerSessionID string
+}
+
+func (q *Queries) EndScreenShareForSession(ctx context.Context, arg EndScreenShareForSessionParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, endScreenShareForSession,
+		arg.UpdatedAtMs,
+		arg.EndReason,
+		arg.RoomID,
+		arg.SharerSessionID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const endScreenShareForUser = `-- name: EndScreenShareForUser :execrows
+UPDATE room_screen_shares SET state='ended',revision=revision+1,updated_at_ms=?,end_reason=?
+WHERE room_id=? AND sharer_user_id=? AND state<>'ended'
+`
+
+type EndScreenShareForUserParams struct {
+	UpdatedAtMs  int64
+	EndReason    string
+	RoomID       string
+	SharerUserID string
+}
+
+func (q *Queries) EndScreenShareForUser(ctx context.Context, arg EndScreenShareForUserParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, endScreenShareForUser,
+		arg.UpdatedAtMs,
+		arg.EndReason,
+		arg.RoomID,
+		arg.SharerUserID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const ensureVoiceRoom = `-- name: EnsureVoiceRoom :exec
 INSERT IGNORE INTO room_voice_state(room_id) VALUES (?)
 `
@@ -139,7 +222,7 @@ func (q *Queries) EnsureVoiceRoom(ctx context.Context, roomID string) error {
 }
 
 const exposedVoiceSessions = `-- name: ExposedVoiceSessions :many
-SELECT s.id, s.room_id, s.user_id, s.device_id, s.operation_id, s.issued_epoch, s.membership_version, s.active_slot, s.desired, s.applied, s.connected, s.speaking, s.last_seen_ms FROM room_voice_sessions s JOIN room_voice_state v ON v.room_id=s.room_id
+SELECT s.id, s.room_id, s.user_id, s.device_id, s.operation_id, s.issued_epoch, s.membership_version, s.active_slot, s.desired, s.applied, s.connected, s.speaking, s.last_seen_ms, s.camera_on, s.camera_track_sid, s.screen_sharing, s.screen_track_sid FROM room_voice_sessions s JOIN room_voice_state v ON v.room_id=s.room_id
 WHERE s.room_id=? AND (s.active_slot=1 OR s.issued_epoch=v.epoch) ORDER BY s.user_id,s.id
 `
 
@@ -166,6 +249,10 @@ func (q *Queries) ExposedVoiceSessions(ctx context.Context, roomID string) ([]Ro
 			&i.Connected,
 			&i.Speaking,
 			&i.LastSeenMs,
+			&i.CameraOn,
+			&i.CameraTrackSid,
+			&i.ScreenSharing,
+			&i.ScreenTrackSid,
 		); err != nil {
 			return nil, err
 		}
@@ -194,16 +281,48 @@ func (q *Queries) MarkVoiceIssued(ctx context.Context, arg MarkVoiceIssuedParams
 	return err
 }
 
+const markVoiceRoomNotReady = `-- name: MarkVoiceRoomNotReady :exec
+UPDATE room_voice_state SET ready_epoch=0 WHERE room_id=? AND epoch=? AND ready_epoch=epoch
+`
+
+type MarkVoiceRoomNotReadyParams struct {
+	RoomID string
+	Epoch  int64
+}
+
+func (q *Queries) MarkVoiceRoomNotReady(ctx context.Context, arg MarkVoiceRoomNotReadyParams) error {
+	_, err := q.db.ExecContext(ctx, markVoiceRoomNotReady, arg.RoomID, arg.Epoch)
+	return err
+}
+
+const markVoiceRoomReady = `-- name: MarkVoiceRoomReady :exec
+UPDATE room_voice_state SET ready_epoch=epoch WHERE room_id=? AND epoch=?
+`
+
+type MarkVoiceRoomReadyParams struct {
+	RoomID string
+	Epoch  int64
+}
+
+func (q *Queries) MarkVoiceRoomReady(ctx context.Context, arg MarkVoiceRoomReadyParams) error {
+	_, err := q.db.ExecContext(ctx, markVoiceRoomReady, arg.RoomID, arg.Epoch)
+	return err
+}
+
 const observeVoice = `-- name: ObserveVoice :exec
-UPDATE room_voice_sessions SET connected=?,applied=?,speaking=?,last_seen_ms=? WHERE id=? AND active_slot=1
+UPDATE room_voice_sessions SET connected=?,applied=?,speaking=?,camera_on=?,camera_track_sid=?,screen_sharing=?,screen_track_sid=?,last_seen_ms=? WHERE id=? AND active_slot=1
 `
 
 type ObserveVoiceParams struct {
-	Connected  bool
-	Applied    bool
-	Speaking   bool
-	LastSeenMs int64
-	ID         string
+	Connected      bool
+	Applied        bool
+	Speaking       bool
+	CameraOn       bool
+	CameraTrackSid sql.NullString
+	ScreenSharing  bool
+	ScreenTrackSid sql.NullString
+	LastSeenMs     int64
+	ID             string
 }
 
 func (q *Queries) ObserveVoice(ctx context.Context, arg ObserveVoiceParams) error {
@@ -211,6 +330,10 @@ func (q *Queries) ObserveVoice(ctx context.Context, arg ObserveVoiceParams) erro
 		arg.Connected,
 		arg.Applied,
 		arg.Speaking,
+		arg.CameraOn,
+		arg.CameraTrackSid,
+		arg.ScreenSharing,
+		arg.ScreenTrackSid,
 		arg.LastSeenMs,
 		arg.ID,
 	)
@@ -247,7 +370,7 @@ func (q *Queries) OpenVoiceSession(ctx context.Context, arg OpenVoiceSessionPara
 }
 
 const resetVoiceObservations = `-- name: ResetVoiceObservations :exec
-UPDATE room_voice_sessions SET connected=false,applied=false,speaking=false,last_seen_ms=? WHERE room_id=? AND active_slot=1
+UPDATE room_voice_sessions SET connected=false,applied=false,speaking=false,camera_on=false,camera_track_sid=NULL,screen_sharing=false,screen_track_sid=NULL,last_seen_ms=? WHERE room_id=? AND active_slot=1
 `
 
 type ResetVoiceObservationsParams struct {
@@ -258,6 +381,63 @@ type ResetVoiceObservationsParams struct {
 func (q *Queries) ResetVoiceObservations(ctx context.Context, arg ResetVoiceObservationsParams) error {
 	_, err := q.db.ExecContext(ctx, resetVoiceObservations, arg.LastSeenMs, arg.RoomID)
 	return err
+}
+
+const saveScreenShare = `-- name: SaveScreenShare :exec
+INSERT INTO room_screen_shares(room_id,share_id,sharer_user_id,sharer_session_id,revision,state,track_sid,started_at_ms,updated_at_ms,end_reason)
+VALUES(?,?,?,?,?,?,?,?,?,'')
+ON DUPLICATE KEY UPDATE share_id=VALUES(share_id),sharer_user_id=VALUES(sharer_user_id),sharer_session_id=VALUES(sharer_session_id),
+revision=VALUES(revision),state=VALUES(state),track_sid=VALUES(track_sid),started_at_ms=VALUES(started_at_ms),
+updated_at_ms=VALUES(updated_at_ms),end_reason=''
+`
+
+type SaveScreenShareParams struct {
+	RoomID          string
+	ShareID         string
+	SharerUserID    string
+	SharerSessionID string
+	Revision        int64
+	State           string
+	TrackSid        sql.NullString
+	StartedAtMs     int64
+	UpdatedAtMs     int64
+}
+
+func (q *Queries) SaveScreenShare(ctx context.Context, arg SaveScreenShareParams) error {
+	_, err := q.db.ExecContext(ctx, saveScreenShare,
+		arg.RoomID,
+		arg.ShareID,
+		arg.SharerUserID,
+		arg.SharerSessionID,
+		arg.Revision,
+		arg.State,
+		arg.TrackSid,
+		arg.StartedAtMs,
+		arg.UpdatedAtMs,
+	)
+	return err
+}
+
+const screenShare = `-- name: ScreenShare :one
+SELECT room_id, share_id, sharer_user_id, sharer_session_id, revision, state, track_sid, started_at_ms, updated_at_ms, end_reason FROM room_screen_shares WHERE room_id=?
+`
+
+func (q *Queries) ScreenShare(ctx context.Context, roomID string) (RoomScreenShare, error) {
+	row := q.db.QueryRowContext(ctx, screenShare, roomID)
+	var i RoomScreenShare
+	err := row.Scan(
+		&i.RoomID,
+		&i.ShareID,
+		&i.SharerUserID,
+		&i.SharerSessionID,
+		&i.Revision,
+		&i.State,
+		&i.TrackSid,
+		&i.StartedAtMs,
+		&i.UpdatedAtMs,
+		&i.EndReason,
+	)
+	return i, err
 }
 
 const setVoiceDesired = `-- name: SetVoiceDesired :exec
@@ -274,8 +454,66 @@ func (q *Queries) SetVoiceDesired(ctx context.Context, arg SetVoiceDesiredParams
 	return err
 }
 
+const transitionScreenShare = `-- name: TransitionScreenShare :execrows
+UPDATE room_screen_shares SET state=?,track_sid=?,revision=revision+1,updated_at_ms=?,end_reason=?
+WHERE room_id=? AND share_id=? AND revision=?
+`
+
+type TransitionScreenShareParams struct {
+	State       string
+	TrackSid    sql.NullString
+	UpdatedAtMs int64
+	EndReason   string
+	RoomID      string
+	ShareID     string
+	Revision    int64
+}
+
+func (q *Queries) TransitionScreenShare(ctx context.Context, arg TransitionScreenShareParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, transitionScreenShare,
+		arg.State,
+		arg.TrackSid,
+		arg.UpdatedAtMs,
+		arg.EndReason,
+		arg.RoomID,
+		arg.ShareID,
+		arg.Revision,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const updateScreenShare = `-- name: UpdateScreenShare :exec
+UPDATE room_screen_shares SET revision=?,state=?,track_sid=?,updated_at_ms=?,end_reason=? WHERE room_id=? AND share_id=?
+`
+
+type UpdateScreenShareParams struct {
+	Revision    int64
+	State       string
+	TrackSid    sql.NullString
+	UpdatedAtMs int64
+	EndReason   string
+	RoomID      string
+	ShareID     string
+}
+
+func (q *Queries) UpdateScreenShare(ctx context.Context, arg UpdateScreenShareParams) error {
+	_, err := q.db.ExecContext(ctx, updateScreenShare,
+		arg.Revision,
+		arg.State,
+		arg.TrackSid,
+		arg.UpdatedAtMs,
+		arg.EndReason,
+		arg.RoomID,
+		arg.ShareID,
+	)
+	return err
+}
+
 const voiceByOperation = `-- name: VoiceByOperation :one
-SELECT id, room_id, user_id, device_id, operation_id, issued_epoch, membership_version, active_slot, desired, applied, connected, speaking, last_seen_ms FROM room_voice_sessions WHERE room_id=? AND user_id=? AND operation_id=?
+SELECT id, room_id, user_id, device_id, operation_id, issued_epoch, membership_version, active_slot, desired, applied, connected, speaking, last_seen_ms, camera_on, camera_track_sid, screen_sharing, screen_track_sid FROM room_voice_sessions WHERE room_id=? AND user_id=? AND operation_id=?
 `
 
 type VoiceByOperationParams struct {
@@ -301,12 +539,16 @@ func (q *Queries) VoiceByOperation(ctx context.Context, arg VoiceByOperationPara
 		&i.Connected,
 		&i.Speaking,
 		&i.LastSeenMs,
+		&i.CameraOn,
+		&i.CameraTrackSid,
+		&i.ScreenSharing,
+		&i.ScreenTrackSid,
 	)
 	return i, err
 }
 
 const voiceSessions = `-- name: VoiceSessions :many
-SELECT id, room_id, user_id, device_id, operation_id, issued_epoch, membership_version, active_slot, desired, applied, connected, speaking, last_seen_ms FROM room_voice_sessions WHERE room_id=? AND active_slot=1 ORDER BY user_id
+SELECT id, room_id, user_id, device_id, operation_id, issued_epoch, membership_version, active_slot, desired, applied, connected, speaking, last_seen_ms, camera_on, camera_track_sid, screen_sharing, screen_track_sid FROM room_voice_sessions WHERE room_id=? AND active_slot=1 ORDER BY user_id
 `
 
 func (q *Queries) VoiceSessions(ctx context.Context, roomID string) ([]RoomVoiceSession, error) {
@@ -332,6 +574,10 @@ func (q *Queries) VoiceSessions(ctx context.Context, roomID string) ([]RoomVoice
 			&i.Connected,
 			&i.Speaking,
 			&i.LastSeenMs,
+			&i.CameraOn,
+			&i.CameraTrackSid,
+			&i.ScreenSharing,
+			&i.ScreenTrackSid,
 		); err != nil {
 			return nil, err
 		}
@@ -347,19 +593,27 @@ func (q *Queries) VoiceSessions(ctx context.Context, roomID string) ([]RoomVoice
 }
 
 const voiceState = `-- name: VoiceState :one
-SELECT room_id, epoch, closed_epoch FROM room_voice_state WHERE room_id=?
+SELECT room_id,epoch,closed_epoch,ready_epoch,media_revision FROM room_voice_state WHERE room_id=?
 `
 
 func (q *Queries) VoiceState(ctx context.Context, roomID string) (RoomVoiceState, error) {
 	row := q.db.QueryRowContext(ctx, voiceState, roomID)
 	var i RoomVoiceState
-	err := row.Scan(&i.RoomID, &i.Epoch, &i.ClosedEpoch)
+	err := row.Scan(
+		&i.RoomID,
+		&i.Epoch,
+		&i.ClosedEpoch,
+		&i.ReadyEpoch,
+		&i.MediaRevision,
+	)
 	return i, err
 }
 
 const workingVoiceRooms = `-- name: WorkingVoiceRooms :many
-SELECT room_id FROM room_voice_state v WHERE closed_epoch<epoch-1 OR EXISTS
+SELECT v.room_id FROM room_voice_state v JOIN rooms r ON r.id=v.room_id
+WHERE r.status='active' OR v.closed_epoch<v.epoch-1 OR EXISTS
 (SELECT 1 FROM room_voice_sessions s WHERE s.room_id=v.room_id AND s.active_slot=1)
+OR EXISTS(SELECT 1 FROM room_screen_shares x WHERE x.room_id=v.room_id AND x.state<>'ended')
 `
 
 func (q *Queries) WorkingVoiceRooms(ctx context.Context) ([]string, error) {

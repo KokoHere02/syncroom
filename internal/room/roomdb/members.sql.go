@@ -191,7 +191,7 @@ func (q *Queries) Membership(ctx context.Context, arg MembershipParams) (Members
 }
 
 const ownExitReceipt = `-- name: OwnExitReceipt :one
-SELECT result FROM command_receipts WHERE command_receipts.room_id=? AND command_receipts.actor_id=? AND command_receipts.command_id=? AND (command_type IN ('room.end','member.leave','room.owner.transfer') OR (command_type IN ('playback.play','playback.pause','playback.seek','playback.rate','room.media.change','annotation.create','annotation.update','annotation.delete','annotation.undo','annotation.redo','capability.request.create','capability.request.cancel','capability.request.decide','member.chat.mute','member.chat.unmute','chat.question.set_status') AND EXISTS (SELECT 1 FROM room_members m WHERE m.room_id=command_receipts.room_id AND m.user_id=command_receipts.actor_id AND m.status='active')))
+SELECT result FROM command_receipts WHERE command_receipts.room_id=? AND command_receipts.actor_id=? AND command_receipts.command_id=? AND (command_type IN ('room.end','member.leave','room.owner.transfer') OR (command_type IN ('playback.play','playback.pause','playback.seek','playback.rate','room.media.change','annotation.create','annotation.update','annotation.delete','annotation.undo','annotation.redo','capability.request.create','capability.request.cancel','capability.request.decide','member.chat.mute','member.chat.unmute','chat.question.set_status','screen_share.start','screen_share.stop') AND EXISTS (SELECT 1 FROM room_members m WHERE m.room_id=command_receipts.room_id AND m.user_id=command_receipts.actor_id AND m.status='active')))
 `
 
 type OwnExitReceiptParams struct {

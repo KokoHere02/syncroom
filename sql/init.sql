@@ -354,7 +354,7 @@ CREATE TABLE IF NOT EXISTS room_messages (
 CREATE TABLE IF NOT EXISTS member_capabilities (
     room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
     user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
-    capability VARCHAR(16) NOT NULL CHECK (capability IN ('play_pause','seek','rate','annotate','publish_audio')),
+    capability VARCHAR(16) NOT NULL CHECK (capability IN ('play_pause','seek','rate','annotate','publish_audio','publish_video','publish_screen')),
     granted_by CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
     grant_seq BIGINT NOT NULL,
     granted_at_ms BIGINT NOT NULL,
@@ -369,6 +369,8 @@ CREATE TABLE IF NOT EXISTS room_voice_state (
     room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
     epoch BIGINT NOT NULL DEFAULT 1,
     closed_epoch BIGINT NOT NULL DEFAULT 0,
+    ready_epoch BIGINT NOT NULL DEFAULT 0,
+    media_revision BIGINT NOT NULL DEFAULT 0,
     FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
@@ -386,9 +388,29 @@ CREATE TABLE IF NOT EXISTS room_voice_sessions (
     connected BOOLEAN NOT NULL DEFAULT FALSE,
     speaking BOOLEAN NOT NULL DEFAULT FALSE,
     last_seen_ms BIGINT NOT NULL,
+    camera_on BOOLEAN NOT NULL DEFAULT FALSE,
+    camera_track_sid VARCHAR(64) NULL,
+    screen_sharing BOOLEAN NOT NULL DEFAULT FALSE,
+    screen_track_sid VARCHAR(64) NULL,
     UNIQUE KEY one_voice_terminal(room_id,user_id,active_slot),
     UNIQUE KEY voice_operation(room_id,user_id,operation_id),
     FOREIGN KEY (room_id,user_id) REFERENCES room_members(room_id,user_id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS room_screen_shares (
+    room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
+    share_id CHAR(36) CHARACTER SET ascii NOT NULL,
+    sharer_user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    sharer_session_id CHAR(36) CHARACTER SET ascii NOT NULL,
+    revision BIGINT NOT NULL,
+    state VARCHAR(16) NOT NULL CHECK (state IN ('starting','live','stopping','suspended','ended')),
+    track_sid VARCHAR(64) NULL,
+    started_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
+    end_reason VARCHAR(24) NOT NULL DEFAULT '',
+    KEY screen_sharer(sharer_user_id,state),
+    FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE,
+    FOREIGN KEY (sharer_user_id) REFERENCES users(id)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS room_permission_changes (
