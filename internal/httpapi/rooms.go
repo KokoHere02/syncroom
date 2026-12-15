@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/go-sql-driver/mysql"
 	"github.com/gorilla/websocket"
 	"syncroom/internal/catalog"
 	"syncroom/internal/room"
@@ -27,7 +28,12 @@ func roomFault(err error) *room.Fault {
 	if errors.Is(err, sql.ErrNoRows) {
 		return &room.Fault{Code: "NOT_FOUND", Message: "房间或邀请不可用", Status: 404}
 	}
-	slog.Error("room service failed", "error_type", fmt.Sprintf("%T", err))
+	fields := []any{"error_type", fmt.Sprintf("%T", err)}
+	var dbErr *mysql.MySQLError
+	if errors.As(err, &dbErr) {
+		fields = append(fields, "mysql_code", dbErr.Number)
+	}
+	slog.Error("room service failed", fields...)
 	return &room.Fault{Code: "ROOM_UNAVAILABLE", Message: "房间服务暂时不可用，请重试", Status: 503}
 }
 func roomResult(w http.ResponseWriter, value any, err error) {
