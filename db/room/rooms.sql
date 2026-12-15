@@ -1,3 +1,6 @@
+-- name: PlatformLimits :one
+SELECT room_capacity,owner_rooms,invite_hours FROM platform_rules WHERE id=1 FOR SHARE;
+
 -- name: LockOwner :one
 SELECT id FROM users WHERE id=? AND status='active' FOR UPDATE;
 -- name: ActiveOwned :one
@@ -41,8 +44,8 @@ SELECT a.title,v.duration_ms,v.object_key,v.size_bytes,v.file_sha256,COALESCE(a.
        COALESCE(rg.room_id,'') AS granted_room FROM media_versions v JOIN media_assets a ON a.id=v.asset_id
 LEFT JOIN media_user_grants ug ON ug.asset_id=a.id AND ug.user_id=sqlc.arg(viewer)
 LEFT JOIN media_room_grants rg ON rg.asset_id=a.id AND rg.room_id=sqlc.arg(room_id)
-WHERE v.id=sqlc.arg(version_id) AND v.status='ready' AND a.deleted_at_ms IS NULL AND a.playback_blocked=0
-AND ((a.peer_room_id IS NULL AND (a.publication_status='published' OR a.owner_id=sqlc.arg(viewer)
+WHERE v.id=sqlc.arg(version_id) AND v.status='ready' AND v.blocked=0 AND v.lifecycle IN ('active','history') AND (sqlc.arg(room_id)<>'' OR v.lifecycle='active') AND a.deleted_at_ms IS NULL AND a.playback_blocked=0
+AND ((a.peer_room_id IS NULL AND ((a.publication_status='published' AND (v.lifecycle='active' OR v.was_public)) OR a.owner_id=sqlc.arg(viewer)
  OR ug.user_id IS NOT NULL OR rg.room_id IS NOT NULL))
  OR (a.peer_room_id IS NOT NULL AND EXISTS (SELECT 1 FROM rooms pr WHERE pr.id=sqlc.arg(room_id) AND pr.id=a.peer_room_id AND pr.status='active' AND pr.media_version_id=v.id)));
 -- name: LockAssetForVersion :one
@@ -92,4 +95,4 @@ UPDATE media_assets SET revision=revision+1 WHERE id=?;
 INSERT INTO media_events(asset_id,version_id,actor_id,action,target_room_id,created_at_ms) VALUES (?,?,?,'grant_room',?,?);
 
 -- name: LockSwitchAsset :one
-SELECT a.id FROM media_assets a JOIN media_versions v ON v.asset_id=a.id WHERE v.id=? FOR UPDATE;
+SELECT a.id FROM media_assets a JOIN media_versions v ON v.asset_id=a.id WHERE v.id=? AND v.lifecycle='active' AND v.blocked=0 FOR UPDATE;
