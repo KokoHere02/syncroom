@@ -14,6 +14,7 @@ import (
 	"syncroom/internal/auth"
 	"syncroom/internal/catalog"
 	"syncroom/internal/operations"
+	"syncroom/internal/room"
 )
 
 type operation func(*http.Request, auth.Identity) (any, error)
@@ -32,16 +33,17 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 					return
 				}
 				if role == "staff" && u.Role != "operator" && u.Role != "admin" || role == "admin" && u.Role != "admin" {
-					sendError(w, 403, "当前账号无权执行此操作")
+					sendCodedError(w, 403, "FORBIDDEN", "当前账号无权执行此操作")
 					return
 				}
 			}
 			if a.ops == nil {
-				sendError(w, 503, "运营服务尚未连接数据库")
+				sendCodedError(w, 503, "DEPENDENCY_UNAVAILABLE", "运营服务尚未连接数据库")
 				return
 			}
 			data, e := fn(r, u)
 			var dbErr *mysql.MySQLError
+			var roomErr *room.Fault
 			switch {
 			case e == nil:
 				if data == nil {
@@ -50,18 +52,30 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 					sendJSON(w, 200, data)
 				}
 			case errors.Is(e, errAdmin):
-				sendError(w, 403, "仅管理员可强制结束房间")
+				sendCodedError(w, 403, "FORBIDDEN", "仅管理员可强制结束房间")
+			case errors.Is(e, operations.ErrAdminForbidden):
+				sendCodedError(w, 403, "FORBIDDEN", "当前账号无权执行此操作")
+			case errors.Is(e, operations.ErrReauthFailed):
+				sendCodedError(w, 403, "REAUTH_FAILED", "当前管理员密码校验失败，请重试")
+			case errors.Is(e, operations.ErrLastAdmin):
+				sendCodedError(w, 409, "LAST_ADMIN", "至少需要保留一名有效管理员")
+			case errors.Is(e, operations.ErrSelfAction):
+				sendCodedError(w, 409, "SELF_ACTION_FORBIDDEN", "不能对当前登录账号执行此操作")
+			case errors.Is(e, operations.ErrInvalidState):
+				sendCodedError(w, 409, "INVALID_STATE", "当前账号状态不允许执行此操作")
 			case errors.Is(e, errBody), errors.Is(e, operations.ErrInput):
-				sendError(w, 400, "请检查填写的内容")
+				sendCodedError(w, 400, "VALIDATION_FAILED", "请检查填写的内容")
 			case errors.Is(e, sql.ErrNoRows):
-				sendError(w, 404, "记录不存在或无权访问")
+				sendCodedError(w, 404, "NOT_FOUND", "记录不存在或无权访问")
 			case errors.Is(e, operations.ErrConflict), errors.As(e, &dbErr) && dbErr.Number == 1062:
-				sendJSON(w, 409, map[string]string{"code": "REVISION_CONFLICT", "message": "记录已变更或名称重复，请刷新后重试"})
+				sendCodedError(w, 409, "REVISION_CONFLICT", "记录已变更或名称重复，请刷新后重试")
 			case errors.Is(e, operations.ErrRate):
-				sendError(w, 429, "提交过于频繁，请稍后重试")
+				sendCodedError(w, 429, "RATE_LIMITED", "提交过于频繁，请稍后重试")
+			case errors.As(e, &roomErr):
+				sendCodedError(w, roomErr.Status, roomErr.Code, roomErr.Message)
 			default:
 				slog.Warn("operation failed", "route", path)
-				sendError(w, 503, "操作暂时失败，请重试")
+				sendCodedError(w, 503, "DEPENDENCY_UNAVAILABLE", "操作暂时失败，请重试")
 			}
 		})
 		if method == "GET" {
@@ -116,6 +130,40 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 		})
 	}
 	route("GET", "/admin/version-reviews", "staff", func(r *http.Request, u auth.Identity) (any, error) { return a.ops.Pending(r.Context()) })
+	route("GET", "/admin/overview", "staff", func(r *http.Request, u auth.Identity) (any, error) {
+		days := 7
+		if raw := r.URL.Query().Get("days"); raw != "" {
+			var e error
+			if days, e = strconv.Atoi(raw); e != nil {
+				return nil, errBody
+			}
+		}
+		return a.ops.AdminOverview(r.Context(), days)
+	})
+	route("GET", "/admin/users", "admin", func(r *http.Request, u auth.Identity) (any, error) {
+		return a.ops.AdminUsers(r.Context(), r.URL.Query())
+	})
+	route("GET", "/admin/users/{id}", "admin", func(r *http.Request, u auth.Identity) (any, error) {
+		return a.ops.AdminUser(r.Context(), chi.URLParam(r, "id"))
+	})
+	route("GET", "/admin/staff", "staff", func(r *http.Request, u auth.Identity) (any, error) {
+		return a.ops.AdminStaff(r.Context())
+	})
+	route("PATCH", "/admin/users/{id}", "admin", func(r *http.Request, u auth.Identity) (any, error) {
+		var in operations.AdminUserAction
+		if decodeOp(r, &in) != nil {
+			return nil, errBody
+		}
+		id := chi.URLParam(r, "id")
+		result, e := a.ops.AdminUpdateUser(r.Context(), u.ID, id, in)
+		if e == nil && a.security != nil {
+			a.security.disconnect(id, "")
+		}
+		return result, e
+	})
+	route("GET", "/admin/audit-logs", "admin", func(r *http.Request, u auth.Identity) (any, error) {
+		return a.ops.AdminAuditLogs(r.Context(), r.URL.Query())
+	})
 	route("POST", "/reports", "user", func(r *http.Request, u auth.Identity) (any, error) {
 		var in operations.Report
 		if decodeOp(r, &in) != nil {
@@ -136,6 +184,9 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 			}
 			route("GET", p, role, func(r *http.Request, u auth.Identity) (any, error) {
 				q := r.URL.Query()
+				if !detail && staff {
+					return a.ops.AdminReports(r.Context(), u.ID, chi.URLParam(r, "id"), q)
+				}
 				out, e := a.ops.Reports(r.Context(), u.ID, staff, chi.URLParam(r, "id"), q)
 				if e != nil {
 					return nil, e
@@ -167,6 +218,10 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 		if a.rooms != nil {
 			end = func(ctx context.Context, id, user, op, note string) error {
 				_, e := a.rooms.ForceEnd(ctx, id, user, op, note)
+				var roomErr *room.Fault
+				if errors.As(e, &roomErr) && roomErr.Code == "ROOM_CLOSED" {
+					return nil
+				}
 				return e
 			}
 		}

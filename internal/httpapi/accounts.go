@@ -96,8 +96,39 @@ func sendJSON(w http.ResponseWriter, status int, value any) {
 	}
 }
 
+func sendCodedError(w http.ResponseWriter, status int, code, message string) {
+	sendJSON(w, status, map[string]string{"code": code, "message": message})
+}
+
+func defaultErrorCode(status int) string {
+	switch status {
+	case http.StatusBadRequest:
+		return "VALIDATION_FAILED"
+	case http.StatusUnauthorized:
+		return "UNAUTHENTICATED"
+	case http.StatusForbidden:
+		return "FORBIDDEN"
+	case http.StatusNotFound:
+		return "NOT_FOUND"
+	case http.StatusMethodNotAllowed:
+		return "METHOD_NOT_ALLOWED"
+	case http.StatusConflict:
+		return "CONFLICT"
+	case http.StatusRequestEntityTooLarge:
+		return "PAYLOAD_TOO_LARGE"
+	case http.StatusUnsupportedMediaType:
+		return "UNSUPPORTED_MEDIA_TYPE"
+	case http.StatusTooManyRequests:
+		return "RATE_LIMITED"
+	case http.StatusServiceUnavailable:
+		return "DEPENDENCY_UNAVAILABLE"
+	default:
+		return "REQUEST_FAILED"
+	}
+}
+
 func sendError(w http.ResponseWriter, status int, message string) {
-	sendJSON(w, status, map[string]string{"message": message})
+	sendCodedError(w, status, defaultErrorCode(status), message)
 }
 
 // SessionError returns a generic response when the session store is unavailable.
