@@ -37,8 +37,11 @@ func (q *Queries) AddForceEnd(ctx context.Context, arg AddForceEndParams) error 
 const adminRooms = `-- name: AdminRooms :many
 SELECT r.id,r.name,r.status,r.owner_id,u.nickname,r.created_at_ms,COALESCE(r.ended_at_ms,0) AS ended,
  COALESCE(f.reason,'') reason,COALESCE(f.actor_id,'') ended_by,
+ COALESCE(op.nickname,'') operator_name,r.capacity,r.join_policy,r.media_version_id,COALESCE(a.title,'') media_title,
  (SELECT COUNT(*) FROM room_members m WHERE m.room_id=r.id AND m.status='active') member_count
 FROM rooms r JOIN users u ON u.id=r.owner_id LEFT JOIN room_force_ends f ON f.room_id=r.id
+LEFT JOIN users op ON op.id=f.actor_id
+LEFT JOIN media_versions v ON v.id=r.media_version_id LEFT JOIN media_assets a ON a.id=v.asset_id
 WHERE (?='' OR r.status=?) AND (LOCATE(?,r.name)>0 OR r.id=?)
 AND r.id>? ORDER BY r.id LIMIT 31
 `
@@ -51,16 +54,21 @@ type AdminRoomsParams struct {
 }
 
 type AdminRoomsRow struct {
-	ID          string
-	Name        string
-	Status      string
-	OwnerID     string
-	Nickname    string
-	CreatedAtMs int64
-	Ended       int64
-	Reason      string
-	EndedBy     string
-	MemberCount int64
+	ID             string
+	Name           string
+	Status         string
+	OwnerID        string
+	Nickname       string
+	CreatedAtMs    int64
+	Ended          int64
+	Reason         string
+	EndedBy        string
+	OperatorName   string
+	Capacity       int32
+	JoinPolicy     string
+	MediaVersionID string
+	MediaTitle     string
+	MemberCount    int64
 }
 
 func (q *Queries) AdminRooms(ctx context.Context, arg AdminRoomsParams) ([]AdminRoomsRow, error) {
@@ -88,6 +96,11 @@ func (q *Queries) AdminRooms(ctx context.Context, arg AdminRoomsParams) ([]Admin
 			&i.Ended,
 			&i.Reason,
 			&i.EndedBy,
+			&i.OperatorName,
+			&i.Capacity,
+			&i.JoinPolicy,
+			&i.MediaVersionID,
+			&i.MediaTitle,
 			&i.MemberCount,
 		); err != nil {
 			return nil, err

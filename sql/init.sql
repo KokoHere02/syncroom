@@ -10,11 +10,14 @@ CREATE TABLE IF NOT EXISTS users (
     status              VARCHAR(8) NOT NULL DEFAULT 'active',
     role                VARCHAR(8) NOT NULL DEFAULT 'user',
     auth_version        BIGINT NOT NULL DEFAULT 1,
+    revision            BIGINT NOT NULL DEFAULT 1,
     created_at_ms       BIGINT NOT NULL,
     updated_at_ms       BIGINT NOT NULL,
 
     PRIMARY KEY (id),
     INDEX idx_users_created(created_at_ms),
+    INDEX idx_users_status_created(status,created_at_ms,id),
+    INDEX idx_users_role_status(role,status),
     UNIQUE KEY uq_users_phone (phone_e164),
     UNIQUE KEY uq_users_email (email_normalized),
     UNIQUE KEY uq_users_username (username_normalized),
@@ -38,6 +41,7 @@ CREATE TABLE IF NOT EXISTS users (
     CONSTRAINT chk_users_status CHECK (status IN ('active', 'disabled', 'deleted')),
     CONSTRAINT chk_users_role CHECK (role IN ('user', 'operator', 'admin')),
     CONSTRAINT chk_users_auth_version CHECK (auth_version >= 1),
+    CONSTRAINT chk_users_revision CHECK (revision >= 1),
     CONSTRAINT chk_users_timestamps CHECK (created_at_ms >= 0 AND updated_at_ms >= created_at_ms)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
@@ -165,6 +169,7 @@ CREATE TABLE IF NOT EXISTS media_versions (
     UNIQUE KEY uq_asset_operation(asset_id,operation_id),
     INDEX idx_version_created (created_at_ms), INDEX idx_version_failed(failed_at_ms),
     INDEX idx_media_recovery (status, updated_at_ms),
+    INDEX idx_versions_lifecycle_created (lifecycle, created_at_ms, id),
     FOREIGN KEY (asset_id) REFERENCES media_assets(id),
     CHECK (status IN ('uploading', 'processing', 'ready', 'failed'))
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
@@ -204,12 +209,18 @@ CREATE TABLE IF NOT EXISTS reports (
  status VARCHAR(16) NOT NULL DEFAULT 'open',assignee CHAR(36) CHARACTER SET ascii NOT NULL DEFAULT '',
  revision BIGINT NOT NULL DEFAULT 1,outcome VARCHAR(500) NOT NULL DEFAULT '',
  created_at_ms BIGINT NOT NULL,closed_at_ms BIGINT NULL, UNIQUE(reporter,operation_id),
- INDEX(status,created_at_ms,id), INDEX(reporter,created_at_ms,id), INDEX(created_at_ms), INDEX(closed_at_ms)
+ INDEX(status,created_at_ms,id), INDEX(reporter,created_at_ms,id), INDEX(created_at_ms), INDEX(closed_at_ms),
+ INDEX idx_reports_assignee(assignee,status,created_at_ms,id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 CREATE TABLE IF NOT EXISTS operation_audit (
  id BIGINT AUTO_INCREMENT PRIMARY KEY,actor CHAR(36) CHARACTER SET ascii NOT NULL,
- action VARCHAR(48) NOT NULL,target VARCHAR(64) NOT NULL,details JSON NOT NULL,at_ms BIGINT NOT NULL,
- INDEX(target,id), INDEX(action,at_ms)
+ actor_role VARCHAR(16) NOT NULL DEFAULT '',action VARCHAR(48) NOT NULL,
+ target VARCHAR(64) NOT NULL,target_type VARCHAR(24) NOT NULL DEFAULT '',
+ target_id VARCHAR(64) NOT NULL DEFAULT '',reason VARCHAR(500) NOT NULL DEFAULT '',
+ request_id VARCHAR(64) NOT NULL DEFAULT '',result VARCHAR(16) NOT NULL DEFAULT 'success',
+ details JSON NOT NULL,before_json JSON NULL,after_json JSON NULL,at_ms BIGINT NOT NULL,
+ INDEX(target,id), INDEX(at_ms,id), INDEX(actor,at_ms,id), INDEX(action,at_ms,id),
+ INDEX(target_type,target_id,at_ms,id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 CREATE TABLE IF NOT EXISTS platform_daily (
  day_start_ms BIGINT PRIMARY KEY,captured_at_ms BIGINT NOT NULL,users_count BIGINT NOT NULL,
@@ -256,6 +267,8 @@ CREATE TABLE IF NOT EXISTS rooms (
     INDEX idx_rooms_quota (owner_id,status,id),
     INDEX idx_rooms_created(created_at_ms), INDEX idx_rooms_ended(ended_at_ms),
     INDEX idx_rooms_creator (creator_id,updated_at_ms,id),
+    INDEX idx_rooms_status_created(status,created_at_ms,id),
+    INDEX idx_rooms_owner_created(owner_id,created_at_ms,id),
     FOREIGN KEY (creator_id) REFERENCES users(id),
     FOREIGN KEY (owner_id) REFERENCES users(id),
     FOREIGN KEY (ended_by_user_id) REFERENCES users(id),

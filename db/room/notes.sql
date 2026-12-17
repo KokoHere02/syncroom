@@ -15,8 +15,11 @@ INSERT INTO room_force_ends(room_id,actor_id,command_id,reason,ended_at_ms,final
 -- name: AdminRooms :many
 SELECT r.id,r.name,r.status,r.owner_id,u.nickname,r.created_at_ms,COALESCE(r.ended_at_ms,0) AS ended,
  COALESCE(f.reason,'') reason,COALESCE(f.actor_id,'') ended_by,
+ COALESCE(op.nickname,'') operator_name,r.capacity,r.join_policy,r.media_version_id,COALESCE(a.title,'') media_title,
  (SELECT COUNT(*) FROM room_members m WHERE m.room_id=r.id AND m.status='active') member_count
 FROM rooms r JOIN users u ON u.id=r.owner_id LEFT JOIN room_force_ends f ON f.room_id=r.id
+LEFT JOIN users op ON op.id=f.actor_id
+LEFT JOIN media_versions v ON v.id=r.media_version_id LEFT JOIN media_assets a ON a.id=v.asset_id
 WHERE (sqlc.arg(state)='' OR r.status=sqlc.arg(state)) AND (LOCATE(sqlc.arg(term),r.name)>0 OR r.id=sqlc.arg(room_id))
 AND r.id>sqlc.arg(cursor_id) ORDER BY r.id LIMIT 31;
 -- name: WasForced :one
