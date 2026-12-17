@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"math"
 	"net/url"
 	"regexp"
@@ -85,11 +86,35 @@ func (s *Service) Report(ctx context.Context, user string, in Report) (string, e
 	})
 	return id, err
 }
-func (s *Service) Reports(ctx context.Context, user string, staff bool, id string, q url.Values) ([]Record, error) {
+
+func parseReportFilters(staff bool, rawReason, rawAssignee string) (string, string, error) {
+	reason := strings.TrimSpace(rawReason)
+	assignee := strings.TrimSpace(rawAssignee)
+	if !staff {
+		if reason != "" || assignee != "" {
+			return "", "", ErrInput
+		}
+		return "", "", nil
+	}
+	switch reason {
+	case "", "rights", "abuse", "unsafe", "other":
+	default:
+		return "", "", ErrInput
+	}
+	if assignee != "" && assignee != "none" && !identifier.MatchString(assignee) {
+		return "", "", ErrInput
+	}
+	return reason, assignee, nil
+}
+
+func (s *Service) reportRows(ctx context.Context, user string, staff bool, id string, q url.Values, limit int) ([]Record, error) {
 	status, kind := q.Get("status"), q.Get("kind")
+	reason, assignee, err := parseReportFilters(staff, q.Get("reason"), q.Get("assignee"))
+	if err != nil {
+		return nil, err
+	}
 	before := int64(math.MaxInt64)
 	cursorID := ""
-	var err error
 	if cursor := q.Get("cursor"); cursor != "" {
 		stamp, key, ok := strings.Cut(cursor, ".")
 		if !ok || !identifier.MatchString(key) {
@@ -118,7 +143,47 @@ func (s *Service) Reports(ctx context.Context, user string, staff bool, id strin
 	if staff {
 		columns += ",detail,assignee,target_id,version_id,position_ms,event_seq"
 	}
-	return list(ctx, s.db, "SELECT "+columns+" FROM reports WHERE (? OR reporter=?) AND (?='' OR status=?) AND (?='' OR kind=?) AND (?='' OR id=?) AND created_at_ms>=? AND created_at_ms<? AND (created_at_ms,id)<(?,?) ORDER BY created_at_ms DESC,id DESC LIMIT 50", staff, user, status, status, kind, kind, id, id, from, to, before, cursorID)
+	clauses := []string{"(? OR reporter=?)", "(?='' OR status=?)", "(?='' OR kind=?)", "(?='' OR id=?)", "created_at_ms>=?", "created_at_ms<?", "(created_at_ms,id)<(?,?)"}
+	args := []any{staff, user, status, status, kind, kind, id, id, from, to, before, cursorID}
+	if reason != "" {
+		clauses = append(clauses, "reason=?")
+		args = append(args, reason)
+	}
+	if assignee == "none" {
+		clauses = append(clauses, "assignee=''")
+	} else if assignee != "" {
+		clauses = append(clauses, "assignee=?")
+		args = append(args, assignee)
+	}
+	return list(ctx, s.db, fmt.Sprintf("SELECT %s FROM reports WHERE %s ORDER BY created_at_ms DESC,id DESC LIMIT %d", columns, strings.Join(clauses, " AND "), limit), args...)
+}
+
+func (s *Service) Reports(ctx context.Context, user string, staff bool, id string, q url.Values) ([]Record, error) {
+	return s.reportRows(ctx, user, staff, id, q, 50)
+}
+
+type ReportPage struct {
+	Items      []Record `json:"items"`
+	NextCursor string   `json:"next_cursor"`
+}
+
+func (s *Service) AdminReports(ctx context.Context, user, id string, q url.Values) (ReportPage, error) {
+	items, err := s.reportRows(ctx, user, true, id, q, 51)
+	if err != nil {
+		return ReportPage{}, err
+	}
+	page := ReportPage{Items: items}
+	if len(items) > 50 {
+		page.Items = items[:50]
+		last := page.Items[len(page.Items)-1]
+		stamp, ok := last["created_at_ms"].(int64)
+		cursorID, idOK := last["id"].(string)
+		if !ok || !idOK {
+			return ReportPage{}, errors.New("invalid report cursor fields")
+		}
+		page.NextCursor = fmt.Sprintf("%d.%s", stamp, cursorID)
+	}
+	return page, nil
 }
 
 func (s *Service) ReportHistory(ctx context.Context, id string, staff bool) ([]Record, error) {
@@ -156,6 +221,7 @@ func (s *Service) Decide(ctx context.Context, user, role, id string, in Decision
 		if revision != in.Revision {
 			return ErrConflict
 		}
+		beforeStatus, beforeAssignee := status, assignee
 		if in.Action == "claim" {
 			if status != "open" {
 				return ErrConflict
@@ -229,7 +295,15 @@ func (s *Service) Decide(ctx context.Context, user, role, id string, in Decision
 				return ErrInput
 			}
 		}
-		if e := audit(ctx, tx, user, "report."+in.Action, id, in); e != nil {
+		reason := strings.TrimSpace(in.Note)
+		if reason == "" {
+			reason = strings.TrimSpace(in.Outcome)
+		}
+		if e := writeAudit(ctx, tx, user, "report."+in.Action, id, in, auditMeta{
+			ActorRole: role, TargetType: "report", TargetID: id, Reason: reason, Result: "success",
+			Before: map[string]any{"status": beforeStatus, "assignee": beforeAssignee, "revision": revision},
+			After:  map[string]any{"status": status, "assignee": assignee, "revision": revision + 1},
+		}); e != nil {
 			return e
 		}
 		_, e := tx.ExecContext(ctx, "UPDATE reports SET status=?,assignee=?,outcome=IF(? IN ('closed','dismissed'),?,outcome),closed_at_ms=IF(? IN ('closed','dismissed'),?,NULL),revision=revision+1 WHERE id=?", status, assignee, status, in.Outcome, status, time.Now().UnixMilli(), id)
@@ -243,7 +317,11 @@ func (s *Service) Decide(ctx context.Context, user, role, id string, in Decision
 				} else if n, e := result.RowsAffected(); e != nil || n == 0 {
 					return e
 				}
-				return audit(ctx, tx, user, "report.ended", id, in.Outcome)
+				return writeAudit(ctx, tx, user, "report.ended", id, in.Outcome, auditMeta{
+					ActorRole: role, TargetType: "report", TargetID: id, Reason: in.Outcome, Result: "success",
+					Before: map[string]any{"status": "ending"},
+					After:  map[string]any{"status": "closed", "outcome": in.Outcome},
+				})
 			})
 		}
 	}
