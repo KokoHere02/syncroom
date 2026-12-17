@@ -84,14 +84,85 @@ func uuid() string {
 func validText(s string, n int) bool {
 	return strings.TrimSpace(s) != "" && utf8.RuneCountInString(s) <= n
 }
-func audit(ctx context.Context, tx *sql.Tx, actor, action, target string, data any) error {
+
+type auditMeta struct {
+	ActorRole  string
+	TargetType string
+	TargetID   string
+	Reason     string
+	RequestID  string
+	Result     string
+	Before     any
+	After      any
+}
+
+func inferTargetType(action string) string {
+	switch {
+	case strings.HasPrefix(action, "report."):
+		return "report"
+	case strings.HasPrefix(action, "term."):
+		return "term"
+	case strings.HasPrefix(action, "asset."), strings.HasPrefix(action, "content."),
+		strings.HasPrefix(action, "version."), action == "migration.public_version":
+		return "media_asset"
+	case strings.HasPrefix(action, "collection."):
+		return "collection"
+	case strings.HasPrefix(action, "rules."):
+		return "platform_rule"
+	case strings.HasPrefix(action, "room."):
+		return "room"
+	case strings.HasPrefix(action, "user."):
+		return "user"
+	default:
+		return ""
+	}
+}
+
+func auditJSON(value any) (any, error) {
+	if value == nil {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	return string(encoded), nil
+}
+
+func writeAudit(ctx context.Context, tx *sql.Tx, actor, action, target string, data any, meta auditMeta) error {
 	b, err := json.Marshal(data)
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, "INSERT INTO operation_audit(actor,action,target,details,at_ms) VALUES(?,?,?,?,?)", actor, action, target, string(b), time.Now().UnixMilli())
+	if meta.ActorRole == "" {
+		_ = tx.QueryRowContext(ctx, "SELECT role FROM users WHERE id=?", actor).Scan(&meta.ActorRole)
+	}
+	if meta.TargetType == "" {
+		meta.TargetType = inferTargetType(action)
+	}
+	if meta.TargetID == "" {
+		meta.TargetID = target
+	}
+	if meta.Result == "" {
+		meta.Result = "success"
+	}
+	before, err := auditJSON(meta.Before)
+	if err != nil {
+		return err
+	}
+	after, err := auditJSON(meta.After)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO operation_audit(actor,actor_role,action,target,target_type,target_id,reason,request_id,result,details,before_json,after_json,at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+		actor, meta.ActorRole, action, target, meta.TargetType, meta.TargetID, meta.Reason, meta.RequestID, meta.Result, string(b), before, after, time.Now().UnixMilli())
 	return err
 }
+
+func audit(ctx context.Context, tx *sql.Tx, actor, action, target string, data any) error {
+	return writeAudit(ctx, tx, actor, action, target, data, auditMeta{})
+}
+
 func (s *Service) write(ctx context.Context, fn func(*sql.Tx) error) error {
 	tx, e := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if e != nil {
@@ -352,5 +423,5 @@ func (s *Service) Assets(ctx context.Context) ([]Record, error) {
 	return list(ctx, s.db, "SELECT a.id,a.title,a.revision,a.catalog_category,a.catalog_tags,COALESCE((SELECT GROUP_CONCAT(x.term_id ORDER BY x.term_id) FROM asset_terms x WHERE x.asset_id=a.id),'') term_ids FROM media_assets a JOIN media_versions v ON v.id=a.published_version_id WHERE "+publicAsset+" ORDER BY a.title,a.id")
 }
 func (s *Service) Pending(ctx context.Context) ([]Record, error) {
-	return list(ctx, s.db, "SELECT a.id,a.title,a.revision,v.id version_id,v.version_no,v.review_note FROM media_versions v JOIN media_assets a ON a.id=v.asset_id WHERE v.lifecycle='pending' AND NOT v.blocked AND a.publication_status='published' AND a.deleted_at_ms IS NULL AND NOT a.playback_blocked ORDER BY v.created_at_ms,v.id")
+	return list(ctx, s.db, "SELECT a.id,a.title,a.revision,v.id version_id,v.version_no,v.review_note,u.nickname provider,a.rights_source,v.created_at_ms submitted_at_ms,IF(v.size_bytes>0,v.size_bytes,v.expected_size_bytes) size_bytes,v.duration_ms,v.status FROM media_versions v JOIN media_assets a ON a.id=v.asset_id JOIN users u ON u.id=a.owner_id WHERE v.lifecycle='pending' AND NOT v.blocked AND a.publication_status='published' AND a.deleted_at_ms IS NULL AND NOT a.playback_blocked ORDER BY v.created_at_ms,v.id")
 }

@@ -78,7 +78,7 @@ func TestMySQLPrivateResumableVideo(t *testing.T) {
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	for _, name := range []string{"media_assets", "media_versions", "media_events", "media_user_grants"} {
+	for _, name := range []string{"media_assets", "media_versions", "media_events", "media_user_grants", "operation_audit"} {
 		if _, err = db.Exec("CREATE TEMPORARY TABLE pattern_" + name + " LIKE " + name); err != nil {
 			t.Fatal(err)
 		}
@@ -193,6 +193,12 @@ func TestMySQLPrivateResumableVideo(t *testing.T) {
 		t.Fatal("stale review", err)
 	}
 	apply(moderator, "reject", "需补充来源", "")
+	if versions, err := resumed.Versions(ctx, moderator, asset); err != nil || len(versions) == 0 {
+		t.Fatal("moderator rejected versions", err)
+	}
+	if _, err = resumed.Versions(ctx, Viewer{}, asset); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("guest rejected versions", err)
+	}
 	apply(creator, "submit", "授权已补充", "")
 	apply(moderator, "publish", "", "")
 	visible(Viewer{}, true)
@@ -215,10 +221,16 @@ func TestMySQLPrivateResumableVideo(t *testing.T) {
 	}
 	revision++
 	visible(Viewer{}, false)
+	if _, err = resumed.Versions(ctx, moderator, asset); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("moderator private versions", err)
+	}
 	apply(creator, "submit", "修改后审核", "")
 	apply(moderator, "publish", "", "")
 	apply(moderator, "takedown", "授权到期", "")
 	visible(Viewer{}, false)
+	if versions, err := resumed.Versions(ctx, moderator, asset); err != nil || len(versions) == 0 {
+		t.Fatal("moderator offline versions", err)
+	}
 	apply(creator, "submit", "续期授权", "")
 	if _, err = s.Play(ctx, owner, id); !errors.Is(err, ErrState) {
 		t.Fatal("play blocked on resubmit", err)
@@ -237,6 +249,10 @@ func TestMySQLPrivateResumableVideo(t *testing.T) {
 	}
 	if _, err = s.Play(ctx, owner, id); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal("deleted playback", err)
+	}
+	var contentAudits int
+	if err = db.QueryRow("SELECT COUNT(*) FROM operation_audit WHERE action IN ('content.publish','content.reject','content.takedown') AND target_type='media_asset' AND target_id=? AND actor_role='operator' AND before_json IS NOT NULL AND after_json IS NOT NULL", asset).Scan(&contentAudits); err != nil || contentAudits != 5 {
+		t.Fatal("moderation audits", contentAudits, err)
 	}
 
 }

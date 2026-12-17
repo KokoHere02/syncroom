@@ -109,16 +109,17 @@ func (s *Service) Replace(ctx context.Context, owner, asset string, in Replaceme
 }
 
 type Version struct {
-	ID       string `json:"version_id"`
-	Number   int    `json:"version_no"`
-	Stage    string `json:"lifecycle"`
-	Status   string `json:"status"`
-	Blocked  bool   `json:"blocked"`
-	Size     int64  `json:"expected_size_bytes"`
-	Duration int64  `json:"duration_ms"`
-	Created  int64  `json:"created_at_ms"`
-	Hash     string `json:"file_sha256"`
-	Note     string `json:"review_note"`
+	ID        string `json:"version_id"`
+	Number    int    `json:"version_no"`
+	Stage     string `json:"lifecycle"`
+	Status    string `json:"status"`
+	Blocked   bool   `json:"blocked"`
+	WasPublic bool   `json:"was_public"`
+	Size      int64  `json:"expected_size_bytes"`
+	Duration  int64  `json:"duration_ms"`
+	Created   int64  `json:"created_at_ms"`
+	Hash      string `json:"file_sha256"`
+	Note      string `json:"review_note"`
 }
 
 func (s *Service) Versions(ctx context.Context, v Viewer, id string) ([]Version, error) {
@@ -127,10 +128,10 @@ func (s *Service) Versions(ctx context.Context, v Viewer, id string) ([]Version,
 		return nil, err
 	}
 	mine := owner == v.ID
-	if !mine && (!v.Moderator() || status != "published" && status != "pending") {
+	if !mine && (!v.Moderator() || status != "published" && status != "pending" && status != "offline" && status != "rejected") {
 		return nil, sql.ErrNoRows
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT id,version_no,lifecycle,status,blocked,IF(expected_size_bytes=0,size_bytes,expected_size_bytes),duration_ms,created_at_ms,IF(?,file_sha256,''),review_note FROM media_versions WHERE asset_id=? AND (? OR lifecycle IN ('active','pending')) ORDER BY version_no DESC", mine, id, mine)
+	rows, err := s.db.QueryContext(ctx, "SELECT id,version_no,lifecycle,status,blocked,was_public,IF(expected_size_bytes=0,size_bytes,expected_size_bytes),duration_ms,created_at_ms,IF(?,file_sha256,''),review_note FROM media_versions WHERE asset_id=? AND (? OR lifecycle IN ('active','history','pending','rejected')) ORDER BY version_no DESC", mine, id, mine)
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +139,7 @@ func (s *Service) Versions(ctx context.Context, v Viewer, id string) ([]Version,
 	out := []Version{}
 	for rows.Next() {
 		var x Version
-		if err = rows.Scan(&x.ID, &x.Number, &x.Stage, &x.Status, &x.Blocked, &x.Size, &x.Duration, &x.Created, &x.Hash, &x.Note); err != nil {
+		if err = rows.Scan(&x.ID, &x.Number, &x.Stage, &x.Status, &x.Blocked, &x.WasPublic, &x.Size, &x.Duration, &x.Created, &x.Hash, &x.Note); err != nil {
 			return nil, err
 		}
 		out = append(out, x)
@@ -174,6 +175,7 @@ func (s *Service) VersionAction(ctx context.Context, v Viewer, asset, id, action
 	if err = tx.QueryRowContext(ctx, "SELECT lifecycle,status,blocked,was_public FROM media_versions WHERE asset_id=? AND id=? FOR UPDATE", asset, id).Scan(&stage, &status, &blocked, &wasPublic); err != nil {
 		return err
 	}
+	beforeStage, beforeStatus, beforeBlocked := stage, status, blocked
 	activate := false
 	switch action {
 	case "cancel":
@@ -239,6 +241,15 @@ func (s *Service) VersionAction(ctx context.Context, v Viewer, asset, id, action
 	a.VersionID = id
 	if err = recordEvent(ctx, q, a, v.ID, "version_"+action, "", c.Note); err != nil {
 		return err
+	}
+	if staff {
+		afterBlocked := blocked || action == "block"
+		if err = recordAudit(ctx, tx, v.ID, v.Role, "version."+action, "media_asset", asset, c.Note, "", "success",
+			map[string]any{"note": c.Note, "version_id": id, "lifecycle": stage},
+			map[string]any{"lifecycle": beforeStage, "status": beforeStatus, "blocked": beforeBlocked, "was_public": wasPublic, "revision": a.Revision, "version_id": id},
+			map[string]any{"lifecycle": stage, "status": status, "blocked": afterBlocked, "was_public": wasPublic || action == "publish", "revision": a.Revision + 1, "version_id": id}); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

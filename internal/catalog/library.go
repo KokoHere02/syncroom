@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -135,7 +136,7 @@ type Command struct {
 	Note     string `json:"note"`
 	Target   string `json:"target"`
 }
-type editOperation func(*catalogdb.Queries, catalogdb.LockMediaRow) error
+type editOperation func(*sql.Tx, *catalogdb.Queries, catalogdb.LockMediaRow) error
 
 func (s *Service) change(ctx context.Context, id string, op editOperation) error {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -148,10 +149,35 @@ func (s *Service) change(ctx context.Context, id string, op editOperation) error
 	if err != nil {
 		return err
 	}
-	if err = op(q, row); err != nil {
+	if err = op(tx, q, row); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func recordAudit(ctx context.Context, tx *sql.Tx, actor, actorRole, action, targetType, targetID, reason, requestID, result string, details, before, after any) error {
+	detailJSON, err := json.Marshal(details)
+	if err != nil {
+		return err
+	}
+	var beforeJSON, afterJSON any
+	if before != nil {
+		encoded, err := json.Marshal(before)
+		if err != nil {
+			return err
+		}
+		beforeJSON = string(encoded)
+	}
+	if after != nil {
+		encoded, err := json.Marshal(after)
+		if err != nil {
+			return err
+		}
+		afterJSON = string(encoded)
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO operation_audit(actor,actor_role,action,target,target_type,target_id,reason,request_id,result,details,before_json,after_json,at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+		actor, actorRole, action, targetID, targetType, targetID, reason, requestID, result, string(detailJSON), beforeJSON, afterJSON, time.Now().UnixMilli())
+	return err
 }
 
 func recordEvent(ctx context.Context, q *catalogdb.Queries, a catalogdb.LockMediaRow, actor, action, target, note string) error {
@@ -176,7 +202,7 @@ func updateStatus(ctx context.Context, q *catalogdb.Queries, a catalogdb.LockMed
 }
 
 func (s *Service) Apply(ctx context.Context, v Viewer, id, action string, c Command) error {
-	return s.change(ctx, id, func(q *catalogdb.Queries, a catalogdb.LockMediaRow) error {
+	return s.change(ctx, id, func(tx *sql.Tx, q *catalogdb.Queries, a catalogdb.LockMediaRow) error {
 		moderate := action == "publish" || action == "reject" || action == "takedown"
 		if (moderate && !v.Moderator()) || (!moderate && a.OwnerID != v.ID) {
 			return sql.ErrNoRows
@@ -188,6 +214,7 @@ func (s *Service) Apply(ctx context.Context, v Viewer, id, action string, c Comm
 		if utf8.RuneCountInString(c.Note) > 500 {
 			return ErrInput
 		}
+		beforeStatus, beforeBlocked := a.PublicationStatus, a.PlaybackBlocked
 		status, blocked := a.PublicationStatus, a.PlaybackBlocked
 		var source, target string
 		switch action {
@@ -303,7 +330,16 @@ func (s *Service) Apply(ctx context.Context, v Viewer, id, action string, c Comm
 				return err
 			}
 		}
-		return recordEvent(ctx, q, a, v.ID, action, target, c.Note)
+		if err := recordEvent(ctx, q, a, v.ID, action, target, c.Note); err != nil {
+			return err
+		}
+		if moderate {
+			return recordAudit(ctx, tx, v.ID, v.Role, "content."+action, "media_asset", id, c.Note, "", "success",
+				map[string]any{"note": c.Note, "version_id": a.VersionID, "publication_status": status},
+				map[string]any{"publication_status": beforeStatus, "playback_blocked": beforeBlocked, "revision": a.Revision, "version_id": a.VersionID},
+				map[string]any{"publication_status": status, "playback_blocked": blocked, "revision": a.Revision + 1, "version_id": a.VersionID})
+		}
+		return nil
 	})
 }
 

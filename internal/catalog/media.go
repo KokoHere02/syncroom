@@ -142,7 +142,7 @@ func (s *Service) EditWithCover(ctx context.Context, owner, id string, m Metadat
 }
 
 func (s *Service) editAsset(ctx context.Context, owner, id string, expected int64, write func(*catalogdb.Queries) error) error {
-	return s.change(ctx, id, func(q *catalogdb.Queries, a catalogdb.LockMediaRow) error {
+	return s.change(ctx, id, func(_ *sql.Tx, q *catalogdb.Queries, a catalogdb.LockMediaRow) error {
 		if a.OwnerID != owner {
 			return sql.ErrNoRows
 		}
