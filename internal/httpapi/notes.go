@@ -39,6 +39,9 @@ func (a accountEndpoints) studyRoutes(r chi.Router) {
 	r.Get("/admin/rooms", handle(true, func(r *http.Request, actor string) (any, error) {
 		return a.rooms.AdminRooms(r.Context(), actor, r.URL.Query())
 	}))
+	r.Get("/admin/rooms/{id}", handle(true, func(r *http.Request, actor string) (any, error) {
+		return a.rooms.AdminRoom(r.Context(), actor, chi.URLParam(r, "id"))
+	}))
 	writes := r.With(a.checkCSRF)
 	listShares := handle(false, func(r *http.Request, actor string) (any, error) {
 		items, err := a.rooms.NoteShares(r.Context(), actor, chi.URLParam(r, "id"), r.URL.Query().Get("room_id"), r.URL.Query().Get("cursor"))

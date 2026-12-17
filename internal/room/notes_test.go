@@ -61,13 +61,25 @@ func TestMySQLNotesAfterForcedArchive(t *testing.T) {
 	if e != nil || len(managed.Items) == 0 {
 		t.Fatal("admin room search", managed, e)
 	}
+	listed := managed.Items[0]
+	if listed.ID != id || listed.Capacity != 3 || listed.JoinPolicy != "invite_only" || listed.MediaTitle != "教学视频" || listed.MediaVersionID != b || listed.OperatorName != "" {
+		t.Fatal("admin room list summary", listed)
+	}
 	command := newID()
 	end, err := s.ForceEnd(ctx, id, admin, command, "测试结束")
 	if err != nil {
 		t.Fatal(err)
 	}
+	managed, e = s.AdminRooms(ctx, admin, url.Values{"q": {"复习"}})
+	if e != nil || len(managed.Items) == 0 || managed.Items[0].OperatorName != admin || managed.Items[0].Reason != "测试结束" {
+		t.Fatal("admin room list disposition", managed, e)
+	}
 	if replay, e := s.ForceEnd(ctx, id, admin, command, "测试结束"); e != nil || replay != end || replay.EndKind != "admin" {
 		t.Fatal(replay, e)
+	}
+	var forceAudits int
+	if e := db.QueryRow("SELECT COUNT(*) FROM operation_audit WHERE action='room.force_end' AND target_type='room' AND target_id=? AND actor_role='admin' AND request_id=? AND result='success'", id, command).Scan(&forceAudits); e != nil || forceAudits != 1 {
+		t.Fatal("force end audit", forceAudits, e)
 	}
 	if _, e := s.Apply(ctx, id, owner, Command{Type: "room.end", ID: newID()}); !errors.Is(e, ErrClosed) {
 		t.Fatal(e)
@@ -75,6 +87,16 @@ func TestMySQLNotesAfterForcedArchive(t *testing.T) {
 	archive, e := s.Archive(ctx, peer, id)
 	if e != nil || len(archive.Segments) != 2 || archive.Segments[0].Version != a || archive.Kind != "admin" {
 		t.Fatal(archive, e)
+	}
+	detail, e := s.AdminRoom(ctx, admin, id)
+	if e != nil || detail.Capacity != 3 || detail.JoinPolicy != "invite_only" || detail.MediaTitle != "教学视频" || detail.PlaybackStatus != "ended" || detail.EndKind != "admin" || detail.ForceEnd == nil || detail.ForceEnd.CommandID != command || detail.ForceEnd.Reason != "测试结束" || detail.ForceEnd.OperatorName != admin || detail.Archive == nil || detail.Archive.FinalSeq != end.FinalSeq || len(detail.Archive.Segments) != 2 {
+		t.Fatal("admin room detail", detail, e)
+	}
+	if _, e = s.AdminRoom(ctx, peer, id); !errors.Is(e, ErrDenied) {
+		t.Fatal("non-admin room detail", e)
+	}
+	if _, e = s.AdminRoom(ctx, admin, newID()); !errors.Is(e, sql.ErrNoRows) {
+		t.Fatal("missing room detail", e)
 	}
 	w := NoteWrite{ID: newID(), Operation: newID(), Title: "疑问", Body: "第一个画面", Anchor: &NoteAnchor{id, a, 1, 7000, ""}}
 	first, e := s.WriteNote(ctx, peer, "POST", w)

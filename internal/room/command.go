@@ -368,6 +368,11 @@ func (s *Service) apply(ctx context.Context, id, actor string, c Command, forced
 		return Ack{}, err
 	}
 	if event != "" {
+		if c.Type == "admin.force_end" {
+			if err = writeForceEndAudit(ctx, tx, r, actor, c, now, ack.FinalSeq); err != nil {
+				return Ack{}, err
+			}
+		}
 		ack.Seq++
 		if event == "room.media.changed" {
 			err = q.RecordRoomMedia(ctx, roomdb.RecordRoomMediaParams{RoomID: id, MediaVersionID: c.MediaVersionID, MediaEpoch: r.MediaEpoch + 1, FirstSeq: ack.Seq})
@@ -419,6 +424,31 @@ func (s *Service) apply(ctx context.Context, id, actor string, c Command, forced
 	}
 	return ack, nil
 }
+
+func writeForceEndAudit(ctx context.Context, tx *sql.Tx, r roomdb.Room, actor string, c Command, now, finalSeq int64) error {
+	details, err := json.Marshal(map[string]any{
+		"command_id": c.ID, "reason": c.Body, "ended_at_ms": now, "final_seq": finalSeq,
+	})
+	if err != nil {
+		return err
+	}
+	before, err := json.Marshal(map[string]any{
+		"status": r.Status, "last_seq": r.LastSeq, "owner_id": r.OwnerID, "settings_version": r.SettingsVersion, "media_epoch": r.MediaEpoch,
+	})
+	if err != nil {
+		return err
+	}
+	after, err := json.Marshal(map[string]any{
+		"status": "ended", "ended_at_ms": now, "ended_by_user_id": actor, "final_seq": finalSeq,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO operation_audit(actor,actor_role,action,target,target_type,target_id,reason,request_id,result,details,before_json,after_json,at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+		actor, "admin", "room.force_end", r.ID, "room", r.ID, c.Body, c.ID, "success", string(details), string(before), string(after), now)
+	return err
+}
+
 func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.Room, state, actor string, c Command, now int64, ack *Ack) (string, any, error) {
 	if annotationCommand(c.Type) {
 		return changeAnnotation(ctx, q, r, actor, c, ack, now)
