@@ -97,6 +97,26 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 		})
 	}
 	route("GET", "/admin/terms", "staff", func(r *http.Request, u auth.Identity) (any, error) { return a.ops.Terms(r.Context()) })
+	route("GET", "/admin/catalog-sync", "staff", func(r *http.Request, u auth.Identity) (any, error) {
+		return a.media.CatalogSyncJobs(r.Context())
+	})
+	route("POST", "/admin/catalog-sync", "staff", func(r *http.Request, u auth.Identity) (any, error) {
+		var in struct {
+			Provider string `json:"provider"`
+			Type     string `json:"type"`
+			Pages    int    `json:"pages"`
+		}
+		if decodeOp(r, &in) != nil {
+			return nil, errBody
+		}
+		if in.Provider == "anilist" {
+			return map[string]string{"status": "accepted"}, a.media.SyncAniList(r.Context(), in.Pages)
+		}
+		if in.Provider == "tmdb" {
+			return map[string]string{"status": "accepted"}, a.media.SyncTMDB(r.Context(), catalog.WorkType(in.Type), in.Pages)
+		}
+		return nil, errBody
+	})
 	route("POST", "/admin/terms", "staff", func(r *http.Request, u auth.Identity) (any, error) {
 		var in operations.Term
 		if decodeOp(r, &in) != nil {

@@ -8,6 +8,63 @@ import (
 	"database/sql"
 )
 
+type CatalogEpisode struct {
+	ID            string
+	SeasonID      string
+	WorkID        string
+	Provider      string
+	ExternalID    string
+	EpisodeNumber int32
+	Title         string
+	Overview      string
+	DurationMs    int64
+	AirDate       string
+	StillUrl      string
+}
+
+type CatalogSeason struct {
+	ID           string
+	WorkID       string
+	Provider     string
+	ExternalID   string
+	SeasonNumber int32
+	Title        string
+}
+
+type CatalogSyncJob struct {
+	ID            string
+	Provider      string
+	WorkType      string
+	Status        string
+	PagesDone     int32
+	WorksUpserted int32
+	ErrorMessage  string
+	StartedAtMs   int64
+	FinishedAtMs  sql.NullInt64
+}
+
+type CatalogWork struct {
+	ID            string
+	WorkType      string
+	Title         string
+	OriginalTitle string
+	Overview      string
+	ReleaseYear   sql.NullInt32
+	PosterUrl     string
+	BackdropUrl   string
+	Popularity    float64
+	Rating        float64
+	GenreNames    string
+	SourceUrl     string
+	Region        string
+	AirStatus     string
+	ReleaseDate   sql.NullTime
+	EpisodeCount  int32
+	AliasNames    string
+	UpdatedAtMs   int64
+	CreatedAtMs   int64
+}
+
 type MediaAsset struct {
 	// 片库条目 ID
 	ID string

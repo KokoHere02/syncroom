@@ -54,6 +54,7 @@ func (a accountEndpoints) routes(r chi.Router) {
 	a.operationRoutes(r)
 	a.personalRoutes(r)
 	a.mediaRoutes(r)
+	a.discoverRoutes(r)
 	a.roomRoutes(r)
 	a.studyRoutes(r)
 	r.Get("/me", a.me)

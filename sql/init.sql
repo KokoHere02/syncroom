@@ -200,6 +200,87 @@ CREATE TABLE IF NOT EXISTS collection_items (
  asset_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
  PRIMARY KEY(collection_id,revision,position),UNIQUE(collection_id,revision,asset_id)
 ) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS catalog_works (
+  id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
+  work_type VARCHAR(16) NOT NULL CHECK (work_type IN ('movie','tv','anime')),
+  title VARCHAR(200) NOT NULL,
+  original_title VARCHAR(200) NOT NULL,
+  overview TEXT NOT NULL,
+  release_year INT NULL,
+  poster_url VARCHAR(512) NOT NULL DEFAULT '',
+  backdrop_url VARCHAR(512) NOT NULL DEFAULT '',
+  popularity DOUBLE NOT NULL DEFAULT 0,
+  rating DOUBLE NOT NULL DEFAULT 0,
+  genre_names VARCHAR(256) NOT NULL DEFAULT '',
+  source_url VARCHAR(512) NOT NULL DEFAULT '',
+  region VARCHAR(32) NOT NULL DEFAULT '',
+  air_status VARCHAR(16) NOT NULL DEFAULT '' CHECK (air_status IN ('','airing','ended','upcoming')),
+  release_date DATE NULL,
+  episode_count INT NOT NULL DEFAULT 0,
+  alias_names VARCHAR(500) NOT NULL DEFAULT '',
+  updated_at_ms BIGINT NOT NULL,
+  created_at_ms BIGINT NOT NULL,
+  INDEX idx_catalog_works_type (work_type,popularity),
+  INDEX idx_catalog_works_year (release_year,popularity),
+  INDEX idx_catalog_works_rating (rating),
+  INDEX idx_catalog_works_created (created_at_ms)
+  ,INDEX idx_catalog_works_filter (work_type,region,release_year,popularity)
+  ,INDEX idx_catalog_works_sort (work_type,air_status,popularity)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS catalog_external_ids (
+  work_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+  provider VARCHAR(16) NOT NULL CHECK (provider IN ('tmdb','anilist')),
+  external_id VARCHAR(64) NOT NULL,
+  source_url VARCHAR(512) NOT NULL DEFAULT '',
+  PRIMARY KEY(work_id,provider),
+  UNIQUE(provider,external_id),
+  FOREIGN KEY(work_id) REFERENCES catalog_works(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS catalog_seasons (
+  id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
+  work_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+  provider VARCHAR(16) NOT NULL,
+  external_id VARCHAR(64) NOT NULL,
+  season_number INT NOT NULL,
+  title VARCHAR(200) NOT NULL,
+  UNIQUE(work_id,provider,external_id,season_number),
+  INDEX idx_catalog_seasons_work (work_id,season_number),
+  FOREIGN KEY(work_id) REFERENCES catalog_works(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS catalog_episodes (
+  id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
+  season_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+  work_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+  provider VARCHAR(16) NOT NULL,
+  external_id VARCHAR(64) NOT NULL,
+  episode_number INT NOT NULL,
+  title VARCHAR(200) NOT NULL,
+  overview TEXT NOT NULL,
+  duration_ms BIGINT NOT NULL DEFAULT 0,
+  air_date VARCHAR(10) NOT NULL DEFAULT '',
+  still_url VARCHAR(512) NOT NULL DEFAULT '',
+  UNIQUE(season_id,provider,external_id,episode_number),
+  INDEX idx_catalog_episodes_work (work_id,episode_number),
+  FOREIGN KEY(season_id) REFERENCES catalog_seasons(id),
+  FOREIGN KEY(work_id) REFERENCES catalog_works(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS catalog_sync_jobs (
+  id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
+  provider VARCHAR(16) NOT NULL,
+  work_type VARCHAR(16) NOT NULL,
+  status VARCHAR(16) NOT NULL CHECK (status IN ('running','success','failed')),
+  pages_done INT NOT NULL DEFAULT 0,
+  works_upserted INT NOT NULL DEFAULT 0,
+  error_message VARCHAR(500) NOT NULL DEFAULT '',
+  started_at_ms BIGINT NOT NULL,
+  finished_at_ms BIGINT NULL,
+  INDEX idx_catalog_sync_provider (provider,started_at_ms)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 CREATE TABLE IF NOT EXISTS reports (
  id CHAR(36) CHARACTER SET ascii PRIMARY KEY, reporter CHAR(36) CHARACTER SET ascii NOT NULL,
  operation_id CHAR(36) CHARACTER SET ascii NOT NULL, kind VARCHAR(12) NOT NULL,

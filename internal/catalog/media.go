@@ -15,6 +15,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -59,10 +60,12 @@ type Service struct {
 	maxBytes int64
 	sample   string
 	locks    [128]sync.Mutex
+	importer importClient
 }
 
 func New(db *sql.DB, store objectStore, maxBytes int64, sample string) *Service {
-	return &Service{db: db, q: catalogdb.New(db), store: store, maxBytes: maxBytes, sample: sample}
+	return &Service{db: db, q: catalogdb.New(db), store: store, maxBytes: maxBytes, sample: sample,
+		importer: newImportClient(os.Getenv("TMDB_ACCESS_TOKEN"))}
 }
 
 type Metadata struct {
