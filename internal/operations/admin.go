@@ -732,6 +732,9 @@ func scanAdminAudit(scanner rowScanner) (AdminAuditLog, error) {
 	if item.TargetType == "" {
 		item.TargetType = inferTargetType(item.Action)
 	}
+	if item.ActorID == "system" && item.ActorName == "" {
+		item.ActorName = "系统"
+	}
 	if item.TargetID == "" {
 		item.TargetID = item.Target
 	}

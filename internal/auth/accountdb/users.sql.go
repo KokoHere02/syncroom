@@ -66,7 +66,7 @@ func (q *Queries) SessionUser(ctx context.Context, arg SessionUserParams) (Sessi
 }
 
 const userByEmail = `-- name: UserByEmail :one
-SELECT id, phone_e164, email_normalized, username_normalized, verified_contact, nickname, password_hash, status, role, auth_version, created_at_ms, updated_at_ms FROM users WHERE email_normalized = ?
+SELECT id, phone_e164, email_normalized, username_normalized, verified_contact, nickname, password_hash, status, role, auth_version, revision, created_at_ms, updated_at_ms FROM users WHERE email_normalized = ?
 `
 
 func (q *Queries) UserByEmail(ctx context.Context, emailNormalized sql.NullString) (User, error) {
@@ -83,6 +83,7 @@ func (q *Queries) UserByEmail(ctx context.Context, emailNormalized sql.NullStrin
 		&i.Status,
 		&i.Role,
 		&i.AuthVersion,
+		&i.Revision,
 		&i.CreatedAtMs,
 		&i.UpdatedAtMs,
 	)
@@ -90,7 +91,7 @@ func (q *Queries) UserByEmail(ctx context.Context, emailNormalized sql.NullStrin
 }
 
 const userByPhone = `-- name: UserByPhone :one
-SELECT id, phone_e164, email_normalized, username_normalized, verified_contact, nickname, password_hash, status, role, auth_version, created_at_ms, updated_at_ms FROM users WHERE phone_e164 = ?
+SELECT id, phone_e164, email_normalized, username_normalized, verified_contact, nickname, password_hash, status, role, auth_version, revision, created_at_ms, updated_at_ms FROM users WHERE phone_e164 = ?
 `
 
 func (q *Queries) UserByPhone(ctx context.Context, phoneE164 sql.NullString) (User, error) {
@@ -107,6 +108,7 @@ func (q *Queries) UserByPhone(ctx context.Context, phoneE164 sql.NullString) (Us
 		&i.Status,
 		&i.Role,
 		&i.AuthVersion,
+		&i.Revision,
 		&i.CreatedAtMs,
 		&i.UpdatedAtMs,
 	)
@@ -114,7 +116,7 @@ func (q *Queries) UserByPhone(ctx context.Context, phoneE164 sql.NullString) (Us
 }
 
 const userByUsername = `-- name: UserByUsername :one
-SELECT id, phone_e164, email_normalized, username_normalized, verified_contact, nickname, password_hash, status, role, auth_version, created_at_ms, updated_at_ms FROM users WHERE username_normalized = ?
+SELECT id, phone_e164, email_normalized, username_normalized, verified_contact, nickname, password_hash, status, role, auth_version, revision, created_at_ms, updated_at_ms FROM users WHERE username_normalized = ?
 `
 
 func (q *Queries) UserByUsername(ctx context.Context, usernameNormalized sql.NullString) (User, error) {
@@ -131,6 +133,7 @@ func (q *Queries) UserByUsername(ctx context.Context, usernameNormalized sql.Nul
 		&i.Status,
 		&i.Role,
 		&i.AuthVersion,
+		&i.Revision,
 		&i.CreatedAtMs,
 		&i.UpdatedAtMs,
 	)

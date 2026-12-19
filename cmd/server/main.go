@@ -29,10 +29,40 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "HTTP listen address")
 	recoveryUser := flag.String("recover-user", "", "issue a one-time reset link after manual identity verification (user UUID)")
 	ticket := flag.String("recovery-ticket", "", "manual verification ticket reference")
+	bootstrapAdmin := flag.Bool("bootstrap-admin", false, "create the initial administrator account and exit")
+	adminUsername := flag.String("admin-username", "admin", "initial administrator username")
+	adminNickname := flag.String("admin-nickname", "管理员", "initial administrator nickname")
+	adminTicket := flag.String("admin-ticket", "", "manual approval ticket reference for -bootstrap-admin")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *bootstrapAdmin {
+		if *recoveryUser != "" {
+			slog.Error("cannot combine -bootstrap-admin with -recover-user")
+			os.Exit(1)
+		}
+		result, err := bootstrapInitialAdmin(ctx, auth.InitialAdminInput{
+			Username: *adminUsername,
+			Nickname: *adminNickname,
+			Ticket:   *adminTicket,
+		})
+		if err != nil {
+			switch {
+			case errors.Is(err, auth.ErrAdminExists):
+				slog.Error("an active administrator already exists")
+			case errors.Is(err, auth.ErrUnavailableIdentifier):
+				slog.Error("administrator username is already in use")
+			case errors.Is(err, auth.ErrBootstrapInput):
+				slog.Error("invalid administrator details; check username, nickname, password, and -admin-ticket")
+			default:
+				slog.Error("cannot create initial administrator", "error", err)
+			}
+			os.Exit(1)
+		}
+		slog.Info("initial administrator created", "user_id", result.ID, "username", result.Username, "nickname", result.Nickname)
+		return
+	}
 	if *recoveryUser != "" {
 		if *ticket == "" {
 			slog.Error("recovery ticket required")
@@ -48,6 +78,28 @@ func main() {
 		slog.Error("server stopped", "error", err)
 		os.Exit(1)
 	}
+}
+
+func bootstrapInitialAdmin(ctx context.Context, input auth.InitialAdminInput) (auth.InitialAdminResult, error) {
+	db, err := openDatabase(ctx)
+	if err != nil {
+		return auth.InitialAdminResult{}, err
+	}
+	if db == nil {
+		return auth.InitialAdminResult{}, errors.New("database required")
+	}
+	defer db.Close()
+	password, ok := os.LookupEnv("SYNCROOM_ADMIN_PASSWORD")
+	_ = os.Unsetenv("SYNCROOM_ADMIN_PASSWORD")
+	if !ok || password == "" {
+		return auth.InitialAdminResult{}, errors.New("SYNCROOM_ADMIN_PASSWORD is required")
+	}
+	accounts, err := auth.NewAccounts(db)
+	if err != nil {
+		return auth.InitialAdminResult{}, err
+	}
+	input.Password = password
+	return accounts.CreateInitialAdmin(ctx, input)
 }
 
 func manualRecovery(ctx context.Context, user, ticket string) error {

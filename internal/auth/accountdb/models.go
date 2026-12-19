@@ -19,6 +19,7 @@ type User struct {
 	Status             string
 	Role               string
 	AuthVersion        int64
+	Revision           int64
 	CreatedAtMs        int64
 	UpdatedAtMs        int64
 }
