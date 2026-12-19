@@ -243,6 +243,51 @@ func (q *Queries) ListCatalogEpisodes(ctx context.Context, workID string) ([]Cat
 	return items, nil
 }
 
+const listCatalogFacetRows = `-- name: ListCatalogFacetRows :many
+SELECT genre_names, region, air_status, release_year
+FROM catalog_works
+WHERE (?='' OR work_type=?)
+`
+
+type ListCatalogFacetRowsParams struct {
+	Type string
+}
+
+type ListCatalogFacetRowsRow struct {
+	GenreNames  string
+	Region      string
+	AirStatus   string
+	ReleaseYear sql.NullInt32
+}
+
+func (q *Queries) ListCatalogFacetRows(ctx context.Context, arg ListCatalogFacetRowsParams) ([]ListCatalogFacetRowsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listCatalogFacetRows, arg.Type, arg.Type)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListCatalogFacetRowsRow
+	for rows.Next() {
+		var i ListCatalogFacetRowsRow
+		if err := rows.Scan(
+			&i.GenreNames,
+			&i.Region,
+			&i.AirStatus,
+			&i.ReleaseYear,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listCatalogSeasons = `-- name: ListCatalogSeasons :many
 SELECT id, work_id, provider, external_id, season_number, title FROM catalog_seasons WHERE work_id=? ORDER BY season_number,id
 `
@@ -318,68 +363,69 @@ const listCatalogWorks = `-- name: ListCatalogWorks :many
 SELECT id, work_type, title, original_title, overview, release_year, poster_url, backdrop_url, popularity, rating, genre_names, source_url, region, air_status, release_date, episode_count, alias_names, updated_at_ms, created_at_ms FROM catalog_works
 WHERE (?='' OR work_type=?)
   AND (?='' OR LOCATE(LOWER(?),LOWER(CONCAT_WS(' ',title,original_title,alias_names,genre_names)))>0)
-  AND (?='' OR LOCATE(CONCAT(' ',?, ' '),CONCAT(' ',genre_names,' '))>0)
+  AND (?='' OR LOCATE(
+    CONCAT(' ',?,' '),
+    CONCAT(' ',REPLACE(REPLACE(REPLACE(genre_names,'动作冒险','动作 冒险'),'科幻奇幻','科幻 奇幻'),'战争政治','战争 政治'),' ')
+  )>0)
   AND (?='' OR region=?)
   AND (? IS NULL OR release_year>=?)
   AND (? IS NULL OR release_year<=?)
-  AND (?='' OR air_status=? OR ?='')
+  AND (?='' OR air_status=?)
 ORDER BY
   CASE
     WHEN ?='rating' THEN rating
-    WHEN ?='release_year' THEN release_year
-    ELSE popularity
+    ELSE 0
   END DESC,
-  CASE WHEN ?='title' THEN title END ASC,
-  CASE WHEN ?='updated_at' THEN updated_at_ms END DESC,
+  CASE
+    WHEN ?='release_year' THEN release_year
+    ELSE 0
+  END DESC,
+  CASE
+    WHEN ?='' OR ?='popularity' THEN popularity
+    ELSE 0
+  END DESC,
+  CASE WHEN ?='title' THEN title ELSE '' END ASC,
+  CASE WHEN ?='updated_at' THEN updated_at_ms ELSE 0 END DESC,
   id
 LIMIT ? OFFSET ?
 `
 
 type ListCatalogWorksParams struct {
-	Column1       interface{}
-	WorkType      string
-	Column3       interface{}
-	LOWER         string
-	Column5       interface{}
-	CONCAT        interface{}
-	Column7       interface{}
-	Region        string
-	Column9       interface{}
-	ReleaseYear   sql.NullInt32
-	Column11      interface{}
-	ReleaseYear_2 sql.NullInt32
-	Column13      interface{}
-	AirStatus     string
-	Column15      interface{}
-	Column16      interface{}
-	Column17      interface{}
-	Column18      interface{}
-	Column19      interface{}
-	Limit         int32
-	Offset        int32
+	Type         string
+	Keyword      interface{}
+	LowerKeyword string
+	Genre        interface{}
+	Region       string
+	YearFrom     sql.NullInt32
+	YearTo       sql.NullInt32
+	Status       string
+	Sort         interface{}
+	Limit        int32
+	Offset       int32
 }
 
 func (q *Queries) ListCatalogWorks(ctx context.Context, arg ListCatalogWorksParams) ([]CatalogWork, error) {
 	rows, err := q.db.QueryContext(ctx, listCatalogWorks,
-		arg.Column1,
-		arg.WorkType,
-		arg.Column3,
-		arg.LOWER,
-		arg.Column5,
-		arg.CONCAT,
-		arg.Column7,
+		arg.Type,
+		arg.Type,
+		arg.Keyword,
+		arg.LowerKeyword,
+		arg.Genre,
+		arg.Genre,
 		arg.Region,
-		arg.Column9,
-		arg.ReleaseYear,
-		arg.Column11,
-		arg.ReleaseYear_2,
-		arg.Column13,
-		arg.AirStatus,
-		arg.Column15,
-		arg.Column16,
-		arg.Column17,
-		arg.Column18,
-		arg.Column19,
+		arg.Region,
+		arg.YearFrom,
+		arg.YearFrom,
+		arg.YearTo,
+		arg.YearTo,
+		arg.Status,
+		arg.Status,
+		arg.Sort,
+		arg.Sort,
+		arg.Sort,
+		arg.Sort,
+		arg.Sort,
+		arg.Sort,
 		arg.Limit,
 		arg.Offset,
 	)

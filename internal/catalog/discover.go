@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -78,8 +79,22 @@ type DiscoverFilter struct {
 }
 
 type WorkPage struct {
-	Items []Work `json:"items"`
-	More  bool   `json:"more"`
+	Items  []Work        `json:"items"`
+	More   bool          `json:"more"`
+	Facets CatalogFacets `json:"facets"`
+}
+
+type FacetOption struct {
+	Value string `json:"value"`
+	Count int    `json:"count"`
+}
+
+type CatalogFacets struct {
+	Genres   []FacetOption `json:"genres"`
+	Regions  []FacetOption `json:"regions"`
+	Years    []FacetOption `json:"years"`
+	Statuses []FacetOption `json:"statuses"`
+	Total    int           `json:"total"`
 }
 
 type HomeSection struct {
@@ -139,19 +154,23 @@ func (s *Service) Discover(ctx context.Context, f DiscoverFilter) (WorkPage, err
 		sortFilter = "popularity"
 	}
 	rows, err := s.q.ListCatalogWorks(ctx, catalogdb.ListCatalogWorksParams{
-		Column1: typeFilter, WorkType: typeFilter, Column3: keywordFilter,
-		LOWER: strings.ToLower(keywordFilter), Column5: genreFilter, CONCAT: " " + genreFilter + " ",
-		Column7: regionFilter, Region: regionFilter, Column9: sqlInt32(f.YearFrom),
-		ReleaseYear: sqlInt32(f.YearFrom), Column11: sqlInt32(f.YearTo),
-		ReleaseYear_2: sqlInt32(f.YearTo), Column13: statusFilter, AirStatus: statusFilter,
-		Column19: statusFilter, Column15: sortFilter, Column16: sortFilter,
-		Column17: sortFilter, Column18: sortFilter,
+		Type: typeFilter, Keyword: keywordFilter, LowerKeyword: strings.ToLower(keywordFilter),
+		Genre: genreFilter, Region: regionFilter, YearFrom: sqlInt32(f.YearFrom),
+		YearTo: sqlInt32(f.YearTo), Status: statusFilter, Sort: sortFilter,
 		Limit: discoverPageSize + 1, Offset: int32((f.Page - 1) * discoverPageSize),
 	})
 	if err != nil {
 		return WorkPage{}, err
 	}
-	page := WorkPage{Items: make([]Work, 0, min(len(rows), discoverPageSize)), More: len(rows) > discoverPageSize}
+	facets, err := s.catalogFacets(ctx, typeFilter)
+	if err != nil {
+		return WorkPage{}, err
+	}
+	page := WorkPage{
+		Items:  make([]Work, 0, min(len(rows), discoverPageSize)),
+		More:   len(rows) > discoverPageSize,
+		Facets: facets,
+	}
 	for _, row := range rows[:min(len(rows), discoverPageSize)] {
 		page.Items = append(page.Items, workFromRow(row))
 	}
@@ -160,10 +179,8 @@ func (s *Service) Discover(ctx context.Context, f DiscoverFilter) (WorkPage, err
 
 func (s *Service) Home(ctx context.Context) (Home, error) {
 	heroRows, err := s.q.ListCatalogWorks(ctx, catalogdb.ListCatalogWorksParams{
-		Column1: "", WorkType: "", Column3: "", LOWER: "",
-		Column5: "", CONCAT: "", Column7: "", Region: "",
-		Column13: "", AirStatus: "", Column19: "",
-		Column15: "popularity", Column16: "popularity", Column17: "popularity", Column18: "popularity",
+		Type: "", Keyword: "", LowerKeyword: "", Genre: "", Region: "",
+		Status: "", Sort: "popularity",
 		Limit: 1,
 	})
 	if err != nil {
@@ -182,11 +199,8 @@ func (s *Service) Home(ctx context.Context) (Home, error) {
 	}
 	for _, section := range sections {
 		rows, err := s.q.ListCatalogWorks(ctx, catalogdb.ListCatalogWorksParams{
-			Column1: section.workType, WorkType: section.workType,
-			Column3: "", LOWER: "", Column5: "", CONCAT: "",
-			Column7: "", Region: "", Column13: "", AirStatus: "", Column19: "",
-			Column15: "popularity", Column16: "popularity",
-			Column17: "popularity", Column18: "popularity", Limit: 12,
+			Type: section.workType, Keyword: "", LowerKeyword: "", Genre: "", Region: "",
+			Status: "", Sort: "popularity", Limit: 12,
 		})
 		if err != nil {
 			return Home{}, err
@@ -200,6 +214,154 @@ func (s *Service) Home(ctx context.Context) (Home, error) {
 		})
 	}
 	return result, nil
+}
+
+type catalogFacetRow struct {
+	genreNames  string
+	region      string
+	airStatus   string
+	releaseYear int
+}
+
+var catalogRegionOrder = []string{"日本", "美国", "中国大陆", "韩国", "英国"}
+var catalogStatusOrder = []string{"airing", "ended", "upcoming"}
+var catalogGenreOrder = []string{
+	"剧情", "动画", "喜剧", "动作", "冒险", "科幻", "奇幻", "悬疑", "犯罪",
+	"爱情", "家庭", "儿童", "惊悚", "恐怖", "纪录片", "历史", "战争", "音乐", "西部",
+}
+var catalogYearBuckets = []struct {
+	value    string
+	from, to int
+}{
+	{value: "2026", from: 2026, to: 2026},
+	{value: "2025", from: 2025, to: 2025},
+	{value: "2024", from: 2024, to: 2024},
+	{value: "2023", from: 2023, to: 2023},
+	{value: "2022", from: 2022, to: 2022},
+	{value: "2021", from: 2021, to: 2021},
+	{value: "2020", from: 2020, to: 2020},
+	{value: "2010年代", from: 2010, to: 2019},
+	{value: "更早", from: 1800, to: 2009},
+}
+
+func (s *Service) catalogFacets(ctx context.Context, workType string) (CatalogFacets, error) {
+	rows, err := s.q.ListCatalogFacetRows(ctx, catalogdb.ListCatalogFacetRowsParams{Type: workType})
+	if err != nil {
+		return CatalogFacets{}, err
+	}
+	items := make([]catalogFacetRow, 0, len(rows))
+	for _, row := range rows {
+		releaseYear := 0
+		if row.ReleaseYear.Valid {
+			releaseYear = int(row.ReleaseYear.Int32)
+		}
+		items = append(items, catalogFacetRow{
+			genreNames: row.GenreNames, region: row.Region, airStatus: row.AirStatus, releaseYear: releaseYear,
+		})
+	}
+	return buildCatalogFacets(items), nil
+}
+
+func buildCatalogFacets(rows []catalogFacetRow) CatalogFacets {
+	genreCounts := make(map[string]int)
+	regionCounts := make(map[string]int)
+	statusCounts := make(map[string]int)
+	yearCounts := make(map[string]int)
+	facets := CatalogFacets{
+		Genres: make([]FacetOption, 0), Regions: make([]FacetOption, 0),
+		Years: make([]FacetOption, 0), Statuses: make([]FacetOption, 0),
+	}
+	for _, row := range rows {
+		facets.Total++
+		for _, genre := range canonicalGenreNames(row.genreNames) {
+			genreCounts[genre]++
+		}
+		if region := strings.TrimSpace(row.region); region != "" {
+			regionCounts[region]++
+		}
+		if status := strings.TrimSpace(row.airStatus); status != "" {
+			statusCounts[status]++
+		}
+		for _, bucket := range catalogYearBuckets {
+			if row.releaseYear >= bucket.from && row.releaseYear <= bucket.to {
+				yearCounts[bucket.value]++
+				break
+			}
+		}
+	}
+	facets.Genres = sortedGenreOptions(genreCounts)
+	facets.Regions = orderedFacetOptions(regionCounts, catalogRegionOrder)
+	facets.Statuses = orderedFacetOptions(statusCounts, catalogStatusOrder)
+	yearOrder := make([]string, 0, len(catalogYearBuckets))
+	for _, bucket := range catalogYearBuckets {
+		yearOrder = append(yearOrder, bucket.value)
+	}
+	facets.Years = orderedFacetOptions(yearCounts, yearOrder)
+	return facets
+}
+
+func sortedGenreOptions(counts map[string]int) []FacetOption {
+	ranks := make(map[string]int, len(catalogGenreOrder))
+	for index, genre := range catalogGenreOrder {
+		ranks[genre] = index
+	}
+	values := make([]string, 0, len(counts))
+	for value, count := range counts {
+		if count > 0 {
+			values = append(values, value)
+		}
+	}
+	sort.Slice(values, func(left, right int) bool {
+		if counts[values[left]] != counts[values[right]] {
+			return counts[values[left]] > counts[values[right]]
+		}
+		leftRank, leftKnown := ranks[values[left]]
+		rightRank, rightKnown := ranks[values[right]]
+		if leftKnown != rightKnown {
+			return leftKnown
+		}
+		if leftKnown && leftRank != rightRank {
+			return leftRank < rightRank
+		}
+		return values[left] < values[right]
+	})
+	return facetOptions(values, counts)
+}
+
+func orderedFacetOptions(counts map[string]int, order []string) []FacetOption {
+	values := make([]string, 0, len(counts))
+	seen := make(map[string]struct{}, len(order))
+	for _, value := range order {
+		seen[value] = struct{}{}
+		if counts[value] > 0 {
+			values = append(values, value)
+		}
+	}
+	extras := make([]string, 0)
+	for value, count := range counts {
+		if count <= 0 {
+			continue
+		}
+		if _, ok := seen[value]; !ok {
+			extras = append(extras, value)
+		}
+	}
+	sort.Slice(extras, func(left, right int) bool {
+		if counts[extras[left]] != counts[extras[right]] {
+			return counts[extras[left]] > counts[extras[right]]
+		}
+		return extras[left] < extras[right]
+	})
+	values = append(values, extras...)
+	return facetOptions(values, counts)
+}
+
+func facetOptions(values []string, counts map[string]int) []FacetOption {
+	options := make([]FacetOption, 0, len(values))
+	for _, value := range values {
+		options = append(options, FacetOption{Value: value, Count: counts[value]})
+	}
+	return options
 }
 
 func (s *Service) WorkDetail(ctx context.Context, id string) (WorkDetail, error) {
@@ -347,7 +509,7 @@ func (s *Service) importWork(ctx context.Context, entry importedWork) error {
 	entry.PosterURL = trimURL(entry.PosterURL)
 	entry.BackdropURL = trimURL(entry.BackdropURL)
 	entry.SourceURL = trimURL(entry.SourceURL)
-	entry.GenreNames = normalizeTags(entry.GenreNames)
+	entry.GenreNames = normalizeGenreNames(entry.GenreNames)
 	if entry.Provider == "" || entry.ExternalID == "" || entry.Title == "" || utf8.RuneCountInString(entry.Title) > 200 {
 		return nil
 	}
@@ -375,7 +537,7 @@ func (s *Service) importWork(ctx context.Context, entry importedWork) error {
 	} else if err = s.q.UpdateCatalogWork(ctx, catalogdb.UpdateCatalogWorkParams{
 		Title: entry.Title, OriginalTitle: entry.OriginalTitle, Overview: entry.Overview,
 		ReleaseYear: sqlInt32(entry.ReleaseYear), PosterUrl: entry.PosterURL, BackdropUrl: entry.BackdropURL,
-		Popularity: entry.Popularity, Rating: entry.Rating, GenreNames: entry.GenreNames,
+		Popularity: entry.Popularity, Rating: entry.Rating, GenreNames: mergeGenreNames(entry.GenreNames, existing.GenreNames),
 		SourceUrl: entry.SourceURL, Region: entry.Region, AirStatus: entry.AirStatus,
 		ReleaseDate: sqlDate(entry.ReleaseDate), EpisodeCount: int32(entry.EpisodeCount),
 		AliasNames: entry.AliasNames, UpdatedAtMs: now, ID: id,
@@ -536,7 +698,7 @@ func (c importClient) fetchAniListPage(ctx context.Context, pageNo int) ([]impor
 			Provider: "anilist", ExternalID: strconv.Itoa(media.ID), WorkType: "anime", Title: title,
 			OriginalTitle: media.Title.Native, Overview: stripAniListMarkup(media.Description), ReleaseYear: media.SeasonYear,
 			PosterURL: media.Cover.ExtraLarge, BackdropURL: media.BannerImage, Popularity: float64(media.Popularity),
-			Rating: media.AverageScore / 10, GenreNames: strings.Join(media.Genres, " "),
+			Rating: media.AverageScore / 10, GenreNames: normalizeGenreValues(media.Genres),
 			SourceURL: "https://anilist.co/anime/" + strconv.Itoa(media.ID),
 			Region:    regionName([]string{media.Country}), AirStatus: anilistStatus(media.Status),
 			EpisodeCount: media.Episodes,
@@ -566,7 +728,7 @@ func workFromRow(row catalogdb.CatalogWork) Work {
 	return Work{
 		ID: row.ID, Type: row.WorkType, Title: row.Title, OriginalTitle: row.OriginalTitle,
 		Overview: row.Overview, ReleaseYear: releaseYear, PosterURL: row.PosterUrl, BackdropURL: row.BackdropUrl,
-		Popularity: row.Popularity, Rating: row.Rating, GenreNames: row.GenreNames, SourceURL: row.SourceUrl,
+		Popularity: row.Popularity, Rating: row.Rating, GenreNames: normalizeGenreNames(row.GenreNames), SourceURL: row.SourceUrl,
 		Region: row.Region, AirStatus: row.AirStatus, ReleaseDate: releaseDate(row.ReleaseDate),
 		EpisodeCount: int(row.EpisodeCount), AliasNames: row.AliasNames,
 	}
@@ -616,12 +778,53 @@ func normalizeTitle(value string) string {
 	return strings.Join(strings.Fields(strings.TrimSpace(value)), " ")
 }
 
-func normalizeTags(value string) string {
-	fields := strings.Fields(value)
-	if len(fields) > 24 {
-		fields = fields[:24]
+func normalizeGenreNames(value string) string {
+	return normalizeGenreValues(strings.Fields(value))
+}
+
+func canonicalGenreNames(value string) []string {
+	return strings.Fields(normalizeGenreNames(value))
+}
+
+func normalizeGenreValues(values []string) string {
+	names := make([]string, 0, min(len(values), 24))
+	seen := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		for _, name := range expandGenreLabel(value) {
+			if len(names) >= 24 {
+				return strings.Join(names, " ")
+			}
+			key := strings.ToLower(name)
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			names = append(names, name)
+		}
 	}
-	return strings.Join(fields, " ")
+	return strings.Join(names, " ")
+}
+
+func expandGenreLabel(value string) []string {
+	trimmed := strings.TrimSpace(strings.Trim(value, ",，/|;；"))
+	if trimmed == "" {
+		return nil
+	}
+	if translated, ok := genreLabelAliases[strings.ToLower(trimmed)]; ok {
+		trimmed = translated
+	}
+	if expanded, ok := compoundGenreAliases[trimmed]; ok {
+		return expanded
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) <= 1 {
+		return []string{trimmed}
+	}
+	expanded := make([]string, 0, len(fields))
+	for _, field := range fields {
+		expanded = append(expanded, expandGenreLabel(field)...)
+	}
+	return expanded
 }
 
 func trimURL(value string) string {
@@ -710,8 +913,8 @@ var tmdbGenreLabels = map[int]string{
 	12: "冒险", 14: "奇幻", 16: "动画", 18: "剧情", 27: "恐怖", 28: "动作",
 	35: "喜剧", 36: "历史", 37: "西部", 53: "惊悚", 80: "犯罪", 99: "纪录片",
 	878: "科幻", 9648: "悬疑", 10402: "音乐", 10749: "爱情", 10751: "家庭",
-	10752: "战争", 10759: "动作冒险", 10762: "儿童", 10763: "新闻", 10764: "真人秀",
-	10765: "科幻奇幻", 10766: "肥皂剧", 10767: "脱口秀", 10768: "战争政治", 10770: "电视电影",
+	10752: "战争", 10759: "动作 冒险", 10762: "儿童", 10763: "新闻", 10764: "真人秀",
+	10765: "科幻 奇幻", 10766: "肥皂剧", 10767: "脱口秀", 10768: "战争 政治", 10770: "电视电影",
 }
 
 func tmdbGenreNames(ids []int) string {
@@ -721,7 +924,50 @@ func tmdbGenreNames(ids []int) string {
 			names = append(names, name)
 		}
 	}
-	return strings.Join(names, " ")
+	return normalizeGenreValues(names)
+}
+
+var compoundGenreAliases = map[string][]string{
+	"动作冒险": {"动作", "冒险"},
+	"科幻奇幻": {"科幻", "奇幻"},
+	"战争政治": {"战争", "政治"},
+}
+
+var genreLabelAliases = map[string]string{
+	"action":          "动作",
+	"adventure":       "冒险",
+	"animation":       "动画",
+	"comedy":          "喜剧",
+	"crime":           "犯罪",
+	"documentary":     "纪录片",
+	"drama":           "剧情",
+	"family":          "家庭",
+	"fantasy":         "奇幻",
+	"history":         "历史",
+	"horror":          "恐怖",
+	"music":           "音乐",
+	"mystery":         "悬疑",
+	"romance":         "爱情",
+	"sci-fi":          "科幻",
+	"science fiction": "科幻",
+	"slice of life":   "日常",
+	"sports":          "运动",
+	"supernatural":    "超自然",
+	"thriller":        "惊悚",
+	"war":             "战争",
+	"western":         "西部",
+	"psychological":   "心理",
+	"school":          "校园",
+	"mecha":           "机甲",
+	"magic":           "魔法",
+	"military":        "军事",
+}
+
+func mergeGenreNames(incoming, existing string) string {
+	if strings.TrimSpace(incoming) == "" {
+		return existing
+	}
+	return incoming
 }
 
 func regionFromLanguage(language string) string {

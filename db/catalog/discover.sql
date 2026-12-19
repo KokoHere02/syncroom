@@ -21,23 +21,38 @@ WHERE e.provider=? AND e.external_id=?;
 
 -- name: ListCatalogWorks :many
 SELECT * FROM catalog_works
-WHERE (?='' OR work_type=?)
-  AND (?='' OR LOCATE(LOWER(?),LOWER(CONCAT_WS(' ',title,original_title,alias_names,genre_names)))>0)
-  AND (?='' OR LOCATE(CONCAT(' ',?, ' '),CONCAT(' ',genre_names,' '))>0)
-  AND (?='' OR region=?)
-  AND (? IS NULL OR release_year>=?)
-  AND (? IS NULL OR release_year<=?)
-  AND (?='' OR air_status=? OR ?='')
+WHERE (sqlc.arg(type)='' OR work_type=sqlc.arg(type))
+  AND (sqlc.arg(keyword)='' OR LOCATE(LOWER(sqlc.arg(lower_keyword)),LOWER(CONCAT_WS(' ',title,original_title,alias_names,genre_names)))>0)
+  AND (sqlc.arg(genre)='' OR LOCATE(
+    CONCAT(' ',sqlc.arg(genre),' '),
+    CONCAT(' ',REPLACE(REPLACE(REPLACE(genre_names,'动作冒险','动作 冒险'),'科幻奇幻','科幻 奇幻'),'战争政治','战争 政治'),' ')
+  )>0)
+  AND (sqlc.arg(region)='' OR region=sqlc.arg(region))
+  AND (sqlc.narg(year_from) IS NULL OR release_year>=sqlc.narg(year_from))
+  AND (sqlc.narg(year_to) IS NULL OR release_year<=sqlc.narg(year_to))
+  AND (sqlc.arg(status)='' OR air_status=sqlc.arg(status))
 ORDER BY
   CASE
-    WHEN ?='rating' THEN rating
-    WHEN ?='release_year' THEN release_year
-    ELSE popularity
+    WHEN sqlc.arg(sort)='rating' THEN rating
+    ELSE 0
   END DESC,
-  CASE WHEN ?='title' THEN title END ASC,
-  CASE WHEN ?='updated_at' THEN updated_at_ms END DESC,
+  CASE
+    WHEN sqlc.arg(sort)='release_year' THEN release_year
+    ELSE 0
+  END DESC,
+  CASE
+    WHEN sqlc.arg(sort)='' OR sqlc.arg(sort)='popularity' THEN popularity
+    ELSE 0
+  END DESC,
+  CASE WHEN sqlc.arg(sort)='title' THEN title ELSE '' END ASC,
+  CASE WHEN sqlc.arg(sort)='updated_at' THEN updated_at_ms ELSE 0 END DESC,
   id
 LIMIT ? OFFSET ?;
+
+-- name: ListCatalogFacetRows :many
+SELECT genre_names, region, air_status, release_year
+FROM catalog_works
+WHERE (sqlc.arg(type)='' OR work_type=sqlc.arg(type));
 
 -- name: GetCatalogWork :one
 SELECT * FROM catalog_works WHERE id=?;
