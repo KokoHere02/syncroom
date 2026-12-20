@@ -65,7 +65,7 @@ func presentNote(row roomdb.Note) Note {
 	n := Note{SourceRoom: row.RoomID, ID: row.ID, Title: row.Title, Body: row.Body, RoomName: row.RoomName, MediaTitle: row.MediaTitle, Asset: row.AssetID, Revision: row.Revision, Updated: row.UpdatedAtMs}
 	n.Frame = row.FrameJpeg
 	n.Global = row.PositionMs < 0
-	if row.RoomID != "" && !n.Global {
+	if row.PlaybackResourceID != "" && !n.Global {
 		n.Anchor = &NoteAnchor{row.RoomID, row.PlaybackResourceID, row.MediaEpoch, row.PositionMs, row.AnnotationID}
 	}
 	return n
@@ -178,59 +178,97 @@ func (s *Service) Notes(ctx context.Context, actor string, params url.Values) (N
 	}
 	return page, nil
 }
-func bindNote(ctx context.Context, q *roomdb.Queries, actor string, w NoteWrite, p *roomdb.CreateNoteParams) error {
+func (s *Service) bindPersonalNote(ctx context.Context, a *NoteAnchor, p *roomdb.CreateNoteParams) error {
+	if !uuidPattern.MatchString(a.PlaybackResourceID) || a.Annotation != "" {
+		return &Fault{"NOTE_ANCHOR_INVALID", "请核对视频时间点", 400}
+	}
+	var title, kind, status, visibility, rights string
+	var duration int64
+	err := s.db.QueryRowContext(ctx, `SELECT title,duration_ms,kind,status,visibility,rights_status FROM playback_resources WHERE id=?`, a.PlaybackResourceID).Scan(
+		&title, &duration, &kind, &status, &visibility, &rights,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return &Fault{"NOTE_ANCHOR_INVALID", "播放资源不存在或已失效", 404}
+	}
+	if err != nil {
+		return err
+	}
+	if kind != "external" || status != "ready" && status != "degraded" || visibility != "public" || rights != "verified" {
+		return &Fault{"NOTE_ANCHOR_INVALID", "当前片源暂不支持个人时间点笔记", 403}
+	}
+	if duration <= 0 || a.Position < 0 || a.Position > duration {
+		return &Fault{"NOTE_ANCHOR_INVALID", "请核对视频时间点", 400}
+	}
+	p.RoomID = ""
+	p.RoomName = ""
+	p.AssetID = ""
+	p.PlaybackResourceID = a.PlaybackResourceID
+	p.MediaTitle = title
+	p.MediaEpoch = 0
+	p.PositionMs = a.Position
+	p.AnnotationID = ""
+	return nil
+}
+
+func (s *Service) bindNote(ctx context.Context, q *roomdb.Queries, actor string, w NoteWrite, p *roomdb.CreateNoteParams) error {
 	if a := w.Anchor; a != nil {
-		r, err := q.LockRoom(ctx, a.RoomID)
-		if err != nil {
-			return err
-		}
-		state, err := q.MemberState(ctx, roomdb.MemberStateParams{RoomID: r.ID, UserID: actor})
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrDenied
-		}
-		if err != nil {
-			return err
-		}
-		if state != "active" {
-			return inactiveMember(state)
-		}
-		resource, err := q.MediaSegment(ctx, roomdb.MediaSegmentParams{RoomID: r.ID, MediaEpoch: a.Epoch})
-		if errors.Is(err, sql.ErrNoRows) {
-			return errMediaChanged
-		}
-		if err != nil {
-			return err
-		}
-		if resource != a.PlaybackResourceID {
-			return errMediaChanged
-		}
-		if err = checkWatch(ctx, q, actor, r.ID, resource); err != nil {
-			return err
-		}
-		media, err := q.Watchable(ctx, roomdb.WatchableParams{RoomID: r.ID, Viewer: actor, ResourceID: resource})
-		if err != nil {
-			return err
-		}
-		if media.DurationMs == 0 || a.Position < 0 || a.Position > media.DurationMs {
-			return &Fault{"NOTE_ANCHOR_INVALID", "请核对视频时间点", 400}
-		}
-		if a.Annotation != "" {
-			mark, e := q.AnnotationHead(ctx, roomdb.AnnotationHeadParams{RoomID: r.ID, AnnotationID: a.Annotation})
-			if e != nil && !errors.Is(e, sql.ErrNoRows) {
-				return e
+		if a.RoomID == "" {
+			if err := s.bindPersonalNote(ctx, a, p); err != nil {
+				return err
 			}
-			if e != nil || mark.Deleted || mark.PlaybackResourceID != resource || mark.AtMs != a.Position {
-				return &Fault{"REFERENCE_CHANGED", "原批注已更改，请移除引用后保存", 409}
+		} else {
+			r, err := q.LockRoom(ctx, a.RoomID)
+			if err != nil {
+				return err
 			}
+			state, err := q.MemberState(ctx, roomdb.MemberStateParams{RoomID: r.ID, UserID: actor})
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrDenied
+			}
+			if err != nil {
+				return err
+			}
+			if state != "active" {
+				return inactiveMember(state)
+			}
+			resource, err := q.MediaSegment(ctx, roomdb.MediaSegmentParams{RoomID: r.ID, MediaEpoch: a.Epoch})
+			if errors.Is(err, sql.ErrNoRows) {
+				return errMediaChanged
+			}
+			if err != nil {
+				return err
+			}
+			if resource != a.PlaybackResourceID {
+				return errMediaChanged
+			}
+			if err = checkWatch(ctx, q, actor, r.ID, resource); err != nil {
+				return err
+			}
+			media, err := q.Watchable(ctx, roomdb.WatchableParams{RoomID: r.ID, Viewer: actor, ResourceID: resource})
+			if err != nil {
+				return err
+			}
+			if media.DurationMs == 0 || a.Position < 0 || a.Position > media.DurationMs {
+				return &Fault{"NOTE_ANCHOR_INVALID", "请核对视频时间点", 400}
+			}
+			if a.Annotation != "" {
+				mark, e := q.AnnotationHead(ctx, roomdb.AnnotationHeadParams{RoomID: r.ID, AnnotationID: a.Annotation})
+				if e != nil && !errors.Is(e, sql.ErrNoRows) {
+					return e
+				}
+				if e != nil || mark.Deleted || mark.PlaybackResourceID != resource || mark.AtMs != a.Position {
+					return &Fault{"REFERENCE_CHANGED", "原批注已更改，请移除引用后保存", 409}
+				}
+			}
+			p.RoomID = r.ID
+			p.RoomName = r.Name
+			p.AssetID = media.AssetID
+			p.MediaTitle = media.Title
+			p.PlaybackResourceID = resource
+			p.MediaEpoch = a.Epoch
+			p.PositionMs = a.Position
+			p.AnnotationID = a.Annotation
 		}
-		p.RoomID = r.ID
-		p.RoomName = r.Name
-		p.AssetID = media.AssetID
-		p.MediaTitle = media.Title
-		p.PlaybackResourceID = resource
-		p.MediaEpoch = a.Epoch
-		p.PositionMs = a.Position
-		p.AnnotationID = a.Annotation
 	}
 	if w.Global {
 		p.PositionMs = -1
@@ -299,7 +337,7 @@ func (s *Service) WriteNote(ctx context.Context, actor, method string, w NoteWri
 	now := time.Now().UnixMilli()
 	p := roomdb.CreateNoteParams{UserID: actor, ID: w.ID, Title: w.Title, Body: w.Body, CreatedAtMs: now, UpdatedAtMs: now}
 	if method == "POST" || w.Anchor != nil {
-		if err := bindNote(ctx, q, actor, w, &p); err != nil {
+		if err := s.bindNote(ctx, q, actor, w, &p); err != nil {
 			return result, err
 		}
 	}

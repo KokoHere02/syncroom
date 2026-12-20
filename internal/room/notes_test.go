@@ -10,7 +10,27 @@ import (
 	"time"
 
 	"syncroom/internal/catalog/catalogdb"
+	"syncroom/internal/room/roomdb"
 )
+
+func TestPresentPersonalNoteAnchor(t *testing.T) {
+	resourceID := newID()
+	n := presentNote(roomdb.Note{
+		ID: newID(), PlaybackResourceID: resourceID, MediaTitle: "在线观看测试",
+		PositionMs: 4200, Revision: 1,
+	})
+	if n.Anchor == nil || n.Anchor.RoomID != "" || n.Anchor.PlaybackResourceID != resourceID || n.Anchor.Position != 4200 {
+		t.Fatalf("personal anchor = %#v", n.Anchor)
+	}
+	global := presentNote(roomdb.Note{PlaybackResourceID: resourceID, PositionMs: -1})
+	if global.Anchor != nil || !global.Global {
+		t.Fatalf("global note anchor = %#v", global)
+	}
+	roomOnly := presentNote(roomdb.Note{RoomID: newID(), PositionMs: 100})
+	if roomOnly.Anchor != nil {
+		t.Fatalf("room note without playback resource = %#v", roomOnly.Anchor)
+	}
+}
 
 func TestMySQLNotesAfterForcedArchive(t *testing.T) {
 	dsn := os.Getenv("SYNCROOM_TEST_MYSQL_DSN")
@@ -152,5 +172,24 @@ func TestMySQLNotesAfterForcedArchive(t *testing.T) {
 	}
 	if _, e = s.Note(ctx, peer, w.ID); !errors.Is(e, noteMissing) {
 		t.Fatal(e)
+	}
+	personalResource := newID()
+	exec("INSERT INTO playback_resources(id,kind,title,description,duration_ms,status,visibility,rights_status,created_at_ms,updated_at_ms) VALUES(?,'external','在线观看测试','',60000,'ready','public','verified',1,1)", personalResource)
+	personalWrite := NoteWrite{
+		ID: newID(), Operation: newID(), Title: "在线观看", Body: "个人时间点笔记",
+		Anchor: &NoteAnchor{PlaybackResourceID: personalResource, Position: 5000},
+	}
+	if _, e = s.WriteNote(ctx, peer, "POST", personalWrite); e != nil {
+		t.Fatal(e)
+	}
+	personalNote, e := s.Note(ctx, peer, personalWrite.ID)
+	if e != nil || personalNote.Anchor == nil || personalNote.Anchor.RoomID != "" ||
+		personalNote.Anchor.PlaybackResourceID != personalResource || personalNote.Anchor.Position != 5000 ||
+		personalNote.MediaTitle != "在线观看测试" {
+		t.Fatalf("personal note = %#v, err = %v", personalNote, e)
+	}
+	personalPage, e := s.Notes(ctx, peer, url.Values{"playback_resource_id": {personalResource}})
+	if e != nil || len(personalPage.Items) != 1 || personalPage.Items[0].ID != personalWrite.ID {
+		t.Fatalf("personal notes = %#v, err = %v", personalPage, e)
 	}
 }
