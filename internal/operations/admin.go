@@ -52,15 +52,16 @@ type AdminTrendPoint struct {
 }
 
 type AdminQueueItem struct {
-	Type        string `json:"type"`
-	ID          string `json:"id"`
-	AssetID     string `json:"asset_id"`
-	VersionID   string `json:"version_id"`
-	Title       string `json:"title"`
-	Submitter   string `json:"submitter"`
-	Status      string `json:"status"`
-	CreatedAtMS int64  `json:"created_at_ms"`
-	Revision    int64  `json:"revision"`
+	Type               string `json:"type"`
+	ID                 string `json:"id"`
+	AssetID            string `json:"asset_id"`
+	VersionID          string `json:"version_id"`
+	PlaybackResourceID string `json:"playback_resource_id,omitempty"`
+	Title              string `json:"title"`
+	Submitter          string `json:"submitter"`
+	Status             string `json:"status"`
+	CreatedAtMS        int64  `json:"created_at_ms"`
+	Revision           int64  `json:"revision"`
 }
 
 type AdminOverview struct {
@@ -144,10 +145,10 @@ func (s *Service) AdminOverview(ctx context.Context, days int) (AdminOverview, e
 		return AdminOverview{}, err
 	}
 	quarters := []string{
-		"SELECT 'content' AS `type`,a.id,a.id asset_id,COALESCE(a.current_version_id,'') version_id,a.title,COALESCE(u.nickname,'') submitter,a.publication_status status,a.created_at_ms,a.revision FROM media_assets a LEFT JOIN users u ON u.id=a.owner_id WHERE a.publication_status='pending' AND a.deleted_at_ms IS NULL AND a.peer_room_id IS NULL ORDER BY a.created_at_ms,a.id LIMIT 12",
-		"SELECT 'version' AS `type`,v.id,a.id asset_id,v.id version_id,a.title,COALESCE(u.nickname,'') submitter,v.lifecycle status,v.created_at_ms,a.revision FROM media_versions v JOIN media_assets a ON a.id=v.asset_id LEFT JOIN users u ON u.id=a.owner_id WHERE v.lifecycle='pending' AND v.blocked=0 AND a.publication_status='published' AND a.deleted_at_ms IS NULL AND a.peer_room_id IS NULL AND a.playback_blocked=0 ORDER BY v.created_at_ms,v.id LIMIT 12",
-		"SELECT 'report' AS `type`,r.id,IF(r.kind='asset',r.target_id,'') asset_id,IF(r.kind='asset',r.version_id,'') version_id,r.title,COALESCE(u.nickname,'') submitter,r.status,r.created_at_ms,r.revision FROM reports r LEFT JOIN users u ON u.id=r.reporter WHERE r.status IN ('open','processing','ending') ORDER BY r.created_at_ms,r.id LIMIT 12",
-		"SELECT 'abnormal' AS `type`,v.id,a.id asset_id,v.id version_id,a.title,u.nickname submitter,CASE WHEN v.status='failed' THEN 'failed' WHEN v.storage_state='cleanup' THEN 'cleanup' ELSE 'stalled' END status,COALESCE(v.failed_at_ms,v.updated_at_ms) created_at_ms,a.revision FROM media_versions v JOIN media_assets a ON a.id=v.asset_id JOIN users u ON u.id=a.owner_id WHERE v.storage_state<>'released' AND (v.status='failed' OR v.storage_state='cleanup' OR (v.status IN ('uploading','processing') AND v.updated_at_ms<?)) ORDER BY created_at_ms,v.id LIMIT 12",
+		"SELECT 'content' AS `type`,a.id,a.id asset_id,COALESCE(a.current_version_id,'') version_id,COALESCE(cv.playback_resource_id,'') playback_resource_id,a.title,COALESCE(u.nickname,'') submitter,a.publication_status status,a.created_at_ms,a.revision FROM media_assets a LEFT JOIN media_versions cv ON cv.id=a.current_version_id LEFT JOIN users u ON u.id=a.owner_id WHERE a.publication_status='pending' AND a.deleted_at_ms IS NULL AND a.peer_room_id IS NULL ORDER BY a.created_at_ms,a.id LIMIT 12",
+		"SELECT 'version' AS `type`,v.id,a.id asset_id,v.id version_id,v.playback_resource_id playback_resource_id,a.title,COALESCE(u.nickname,'') submitter,v.lifecycle status,v.created_at_ms,a.revision FROM media_versions v JOIN media_assets a ON a.id=v.asset_id LEFT JOIN users u ON u.id=a.owner_id WHERE v.lifecycle='pending' AND v.blocked=0 AND a.publication_status='published' AND a.deleted_at_ms IS NULL AND a.peer_room_id IS NULL AND a.playback_blocked=0 ORDER BY v.created_at_ms,v.id LIMIT 12",
+		"SELECT 'report' AS `type`,r.id,IF(r.kind='asset',r.target_id,'') asset_id,IF(r.kind='asset',r.version_id,'') version_id,IF(r.kind='asset',COALESCE(rv.playback_resource_id,''),'') playback_resource_id,r.title,COALESCE(u.nickname,'') submitter,r.status,r.created_at_ms,r.revision FROM reports r LEFT JOIN users u ON u.id=r.reporter LEFT JOIN media_versions rv ON rv.id=r.version_id WHERE r.status IN ('open','processing','ending') ORDER BY r.created_at_ms,r.id LIMIT 12",
+		"SELECT 'abnormal' AS `type`,v.id,a.id asset_id,v.id version_id,v.playback_resource_id playback_resource_id,a.title,u.nickname submitter,CASE WHEN v.status='failed' THEN 'failed' WHEN v.storage_state='cleanup' THEN 'cleanup' ELSE 'stalled' END status,COALESCE(v.failed_at_ms,v.updated_at_ms) created_at_ms,a.revision FROM media_versions v JOIN media_assets a ON a.id=v.asset_id JOIN users u ON u.id=a.owner_id WHERE v.storage_state<>'released' AND (v.status='failed' OR v.storage_state='cleanup' OR (v.status IN ('uploading','processing') AND v.updated_at_ms<?)) ORDER BY created_at_ms,v.id LIMIT 12",
 	}
 	for i, query := range quarters {
 		args := []any{}
@@ -202,7 +203,7 @@ func (s *Service) queueRows(ctx context.Context, query string, args ...any) ([]A
 	items := []AdminQueueItem{}
 	for rows.Next() {
 		var item AdminQueueItem
-		if err = rows.Scan(&item.Type, &item.ID, &item.AssetID, &item.VersionID, &item.Title, &item.Submitter, &item.Status, &item.CreatedAtMS, &item.Revision); err != nil {
+		if err = rows.Scan(&item.Type, &item.ID, &item.AssetID, &item.VersionID, &item.PlaybackResourceID, &item.Title, &item.Submitter, &item.Status, &item.CreatedAtMS, &item.Revision); err != nil {
 			return nil, err
 		}
 		items = append(items, item)

@@ -25,8 +25,8 @@ func TestReviewIsolation(t *testing.T) {
 	defer db.Close()
 	ctx := context.Background()
 	service := New(db)
-	var owner, viewer, asset, version, first, latest, room, live string
-	if err = db.QueryRow("SELECT UUID(),UUID(),UUID(),UUID(),UUID(),UUID(),UUID(),UUID()").Scan(&owner, &viewer, &asset, &version, &first, &latest, &room, &live); err != nil {
+	var owner, viewer, asset, resource, version, first, latest, room, live string
+	if err = db.QueryRow("SELECT UUID(),UUID(),UUID(),UUID(),UUID(),UUID(),UUID(),UUID(),UUID()").Scan(&owner, &viewer, &asset, &resource, &version, &first, &latest, &room, &live); err != nil {
 		t.Fatal(err)
 	}
 	exec := func(query string, args ...any) {
@@ -39,11 +39,12 @@ func TestReviewIsolation(t *testing.T) {
 		exec("INSERT INTO users(id,username_normalized,nickname,password_hash,created_at_ms,updated_at_ms) VALUES(?,?,?,'$argon2id$test',1,1)", user, user, user)
 	}
 	exec("INSERT INTO media_assets(id,owner_id,title,description,created_at_ms,publication_status) VALUES(?,?,'Private title','',1,'private')", asset, owner)
-	exec("INSERT INTO media_versions(id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES(?,?,?,'ready',20000,1)", version, asset, rand.Text())
+	exec("INSERT INTO playback_resources(id,kind,title,description,duration_ms,status,visibility,rights_status,created_by_user_id,created_at_ms,updated_at_ms) VALUES(?,'upload','Private title','',20000,'ready','unlisted','own',?,1,1)", resource, owner)
+	exec("INSERT INTO media_versions(id,playback_resource_id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES(?,?,?,?,'ready',20000,1)", version, resource, asset, rand.Text())
 	exec("INSERT INTO media_user_grants VALUES(?,?,1)", asset, viewer)
-	exec("INSERT INTO rooms(id,creator_id,owner_id,media_version_id,name,description,capacity,status,join_policy,settings_version,last_seq,created_at_ms,updated_at_ms,position_ms) VALUES(?,?,?,?,'Study','',3,'active','paused',1,1,1,1,6000)", room, owner, owner, version)
+	exec("INSERT INTO rooms(id,creator_id,owner_id,playback_resource_id,name,description,capacity,status,join_policy,settings_version,last_seq,created_at_ms,updated_at_ms,position_ms) VALUES(?,?,?,?,'Study','',3,'active','paused',1,1,1,1,6000)", room, owner, owner, resource)
 	exec("INSERT INTO room_members(room_id,user_id,status,joined_at_ms,status_changed_at_ms) VALUES(?,?,'active',1,1)", room, viewer)
-	for _, s := range []Start{{ID: first, Version: version, Source: "video"}, {ID: latest, Version: version, Source: "video"}, {ID: live, Room: room, Version: version, Source: "live"}} {
+	for _, s := range []Start{{ID: first, PlaybackResourceID: resource, Source: "video"}, {ID: latest, PlaybackResourceID: resource, Source: "video"}, {ID: live, Room: room, PlaybackResourceID: resource, Source: "live"}} {
 		if err := service.Start(ctx, viewer, s); err != nil {
 			t.Fatal(err)
 		}

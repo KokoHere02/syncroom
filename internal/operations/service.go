@@ -401,7 +401,7 @@ func (s *Service) Collection(ctx context.Context, id string, staff bool) (Record
 	if e := s.db.QueryRowContext(ctx, "SELECT "+title+","+desc+","+rev+",public_revision FROM collections WHERE id=?", id).Scan(&name, &description, &revision, &public); e != nil {
 		return nil, e
 	}
-	items, e := list(ctx, s.db, "SELECT i.position,IF("+publicAsset+",a.revision,NULL) asset_revision,IF("+publicAsset+",a.id,IF(?,i.asset_id,NULL)) asset_id,IF("+publicAsset+",a.title,NULL) title,IF("+publicAsset+",v.id,NULL) version_id FROM collection_items i LEFT JOIN media_assets a ON a.id=i.asset_id LEFT JOIN media_versions v ON v.id=a.published_version_id WHERE i.collection_id=? AND i.revision=? ORDER BY i.position", staff, id, revision)
+	items, e := list(ctx, s.db, "SELECT i.position,IF("+publicAsset+",a.revision,NULL) asset_revision,IF("+publicAsset+",a.id,IF(?,i.asset_id,NULL)) asset_id,IF("+publicAsset+",a.title,NULL) title,IF("+publicAsset+",v.id,NULL) version_id,IF("+publicAsset+",v.playback_resource_id,NULL) playback_resource_id FROM collection_items i LEFT JOIN media_assets a ON a.id=i.asset_id LEFT JOIN media_versions v ON v.id=a.published_version_id WHERE i.collection_id=? AND i.revision=? ORDER BY i.position", staff, id, revision)
 	if e != nil {
 		return nil, e
 	}
@@ -420,8 +420,8 @@ func (s *Service) Collection(ctx context.Context, id string, staff bool) (Record
 	return Record{"id": id, "title": name, "description": description, "items": items, "revision": revision, "public_revision": public}, nil
 }
 func (s *Service) Assets(ctx context.Context) ([]Record, error) {
-	return list(ctx, s.db, "SELECT a.id,a.title,a.revision,a.catalog_category,a.catalog_tags,COALESCE((SELECT GROUP_CONCAT(x.term_id ORDER BY x.term_id) FROM asset_terms x WHERE x.asset_id=a.id),'') term_ids FROM media_assets a JOIN media_versions v ON v.id=a.published_version_id WHERE "+publicAsset+" ORDER BY a.title,a.id")
+	return list(ctx, s.db, "SELECT a.id,a.title,a.revision,a.catalog_category,a.catalog_tags,COALESCE((SELECT GROUP_CONCAT(x.term_id ORDER BY x.term_id) FROM asset_terms x WHERE x.asset_id=a.id),'') term_ids,v.playback_resource_id FROM media_assets a JOIN media_versions v ON v.id=a.published_version_id WHERE "+publicAsset+" ORDER BY a.title,a.id")
 }
 func (s *Service) Pending(ctx context.Context) ([]Record, error) {
-	return list(ctx, s.db, "SELECT a.id,a.title,a.revision,v.id version_id,v.version_no,v.review_note,u.nickname provider,a.rights_source,v.created_at_ms submitted_at_ms,IF(v.size_bytes>0,v.size_bytes,v.expected_size_bytes) size_bytes,v.duration_ms,v.status FROM media_versions v JOIN media_assets a ON a.id=v.asset_id JOIN users u ON u.id=a.owner_id WHERE v.lifecycle='pending' AND NOT v.blocked AND a.publication_status='published' AND a.deleted_at_ms IS NULL AND NOT a.playback_blocked ORDER BY v.created_at_ms,v.id")
+	return list(ctx, s.db, "SELECT a.id,a.title,a.revision,v.id version_id,v.playback_resource_id,v.version_no,v.review_note,u.nickname provider,a.rights_source,v.created_at_ms submitted_at_ms,IF(v.size_bytes>0,v.size_bytes,v.expected_size_bytes) size_bytes,v.duration_ms,v.status FROM media_versions v JOIN media_assets a ON a.id=v.asset_id JOIN users u ON u.id=a.owner_id WHERE v.lifecycle='pending' AND NOT v.blocked AND a.publication_status='published' AND a.deleted_at_ms IS NULL AND NOT a.playback_blocked ORDER BY v.created_at_ms,v.id")
 }

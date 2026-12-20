@@ -102,14 +102,14 @@ func (s *Service) Favorite(ctx context.Context, user, id string, method string) 
 }
 
 type Item struct {
-	ID       string `json:"id"`
-	Title    string `json:"title"`
-	At       int64  `json:"at_ms"`
-	Source   string `json:"source,omitempty"`
-	Version  string `json:"version_id,omitempty"`
-	Room     string `json:"room_id,omitempty"`
-	Position int64  `json:"position_ms"`
-	Peer     bool   `json:"peer,omitempty"`
+	ID                 string `json:"id"`
+	Title              string `json:"title"`
+	At                 int64  `json:"at_ms"`
+	Source             string `json:"source,omitempty"`
+	PlaybackResourceID string `json:"playback_resource_id,omitempty"`
+	Room               string `json:"room_id,omitempty"`
+	Position           int64  `json:"position_ms"`
+	Peer               bool   `json:"peer,omitempty"`
 }
 type Page struct {
 	Items []Item `json:"items"`
@@ -159,27 +159,42 @@ func paginate(items []Item) Page {
 }
 
 type Start struct {
-	ID      string `json:"id"`
-	Version string `json:"version_id"`
-	Room    string `json:"room_id"`
-	Source  string `json:"source"`
+	ID                 string `json:"id"`
+	PlaybackResourceID string `json:"playback_resource_id"`
+	VersionID          string `json:"version_id,omitempty"`
+	Room               string `json:"room_id"`
+	Source             string `json:"source"`
 }
 type Progress struct {
 	Seq      int64 `json:"seq"`
 	Position int64 `json:"position_ms"`
 }
 
-const roomAccess = `EXISTS(SELECT 1 FROM rooms r JOIN room_members m ON m.room_id=r.id AND m.status='active' AND m.user_id=?
- WHERE r.id=h.room_id AND (r.media_version_id=v.id OR EXISTS(SELECT 1 FROM room_media_history rh WHERE rh.room_id=r.id AND rh.media_version_id=v.id))
- AND (a.peer_room_id=r.id OR a.owner_id=m.user_id OR a.publication_status='published'
- OR EXISTS(SELECT 1 FROM media_user_grants ug WHERE ug.asset_id=a.id AND ug.user_id=m.user_id)
- OR EXISTS(SELECT 1 FROM media_room_grants rg WHERE rg.asset_id=a.id AND rg.room_id=r.id)))`
-const publicVersion = "(a.publication_status='published' AND (v.lifecycle='active' OR v.was_public))"
-
-var accessible = "v.blocked=0 AND v.lifecycle IN ('active','history') AND v.status='ready' AND a.deleted_at_ms IS NULL AND a.playback_blocked=0 AND ((" + strings.Replace(directAccess, "a.publication_status='published'", publicVersion, 1) + ") OR " + strings.Replace(roomAccess, "a.publication_status='published'", publicVersion, 1) + ")"
+func resourceAccess(user, room string) string {
+	return `(r.status IN ('ready','degraded') AND (
+  (r.kind='external' AND r.visibility='public' AND r.rights_status='verified')
+  OR (r.kind='upload' AND v.status='ready' AND v.blocked=0 AND v.lifecycle IN ('active','history')
+      AND a.deleted_at_ms IS NULL AND a.playback_blocked=0 AND a.peer_room_id IS NULL
+      AND ((a.publication_status='published' AND (v.lifecycle='active' OR v.was_public))
+        OR a.owner_id=` + user + `
+        OR EXISTS(SELECT 1 FROM media_user_grants ug WHERE ug.asset_id=a.id AND ug.user_id=` + user + `)
+        OR (` + room + `<>'' AND EXISTS(SELECT 1 FROM media_room_grants rg WHERE rg.asset_id=a.id AND rg.room_id=` + room + `)
+          AND EXISTS(SELECT 1 FROM rooms rm JOIN room_members m ON m.room_id=rm.id AND m.user_id=` + user + ` AND m.status='active'
+            WHERE rm.id=` + room + ` AND (rm.playback_resource_id=r.id OR EXISTS(SELECT 1 FROM room_media_history rh WHERE rh.room_id=rm.id AND rh.playback_resource_id=r.id))))))
+  OR (r.kind='peer' AND v.status='ready' AND a.peer_room_id IS NOT NULL
+      AND ` + room + `<>'' AND EXISTS(SELECT 1 FROM rooms pr JOIN room_members m ON m.room_id=pr.id AND m.user_id=` + user + ` AND m.status='active'
+          WHERE pr.id=` + room + ` AND pr.id=a.peer_room_id
+            AND (pr.playback_resource_id=r.id OR EXISTS(SELECT 1 FROM room_media_history rh WHERE rh.room_id=pr.id AND rh.playback_resource_id=r.id))))
+))`
+}
 
 func (s *Service) Start(ctx context.Context, user string, in Start) error {
-	if !uuid.MatchString(in.ID) || !uuid.MatchString(in.Version) || in.Room != "" && !uuid.MatchString(in.Room) {
+	if in.PlaybackResourceID == "" {
+		in.PlaybackResourceID = in.VersionID
+	} else if in.VersionID != "" && in.VersionID != in.PlaybackResourceID {
+		return ErrInput
+	}
+	if !uuid.MatchString(in.ID) || !uuid.MatchString(in.PlaybackResourceID) || in.Room != "" && !uuid.MatchString(in.Room) {
 		return ErrInput
 	}
 	switch in.Source {
@@ -200,17 +215,33 @@ func (s *Service) Start(ctx context.Context, user string, in Start) error {
 	}
 	defer tx.Rollback()
 	var ok int
-	e = tx.QueryRowContext(ctx, `SELECT 1 FROM media_versions v JOIN media_assets a ON a.id=v.asset_id JOIN (SELECT ? AS room_id,? AS user_id) h ON TRUE WHERE v.id=? AND `+accessible+`
- AND (? NOT IN ('live','archive') OR EXISTS(SELECT 1 FROM rooms r JOIN room_members m ON m.room_id=r.id AND m.user_id=? AND m.status='active'
- WHERE r.id=h.room_id AND ((?='live' AND r.status='active' AND r.media_version_id=v.id) OR (?='archive' AND r.status='ended' AND EXISTS(SELECT 1 FROM room_media_history rh WHERE rh.room_id=r.id AND rh.media_version_id=v.id)))))`, in.Room, user, in.Version, user, user, user, in.Source, user, in.Source, in.Source).Scan(&ok)
+	e = tx.QueryRowContext(ctx, `SELECT 1 FROM playback_resources r
+ LEFT JOIN media_versions v ON v.playback_resource_id=r.id
+ LEFT JOIN media_assets a ON a.id=v.asset_id
+ CROSS JOIN (SELECT ? AS uid, ? AS rid) sc
+ WHERE r.id=? AND `+resourceAccess("sc.uid", "sc.rid"), user, in.Room, in.PlaybackResourceID).Scan(&ok)
 	if e != nil {
 		return e
 	}
-	_, e = tx.ExecContext(ctx, `INSERT INTO study_visits(id,user_id,version_id,room_id,source,last_seen_ms) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE id=VALUES(id)`, in.ID, user, in.Version, in.Room, in.Source, time.Now().UnixMilli())
+	if in.Source == "live" || in.Source == "archive" {
+		status := "active"
+		if in.Source == "archive" {
+			status = "ended"
+		}
+		e = tx.QueryRowContext(ctx, `SELECT 1 FROM rooms r JOIN room_members m ON m.room_id=r.id AND m.user_id=? AND m.status='active'
+ WHERE r.id=? AND r.status=? AND (
+   (?='live' AND r.playback_resource_id=?)
+   OR (?='archive' AND EXISTS(SELECT 1 FROM room_media_history h WHERE h.room_id=r.id AND h.playback_resource_id=?))
+ )`, user, in.Room, status, in.Source, in.PlaybackResourceID, in.Source, in.PlaybackResourceID).Scan(&ok)
+		if e != nil {
+			return e
+		}
+	}
+	_, e = tx.ExecContext(ctx, `INSERT INTO study_visits(id,user_id,playback_resource_id,room_id,source,last_seen_ms) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE id=VALUES(id)`, in.ID, user, in.PlaybackResourceID, in.Room, in.Source, time.Now().UnixMilli())
 	if e != nil {
 		return e
 	}
-	e = tx.QueryRowContext(ctx, "SELECT 1 FROM study_visits WHERE id=? AND user_id=? AND version_id=? AND room_id=? AND source=?", in.ID, user, in.Version, in.Room, in.Source).Scan(&ok)
+	e = tx.QueryRowContext(ctx, "SELECT 1 FROM study_visits WHERE id=? AND user_id=? AND playback_resource_id=? AND room_id=? AND source=?", in.ID, user, in.PlaybackResourceID, in.Room, in.Source).Scan(&ok)
 	if errors.Is(e, sql.ErrNoRows) {
 		return ErrConflict
 	}
@@ -228,12 +259,23 @@ func (s *Service) Progress(ctx context.Context, user, id string, p Progress) err
 		return e
 	}
 	defer tx.Rollback()
-	var duration, seq int64
-	var source string
-	e = tx.QueryRowContext(ctx, `SELECT v.duration_ms,h.seq,h.source FROM study_visits h JOIN media_versions v ON v.id=h.version_id JOIN media_assets a ON a.id=v.asset_id
- WHERE h.user_id=? AND h.id=? AND `+accessible+` FOR UPDATE`, user, id, user, user, user).Scan(&duration, &seq, &source)
+	var seq, position int64
+	var source, resource, room string
+	e = tx.QueryRowContext(ctx, "SELECT seq,position_ms,source,playback_resource_id,room_id FROM study_visits WHERE user_id=? AND id=? FOR UPDATE", user, id).Scan(&seq, &position, &source, &resource, &room)
 	if e != nil {
 		return e
+	}
+	var duration int64
+	e = tx.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(r.duration_ms,0),v.duration_ms,0) FROM playback_resources r
+ LEFT JOIN media_versions v ON v.playback_resource_id=r.id
+ LEFT JOIN media_assets a ON a.id=v.asset_id
+ CROSS JOIN (SELECT ? AS uid, ? AS rid) sc
+ WHERE r.id=? AND `+resourceAccess("sc.uid", "sc.rid"), user, room, resource).Scan(&duration)
+	if e != nil {
+		return e
+	}
+	if p.Seq <= seq {
+		return tx.Commit()
 	}
 	if source == "live" {
 		p.Position = 0
@@ -241,16 +283,14 @@ func (s *Service) Progress(ctx context.Context, user, id string, p Progress) err
 	if duration > 0 {
 		p.Position = min(duration, p.Position)
 	}
-	if p.Seq > seq {
-		_, e = tx.ExecContext(ctx, "UPDATE study_visits SET seq=?,position_ms=?,last_seen_ms=? WHERE user_id=? AND id=?", p.Seq, p.Position, time.Now().UnixMilli(), user, id)
-		if e != nil {
-			return e
-		}
+	_, e = tx.ExecContext(ctx, "UPDATE study_visits SET seq=?,position_ms=?,last_seen_ms=? WHERE user_id=? AND id=?", p.Seq, p.Position, time.Now().UnixMilli(), user, id)
+	if e != nil {
+		return e
 	}
 	return tx.Commit()
 }
 
-// History uses the newest personal playback instance for each version's resume position.
+// History uses the newest personal playback instance for each resource's resume position.
 // Late updates from an older instance therefore never take over the resume point.
 func (s *Service) History(ctx context.Context, user, one string, q url.Values) (Page, error) {
 	at, id, e := cursor(q.Get("cursor"))
@@ -270,12 +310,12 @@ func (s *Service) History(ctx context.Context, user, one string, q url.Values) (
 	if bounds[0] >= bounds[1] || utf8.RuneCountInString(term) > 200 {
 		return Page{}, ErrInput
 	}
-	rows, e := s.db.QueryContext(ctx, `SELECT id,IF(allowed,title,''),last_seen_ms,source,IF(allowed,version_id,''),IF(allowed,room_id,''),IF(allowed,resume_pos,0),IF(allowed,peer,FALSE) FROM (
- SELECT h.*,a.title,a.peer_room_id IS NOT NULL AS peer,(`+accessible+`) AS allowed,
- COALESCE((SELECT p.position_ms FROM study_visits p WHERE p.user_id=h.user_id AND p.version_id=h.version_id AND p.source<>'live' AND p.seq>0 ORDER BY p.visit_order DESC LIMIT 1),0) AS resume_pos
- FROM study_visits h JOIN media_versions v ON v.id=h.version_id JOIN media_assets a ON a.id=v.asset_id
+	rows, e := s.db.QueryContext(ctx, `SELECT id,IF(allowed,title,''),last_seen_ms,source,IF(allowed,playback_resource_id,''),IF(allowed,room_id,''),IF(allowed,resume_pos,0),IF(allowed,peer,FALSE) FROM (
+ SELECT h.*,COALESCE(NULLIF(a.title,''),r.title,'') AS title,a.peer_room_id IS NOT NULL AS peer,(`+resourceAccess("h.user_id", "h.room_id")+`) AS allowed,
+ COALESCE((SELECT p.position_ms FROM study_visits p WHERE p.user_id=h.user_id AND p.playback_resource_id=h.playback_resource_id AND p.source<>'live' AND p.seq>0 ORDER BY p.visit_order DESC LIMIT 1),0) AS resume_pos
+ FROM study_visits h JOIN playback_resources r ON r.id=h.playback_resource_id LEFT JOIN media_versions v ON v.playback_resource_id=r.id LEFT JOIN media_assets a ON a.id=v.asset_id
  WHERE h.user_id=? AND (?='' OR h.id=?) AND h.last_seen_ms>=? AND h.last_seen_ms<? AND (h.last_seen_ms,h.id)<(?,?)
- ) records WHERE (?='' OR (allowed AND LOCATE(?,title)>0)) ORDER BY last_seen_ms DESC,id DESC LIMIT 31`, user, user, user, user, one, one, bounds[0], bounds[1], at, id, term, term)
+ ) records WHERE (?='' OR (allowed AND LOCATE(?,title)>0)) ORDER BY last_seen_ms DESC,id DESC LIMIT 31`, user, one, one, bounds[0], bounds[1], at, id, term, term)
 	if e != nil {
 		return Page{}, e
 	}
@@ -283,7 +323,7 @@ func (s *Service) History(ctx context.Context, user, one string, q url.Values) (
 	items := []Item{}
 	for rows.Next() {
 		var i Item
-		if e = rows.Scan(&i.ID, &i.Title, &i.At, &i.Source, &i.Version, &i.Room, &i.Position, &i.Peer); e != nil {
+		if e = rows.Scan(&i.ID, &i.Title, &i.At, &i.Source, &i.PlaybackResourceID, &i.Room, &i.Position, &i.Peer); e != nil {
 			return Page{}, e
 		}
 		items = append(items, i)
