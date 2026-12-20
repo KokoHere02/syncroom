@@ -28,6 +28,116 @@ func (q *Queries) ClearCatalogWorkPrimary(ctx context.Context, workID string) er
 	return err
 }
 
+const countSourceReports = `-- name: CountSourceReports :one
+SELECT COUNT(*) FROM playback_source_reports WHERE source_id=? AND created_at_ms>=?
+`
+
+type CountSourceReportsParams struct {
+	SourceID    string
+	CreatedAtMs int64
+}
+
+func (q *Queries) CountSourceReports(ctx context.Context, arg CountSourceReportsParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countSourceReports, arg.SourceID, arg.CreatedAtMs)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const createCMSDynamicResource = `-- name: CreateCMSDynamicResource :execrows
+INSERT IGNORE INTO playback_cms_dynamic(
+  entry_key,work_id,cms_source_id,vod_id,episode_index,line_name,
+  resource_id,created_at_ms,updated_at_ms
+) VALUES (?,?,?,?,?,?,?,?,?)
+`
+
+type CreateCMSDynamicResourceParams struct {
+	EntryKey     string
+	WorkID       string
+	CmsSourceID  string
+	VodID        string
+	EpisodeIndex int32
+	LineName     string
+	ResourceID   string
+	CreatedAtMs  int64
+	UpdatedAtMs  int64
+}
+
+func (q *Queries) CreateCMSDynamicResource(ctx context.Context, arg CreateCMSDynamicResourceParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, createCMSDynamicResource,
+		arg.EntryKey,
+		arg.WorkID,
+		arg.CmsSourceID,
+		arg.VodID,
+		arg.EpisodeIndex,
+		arg.LineName,
+		arg.ResourceID,
+		arg.CreatedAtMs,
+		arg.UpdatedAtMs,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const createCMSImport = `-- name: CreateCMSImport :exec
+INSERT INTO playback_cms_imports(resource_id,cms_source_id,vod_id,episode_index,created_at_ms)
+VALUES (?,?,?,?,?)
+`
+
+type CreateCMSImportParams struct {
+	ResourceID   string
+	CmsSourceID  string
+	VodID        string
+	EpisodeIndex int32
+	CreatedAtMs  int64
+}
+
+func (q *Queries) CreateCMSImport(ctx context.Context, arg CreateCMSImportParams) error {
+	_, err := q.db.ExecContext(ctx, createCMSImport,
+		arg.ResourceID,
+		arg.CmsSourceID,
+		arg.VodID,
+		arg.EpisodeIndex,
+		arg.CreatedAtMs,
+	)
+	return err
+}
+
+const createCMSSource = `-- name: CreateCMSSource :exec
+INSERT INTO playback_cms_sources(
+  id,name,base_url,media_hosts,priority,enabled,health_status,created_at_ms,updated_at_ms
+) VALUES (?,?,?,?,?,?,?,?,?)
+`
+
+type CreateCMSSourceParams struct {
+	ID           string
+	Name         string
+	BaseUrl      string
+	MediaHosts   string
+	Priority     int32
+	Enabled      bool
+	HealthStatus string
+	CreatedAtMs  int64
+	UpdatedAtMs  int64
+}
+
+func (q *Queries) CreateCMSSource(ctx context.Context, arg CreateCMSSourceParams) error {
+	_, err := q.db.ExecContext(ctx, createCMSSource,
+		arg.ID,
+		arg.Name,
+		arg.BaseUrl,
+		arg.MediaHosts,
+		arg.Priority,
+		arg.Enabled,
+		arg.HealthStatus,
+		arg.CreatedAtMs,
+		arg.UpdatedAtMs,
+	)
+	return err
+}
+
 const createResource = `-- name: CreateResource :exec
 INSERT INTO playback_resources(
   id,kind,title,description,cover_url,duration_ms,status,visibility,rights_status,
@@ -124,27 +234,98 @@ func (q *Queries) CreateSource(ctx context.Context, arg CreateSourceParams) erro
 	return err
 }
 
-const failSourceProbe = `-- name: FailSourceProbe :exec
-UPDATE playback_sources
-SET status='unavailable',last_probe_at_ms=?,last_error_code=?,updated_at_ms=?
-WHERE id=?
+const deleteCMSConfirmation = `-- name: DeleteCMSConfirmation :exec
+DELETE FROM playback_cms_confirmations WHERE user_id=? AND work_id=? AND cms_source_id=?
 `
 
-type FailSourceProbeParams struct {
-	LastProbeAtMs int64
-	LastErrorCode string
-	UpdatedAtMs   int64
-	ID            string
+type DeleteCMSConfirmationParams struct {
+	UserID      string
+	WorkID      string
+	CmsSourceID string
 }
 
-func (q *Queries) FailSourceProbe(ctx context.Context, arg FailSourceProbeParams) error {
-	_, err := q.db.ExecContext(ctx, failSourceProbe,
-		arg.LastProbeAtMs,
-		arg.LastErrorCode,
-		arg.UpdatedAtMs,
-		arg.ID,
-	)
+func (q *Queries) DeleteCMSConfirmation(ctx context.Context, arg DeleteCMSConfirmationParams) error {
+	_, err := q.db.ExecContext(ctx, deleteCMSConfirmation, arg.UserID, arg.WorkID, arg.CmsSourceID)
 	return err
+}
+
+const deleteExternalResource = `-- name: DeleteExternalResource :exec
+DELETE FROM playback_resources WHERE id=? AND kind='external'
+`
+
+func (q *Queries) DeleteExternalResource(ctx context.Context, id string) error {
+	_, err := q.db.ExecContext(ctx, deleteExternalResource, id)
+	return err
+}
+
+const deleteOldSourceReports = `-- name: DeleteOldSourceReports :exec
+DELETE FROM playback_source_reports WHERE created_at_ms<?
+`
+
+func (q *Queries) DeleteOldSourceReports(ctx context.Context, createdAtMs int64) error {
+	_, err := q.db.ExecContext(ctx, deleteOldSourceReports, createdAtMs)
+	return err
+}
+
+const getCMSConfirmation = `-- name: GetCMSConfirmation :one
+SELECT user_id, work_id, cms_source_id, vod_id, created_at_ms, updated_at_ms FROM playback_cms_confirmations WHERE user_id=? AND work_id=? AND cms_source_id=?
+`
+
+type GetCMSConfirmationParams struct {
+	UserID      string
+	WorkID      string
+	CmsSourceID string
+}
+
+func (q *Queries) GetCMSConfirmation(ctx context.Context, arg GetCMSConfirmationParams) (PlaybackCmsConfirmation, error) {
+	row := q.db.QueryRowContext(ctx, getCMSConfirmation, arg.UserID, arg.WorkID, arg.CmsSourceID)
+	var i PlaybackCmsConfirmation
+	err := row.Scan(
+		&i.UserID,
+		&i.WorkID,
+		&i.CmsSourceID,
+		&i.VodID,
+		&i.CreatedAtMs,
+		&i.UpdatedAtMs,
+	)
+	return i, err
+}
+
+const getCMSDynamicResource = `-- name: GetCMSDynamicResource :one
+SELECT resource_id FROM playback_cms_dynamic WHERE entry_key=?
+`
+
+func (q *Queries) GetCMSDynamicResource(ctx context.Context, entryKey string) (string, error) {
+	row := q.db.QueryRowContext(ctx, getCMSDynamicResource, entryKey)
+	var resource_id string
+	err := row.Scan(&resource_id)
+	return resource_id, err
+}
+
+const getCMSSource = `-- name: GetCMSSource :one
+SELECT id, name, base_url, media_hosts, priority, enabled, health_status, last_probe_at_ms, last_ok_at_ms, last_error_code, last_error_message, consecutive_failures, created_at_ms, updated_at_ms FROM playback_cms_sources WHERE id=?
+`
+
+func (q *Queries) GetCMSSource(ctx context.Context, id string) (PlaybackCmsSource, error) {
+	row := q.db.QueryRowContext(ctx, getCMSSource, id)
+	var i PlaybackCmsSource
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.BaseUrl,
+		&i.MediaHosts,
+		&i.Priority,
+		&i.Enabled,
+		&i.HealthStatus,
+		&i.LastProbeAtMs,
+		&i.LastOkAtMs,
+		&i.LastErrorCode,
+		&i.LastErrorMessage,
+		&i.ConsecutiveFailures,
+		&i.CreatedAtMs,
+		&i.UpdatedAtMs,
+	)
+	return i, err
 }
 
 const getPublicResource = `-- name: GetPublicResource :one
@@ -206,8 +387,27 @@ func (q *Queries) GetResource(ctx context.Context, id string) (PlaybackResource,
 	return i, err
 }
 
+const getResourceCMSSource = `-- name: GetResourceCMSSource :one
+SELECT s.id AS cms_source_id,s.name AS cms_source_name
+FROM playback_cms_imports i
+JOIN playback_cms_sources s ON s.id=i.cms_source_id
+WHERE i.resource_id=?
+`
+
+type GetResourceCMSSourceRow struct {
+	CmsSourceID   string
+	CmsSourceName string
+}
+
+func (q *Queries) GetResourceCMSSource(ctx context.Context, resourceID string) (GetResourceCMSSourceRow, error) {
+	row := q.db.QueryRowContext(ctx, getResourceCMSSource, resourceID)
+	var i GetResourceCMSSourceRow
+	err := row.Scan(&i.CmsSourceID, &i.CmsSourceName)
+	return i, err
+}
+
 const getSource = `-- name: GetSource :one
-SELECT id, resource_id, provider, delivery, locator_type, locator, locator_hash, variant_label, width, height, bitrate_kbps, duration_ms, status, priority, last_probe_at_ms, last_ok_at_ms, last_error_code, created_at_ms, updated_at_ms FROM playback_sources WHERE id=? AND resource_id=?
+SELECT id, resource_id, provider, delivery, locator_type, locator, locator_hash, variant_label, width, height, bitrate_kbps, duration_ms, status, priority, last_probe_at_ms, last_ok_at_ms, last_error_code, consecutive_failures, unavailable_at_ms, created_at_ms, updated_at_ms FROM playback_sources WHERE id=? AND resource_id=?
 `
 
 type GetSourceParams struct {
@@ -236,10 +436,41 @@ func (q *Queries) GetSource(ctx context.Context, arg GetSourceParams) (PlaybackS
 		&i.LastProbeAtMs,
 		&i.LastOkAtMs,
 		&i.LastErrorCode,
+		&i.ConsecutiveFailures,
+		&i.UnavailableAtMs,
 		&i.CreatedAtMs,
 		&i.UpdatedAtMs,
 	)
 	return i, err
+}
+
+const insertSourceReport = `-- name: InsertSourceReport :execrows
+INSERT IGNORE INTO playback_source_reports(source_id,report_id,reporter_user_id,error_code,stage,created_at_ms)
+VALUES (?,?,?,?,?,?)
+`
+
+type InsertSourceReportParams struct {
+	SourceID       string
+	ReportID       string
+	ReporterUserID string
+	ErrorCode      string
+	Stage          string
+	CreatedAtMs    int64
+}
+
+func (q *Queries) InsertSourceReport(ctx context.Context, arg InsertSourceReportParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, insertSourceReport,
+		arg.SourceID,
+		arg.ReportID,
+		arg.ReporterUserID,
+		arg.ErrorCode,
+		arg.Stage,
+		arg.CreatedAtMs,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const linkCatalogEpisode = `-- name: LinkCatalogEpisode :exec
@@ -290,12 +521,15 @@ func (q *Queries) LinkCatalogWork(ctx context.Context, arg LinkCatalogWorkParams
 
 const listAdminResources = `-- name: ListAdminResources :many
 SELECT r.id, r.kind, r.title, r.description, r.cover_url, r.duration_ms, r.status, r.visibility, r.rights_status, r.license_code, r.license_url, r.attribution, r.source_page_url, r.revision, r.created_by_user_id, r.created_at_ms, r.updated_at_ms,COALESCE(s.provider,'') AS provider,COALESCE(s.delivery,'') AS delivery,
-  (SELECT COUNT(*) FROM playback_sources s3 WHERE s3.resource_id=r.id AND s3.status IN ('ready','degraded')) AS ready_sources
+  (SELECT COUNT(*) FROM playback_sources s3 WHERE s3.resource_id=r.id AND s3.status IN ('ready','degraded')) AS ready_sources,
+  COALESCE(cs.id,'') AS cms_source_id,COALESCE(cs.name,'') AS cms_source_name
 FROM playback_resources r
 LEFT JOIN playback_sources s ON s.id=(
   SELECT s2.id FROM playback_sources s2
   WHERE s2.resource_id=r.id ORDER BY s2.priority,s2.id LIMIT 1
 )
+LEFT JOIN playback_cms_imports ci ON ci.resource_id=r.id
+LEFT JOIN playback_cms_sources cs ON cs.id=ci.cms_source_id
 WHERE (?='' OR LOCATE(?,r.title)>0 OR LOCATE(?,r.attribution)>0)
   AND (?='' OR r.status=?)
   AND (?='' OR EXISTS(
@@ -335,6 +569,8 @@ type ListAdminResourcesRow struct {
 	Provider        string
 	Delivery        string
 	ReadySources    int64
+	CmsSourceID     string
+	CmsSourceName   string
 }
 
 func (q *Queries) ListAdminResources(ctx context.Context, arg ListAdminResourcesParams) ([]ListAdminResourcesRow, error) {
@@ -380,6 +616,8 @@ func (q *Queries) ListAdminResources(ctx context.Context, arg ListAdminResources
 			&i.Provider,
 			&i.Delivery,
 			&i.ReadySources,
+			&i.CmsSourceID,
+			&i.CmsSourceName,
 		); err != nil {
 			return nil, err
 		}
@@ -534,6 +772,201 @@ func (q *Queries) ListAvailableResources(ctx context.Context, arg ListAvailableR
 	return items, nil
 }
 
+const listCMSSources = `-- name: ListCMSSources :many
+SELECT id, name, base_url, media_hosts, priority, enabled, health_status, last_probe_at_ms, last_ok_at_ms, last_error_code, last_error_message, consecutive_failures, created_at_ms, updated_at_ms FROM playback_cms_sources ORDER BY priority,id
+`
+
+func (q *Queries) ListCMSSources(ctx context.Context) ([]PlaybackCmsSource, error) {
+	rows, err := q.db.QueryContext(ctx, listCMSSources)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []PlaybackCmsSource
+	for rows.Next() {
+		var i PlaybackCmsSource
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.BaseUrl,
+			&i.MediaHosts,
+			&i.Priority,
+			&i.Enabled,
+			&i.HealthStatus,
+			&i.LastProbeAtMs,
+			&i.LastOkAtMs,
+			&i.LastErrorCode,
+			&i.LastErrorMessage,
+			&i.ConsecutiveFailures,
+			&i.CreatedAtMs,
+			&i.UpdatedAtMs,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDueCMSSources = `-- name: ListDueCMSSources :many
+SELECT id, name, base_url, media_hosts, priority, enabled, health_status, last_probe_at_ms, last_ok_at_ms, last_error_code, last_error_message, consecutive_failures, created_at_ms, updated_at_ms FROM playback_cms_sources
+WHERE enabled=1 AND (
+  (health_status IN ('unknown','healthy') AND last_probe_at_ms<=?)
+  OR (health_status='unavailable' AND last_probe_at_ms<=?)
+)
+ORDER BY priority,last_probe_at_ms,id LIMIT ?
+`
+
+type ListDueCMSSourcesParams struct {
+	HealthyBeforeMs int64
+	RetryBeforeMs   int64
+	Limit           int32
+}
+
+func (q *Queries) ListDueCMSSources(ctx context.Context, arg ListDueCMSSourcesParams) ([]PlaybackCmsSource, error) {
+	rows, err := q.db.QueryContext(ctx, listDueCMSSources, arg.HealthyBeforeMs, arg.RetryBeforeMs, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []PlaybackCmsSource
+	for rows.Next() {
+		var i PlaybackCmsSource
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.BaseUrl,
+			&i.MediaHosts,
+			&i.Priority,
+			&i.Enabled,
+			&i.HealthStatus,
+			&i.LastProbeAtMs,
+			&i.LastOkAtMs,
+			&i.LastErrorCode,
+			&i.LastErrorMessage,
+			&i.ConsecutiveFailures,
+			&i.CreatedAtMs,
+			&i.UpdatedAtMs,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDueProbeSources = `-- name: ListDueProbeSources :many
+SELECT id, resource_id, provider, delivery, locator_type, locator, locator_hash, variant_label, width, height, bitrate_kbps, duration_ms, status, priority, last_probe_at_ms, last_ok_at_ms, last_error_code, consecutive_failures, unavailable_at_ms, created_at_ms, updated_at_ms FROM playback_sources
+WHERE (status IN ('ready','degraded') AND last_probe_at_ms<=?)
+   OR (status='unavailable' AND unavailable_at_ms>0 AND unavailable_at_ms<=?)
+ORDER BY last_probe_at_ms,id LIMIT ?
+`
+
+type ListDueProbeSourcesParams struct {
+	ReadyBeforeMs int64
+	RetryBeforeMs int64
+	Limit         int32
+}
+
+func (q *Queries) ListDueProbeSources(ctx context.Context, arg ListDueProbeSourcesParams) ([]PlaybackSource, error) {
+	rows, err := q.db.QueryContext(ctx, listDueProbeSources, arg.ReadyBeforeMs, arg.RetryBeforeMs, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []PlaybackSource
+	for rows.Next() {
+		var i PlaybackSource
+		if err := rows.Scan(
+			&i.ID,
+			&i.ResourceID,
+			&i.Provider,
+			&i.Delivery,
+			&i.LocatorType,
+			&i.Locator,
+			&i.LocatorHash,
+			&i.VariantLabel,
+			&i.Width,
+			&i.Height,
+			&i.BitrateKbps,
+			&i.DurationMs,
+			&i.Status,
+			&i.Priority,
+			&i.LastProbeAtMs,
+			&i.LastOkAtMs,
+			&i.LastErrorCode,
+			&i.ConsecutiveFailures,
+			&i.UnavailableAtMs,
+			&i.CreatedAtMs,
+			&i.UpdatedAtMs,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listEnabledCMSSources = `-- name: ListEnabledCMSSources :many
+SELECT id, name, base_url, media_hosts, priority, enabled, health_status, last_probe_at_ms, last_ok_at_ms, last_error_code, last_error_message, consecutive_failures, created_at_ms, updated_at_ms FROM playback_cms_sources WHERE enabled=1 ORDER BY priority,id
+`
+
+func (q *Queries) ListEnabledCMSSources(ctx context.Context) ([]PlaybackCmsSource, error) {
+	rows, err := q.db.QueryContext(ctx, listEnabledCMSSources)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []PlaybackCmsSource
+	for rows.Next() {
+		var i PlaybackCmsSource
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.BaseUrl,
+			&i.MediaHosts,
+			&i.Priority,
+			&i.Enabled,
+			&i.HealthStatus,
+			&i.LastProbeAtMs,
+			&i.LastOkAtMs,
+			&i.LastErrorCode,
+			&i.LastErrorMessage,
+			&i.ConsecutiveFailures,
+			&i.CreatedAtMs,
+			&i.UpdatedAtMs,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listEpisodeResources = `-- name: ListEpisodeResources :many
 SELECT r.id,r.kind,r.title,r.description,r.cover_url,r.duration_ms,r.status,r.visibility,
   r.rights_status,r.license_code,r.license_url,r.attribution,r.source_page_url,r.revision,
@@ -594,40 +1027,6 @@ func (q *Queries) ListEpisodeResources(ctx context.Context, episodeID string) ([
 			&i.Provider,
 			&i.Delivery,
 		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listProbeTargets = `-- name: ListProbeTargets :many
-SELECT id,resource_id FROM playback_sources
-WHERE status IN ('ready','degraded')
-ORDER BY last_probe_at_ms,id LIMIT ?
-`
-
-type ListProbeTargetsRow struct {
-	ID         string
-	ResourceID string
-}
-
-func (q *Queries) ListProbeTargets(ctx context.Context, limit int32) ([]ListProbeTargetsRow, error) {
-	rows, err := q.db.QueryContext(ctx, listProbeTargets, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListProbeTargetsRow
-	for rows.Next() {
-		var i ListProbeTargetsRow
-		if err := rows.Scan(&i.ID, &i.ResourceID); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -753,7 +1152,7 @@ func (q *Queries) ListPublicResources(ctx context.Context, arg ListPublicResourc
 }
 
 const listReadySources = `-- name: ListReadySources :many
-SELECT id, resource_id, provider, delivery, locator_type, locator, locator_hash, variant_label, width, height, bitrate_kbps, duration_ms, status, priority, last_probe_at_ms, last_ok_at_ms, last_error_code, created_at_ms, updated_at_ms FROM playback_sources WHERE resource_id=? AND status IN ('ready','degraded') ORDER BY priority,id
+SELECT id, resource_id, provider, delivery, locator_type, locator, locator_hash, variant_label, width, height, bitrate_kbps, duration_ms, status, priority, last_probe_at_ms, last_ok_at_ms, last_error_code, consecutive_failures, unavailable_at_ms, created_at_ms, updated_at_ms FROM playback_sources WHERE resource_id=? AND status IN ('ready','degraded') ORDER BY priority,id
 `
 
 func (q *Queries) ListReadySources(ctx context.Context, resourceID string) ([]PlaybackSource, error) {
@@ -783,6 +1182,8 @@ func (q *Queries) ListReadySources(ctx context.Context, resourceID string) ([]Pl
 			&i.LastProbeAtMs,
 			&i.LastOkAtMs,
 			&i.LastErrorCode,
+			&i.ConsecutiveFailures,
+			&i.UnavailableAtMs,
 			&i.CreatedAtMs,
 			&i.UpdatedAtMs,
 		); err != nil {
@@ -800,7 +1201,7 @@ func (q *Queries) ListReadySources(ctx context.Context, resourceID string) ([]Pl
 }
 
 const listSources = `-- name: ListSources :many
-SELECT id, resource_id, provider, delivery, locator_type, locator, locator_hash, variant_label, width, height, bitrate_kbps, duration_ms, status, priority, last_probe_at_ms, last_ok_at_ms, last_error_code, created_at_ms, updated_at_ms FROM playback_sources WHERE resource_id=? ORDER BY priority,id
+SELECT id, resource_id, provider, delivery, locator_type, locator, locator_hash, variant_label, width, height, bitrate_kbps, duration_ms, status, priority, last_probe_at_ms, last_ok_at_ms, last_error_code, consecutive_failures, unavailable_at_ms, created_at_ms, updated_at_ms FROM playback_sources WHERE resource_id=? ORDER BY priority,id
 `
 
 func (q *Queries) ListSources(ctx context.Context, resourceID string) ([]PlaybackSource, error) {
@@ -830,6 +1231,8 @@ func (q *Queries) ListSources(ctx context.Context, resourceID string) ([]Playbac
 			&i.LastProbeAtMs,
 			&i.LastOkAtMs,
 			&i.LastErrorCode,
+			&i.ConsecutiveFailures,
+			&i.UnavailableAtMs,
 			&i.CreatedAtMs,
 			&i.UpdatedAtMs,
 		); err != nil {
@@ -948,6 +1351,24 @@ func (q *Queries) LockResource(ctx context.Context, id string) (PlaybackResource
 	return i, err
 }
 
+const setCMSSourceEnabled = `-- name: SetCMSSourceEnabled :execrows
+UPDATE playback_cms_sources SET enabled=?,updated_at_ms=? WHERE id=?
+`
+
+type SetCMSSourceEnabledParams struct {
+	Enabled     bool
+	UpdatedAtMs int64
+	ID          string
+}
+
+func (q *Queries) SetCMSSourceEnabled(ctx context.Context, arg SetCMSSourceEnabledParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setCMSSourceEnabled, arg.Enabled, arg.UpdatedAtMs, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const setResourceStatus = `-- name: SetResourceStatus :exec
 UPDATE playback_resources SET status=?,revision=revision+1,updated_at_ms=? WHERE id=?
 `
@@ -963,8 +1384,40 @@ func (q *Queries) SetResourceStatus(ctx context.Context, arg SetResourceStatusPa
 	return err
 }
 
+const setSourceBlocked = `-- name: SetSourceBlocked :exec
+UPDATE playback_sources SET status='blocked',unavailable_at_ms=0,updated_at_ms=? WHERE id=? AND resource_id=?
+`
+
+type SetSourceBlockedParams struct {
+	UpdatedAtMs int64
+	ID          string
+	ResourceID  string
+}
+
+func (q *Queries) SetSourceBlocked(ctx context.Context, arg SetSourceBlockedParams) error {
+	_, err := q.db.ExecContext(ctx, setSourceBlocked, arg.UpdatedAtMs, arg.ID, arg.ResourceID)
+	return err
+}
+
+const setSourceEnabled = `-- name: SetSourceEnabled :exec
+UPDATE playback_sources
+SET status='candidate',consecutive_failures=0,unavailable_at_ms=0,updated_at_ms=?
+WHERE id=? AND resource_id=? AND status='blocked'
+`
+
+type SetSourceEnabledParams struct {
+	UpdatedAtMs int64
+	ID          string
+	ResourceID  string
+}
+
+func (q *Queries) SetSourceEnabled(ctx context.Context, arg SetSourceEnabledParams) error {
+	_, err := q.db.ExecContext(ctx, setSourceEnabled, arg.UpdatedAtMs, arg.ID, arg.ResourceID)
+	return err
+}
+
 const sourceByHash = `-- name: SourceByHash :one
-SELECT id, resource_id, provider, delivery, locator_type, locator, locator_hash, variant_label, width, height, bitrate_kbps, duration_ms, status, priority, last_probe_at_ms, last_ok_at_ms, last_error_code, created_at_ms, updated_at_ms FROM playback_sources WHERE resource_id=? AND locator_hash=?
+SELECT id, resource_id, provider, delivery, locator_type, locator, locator_hash, variant_label, width, height, bitrate_kbps, duration_ms, status, priority, last_probe_at_ms, last_ok_at_ms, last_error_code, consecutive_failures, unavailable_at_ms, created_at_ms, updated_at_ms FROM playback_sources WHERE resource_id=? AND locator_hash=?
 `
 
 type SourceByHashParams struct {
@@ -993,6 +1446,8 @@ func (q *Queries) SourceByHash(ctx context.Context, arg SourceByHashParams) (Pla
 		&i.LastProbeAtMs,
 		&i.LastOkAtMs,
 		&i.LastErrorCode,
+		&i.ConsecutiveFailures,
+		&i.UnavailableAtMs,
 		&i.CreatedAtMs,
 		&i.UpdatedAtMs,
 	)
@@ -1024,6 +1479,93 @@ type UnlinkCatalogWorkParams struct {
 
 func (q *Queries) UnlinkCatalogWork(ctx context.Context, arg UnlinkCatalogWorkParams) error {
 	_, err := q.db.ExecContext(ctx, unlinkCatalogWork, arg.WorkID, arg.ResourceID)
+	return err
+}
+
+const updateBlockedSourceProbe = `-- name: UpdateBlockedSourceProbe :exec
+UPDATE playback_sources
+SET last_probe_at_ms=?,last_ok_at_ms=?,last_error_code=?,updated_at_ms=?
+WHERE id=? AND status='blocked'
+`
+
+type UpdateBlockedSourceProbeParams struct {
+	LastProbeAtMs int64
+	LastOkAtMs    int64
+	LastErrorCode string
+	UpdatedAtMs   int64
+	ID            string
+}
+
+func (q *Queries) UpdateBlockedSourceProbe(ctx context.Context, arg UpdateBlockedSourceProbeParams) error {
+	_, err := q.db.ExecContext(ctx, updateBlockedSourceProbe,
+		arg.LastProbeAtMs,
+		arg.LastOkAtMs,
+		arg.LastErrorCode,
+		arg.UpdatedAtMs,
+		arg.ID,
+	)
+	return err
+}
+
+const updateCMSSource = `-- name: UpdateCMSSource :execrows
+UPDATE playback_cms_sources
+SET name=?,base_url=?,media_hosts=?,priority=?,updated_at_ms=?
+WHERE id=?
+`
+
+type UpdateCMSSourceParams struct {
+	Name        string
+	BaseUrl     string
+	MediaHosts  string
+	Priority    int32
+	UpdatedAtMs int64
+	ID          string
+}
+
+func (q *Queries) UpdateCMSSource(ctx context.Context, arg UpdateCMSSourceParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateCMSSource,
+		arg.Name,
+		arg.BaseUrl,
+		arg.MediaHosts,
+		arg.Priority,
+		arg.UpdatedAtMs,
+		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const updateCMSSourceHealth = `-- name: UpdateCMSSourceHealth :exec
+UPDATE playback_cms_sources
+SET health_status=?,last_probe_at_ms=?,last_ok_at_ms=?,last_error_code=?,last_error_message=?,
+    consecutive_failures=?,updated_at_ms=?
+WHERE id=?
+`
+
+type UpdateCMSSourceHealthParams struct {
+	HealthStatus        string
+	LastProbeAtMs       int64
+	LastOkAtMs          int64
+	LastErrorCode       string
+	LastErrorMessage    string
+	ConsecutiveFailures int32
+	UpdatedAtMs         int64
+	ID                  string
+}
+
+func (q *Queries) UpdateCMSSourceHealth(ctx context.Context, arg UpdateCMSSourceHealthParams) error {
+	_, err := q.db.ExecContext(ctx, updateCMSSourceHealth,
+		arg.HealthStatus,
+		arg.LastProbeAtMs,
+		arg.LastOkAtMs,
+		arg.LastErrorCode,
+		arg.LastErrorMessage,
+		arg.ConsecutiveFailures,
+		arg.UpdatedAtMs,
+		arg.ID,
+	)
 	return err
 }
 
@@ -1091,27 +1633,30 @@ func (q *Queries) UpdateResourceProbe(ctx context.Context, arg UpdateResourcePro
 	return err
 }
 
-const updateSourceProbe = `-- name: UpdateSourceProbe :exec
+const updateSourceHealth = `-- name: UpdateSourceHealth :exec
 UPDATE playback_sources
-SET status=?,duration_ms=?,width=?,height=?,bitrate_kbps=?,last_probe_at_ms=?,last_ok_at_ms=?,last_error_code=?,updated_at_ms=?
-WHERE id=?
+SET status=?,duration_ms=?,width=?,height=?,bitrate_kbps=?,last_probe_at_ms=?,last_ok_at_ms=?,last_error_code=?,
+    consecutive_failures=?,unavailable_at_ms=?,updated_at_ms=?
+WHERE id=? AND status<>'blocked'
 `
 
-type UpdateSourceProbeParams struct {
-	Status        string
-	DurationMs    int64
-	Width         int32
-	Height        int32
-	BitrateKbps   int32
-	LastProbeAtMs int64
-	LastOkAtMs    int64
-	LastErrorCode string
-	UpdatedAtMs   int64
-	ID            string
+type UpdateSourceHealthParams struct {
+	Status              string
+	DurationMs          int64
+	Width               int32
+	Height              int32
+	BitrateKbps         int32
+	LastProbeAtMs       int64
+	LastOkAtMs          int64
+	LastErrorCode       string
+	ConsecutiveFailures int32
+	UnavailableAtMs     int64
+	UpdatedAtMs         int64
+	ID                  string
 }
 
-func (q *Queries) UpdateSourceProbe(ctx context.Context, arg UpdateSourceProbeParams) error {
-	_, err := q.db.ExecContext(ctx, updateSourceProbe,
+func (q *Queries) UpdateSourceHealth(ctx context.Context, arg UpdateSourceHealthParams) error {
+	_, err := q.db.ExecContext(ctx, updateSourceHealth,
 		arg.Status,
 		arg.DurationMs,
 		arg.Width,
@@ -1120,29 +1665,62 @@ func (q *Queries) UpdateSourceProbe(ctx context.Context, arg UpdateSourceProbePa
 		arg.LastProbeAtMs,
 		arg.LastOkAtMs,
 		arg.LastErrorCode,
+		arg.ConsecutiveFailures,
+		arg.UnavailableAtMs,
 		arg.UpdatedAtMs,
 		arg.ID,
 	)
 	return err
 }
 
-const updateSourceStatus = `-- name: UpdateSourceStatus :exec
-UPDATE playback_sources SET status=?,last_error_code=?,updated_at_ms=? WHERE id=?
+const updateSourcePriority = `-- name: UpdateSourcePriority :execrows
+UPDATE playback_sources SET priority=?,updated_at_ms=? WHERE id=? AND resource_id=?
 `
 
-type UpdateSourceStatusParams struct {
-	Status        string
-	LastErrorCode string
-	UpdatedAtMs   int64
-	ID            string
+type UpdateSourcePriorityParams struct {
+	Priority    int32
+	UpdatedAtMs int64
+	ID          string
+	ResourceID  string
 }
 
-func (q *Queries) UpdateSourceStatus(ctx context.Context, arg UpdateSourceStatusParams) error {
-	_, err := q.db.ExecContext(ctx, updateSourceStatus,
-		arg.Status,
-		arg.LastErrorCode,
+func (q *Queries) UpdateSourcePriority(ctx context.Context, arg UpdateSourcePriorityParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateSourcePriority,
+		arg.Priority,
 		arg.UpdatedAtMs,
 		arg.ID,
+		arg.ResourceID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const upsertCMSConfirmation = `-- name: UpsertCMSConfirmation :exec
+INSERT INTO playback_cms_confirmations(
+  user_id,work_id,cms_source_id,vod_id,created_at_ms,updated_at_ms
+) VALUES (?,?,?,?,?,?)
+ON DUPLICATE KEY UPDATE vod_id=VALUES(vod_id),updated_at_ms=VALUES(updated_at_ms)
+`
+
+type UpsertCMSConfirmationParams struct {
+	UserID      string
+	WorkID      string
+	CmsSourceID string
+	VodID       string
+	CreatedAtMs int64
+	UpdatedAtMs int64
+}
+
+func (q *Queries) UpsertCMSConfirmation(ctx context.Context, arg UpsertCMSConfirmationParams) error {
+	_, err := q.db.ExecContext(ctx, upsertCMSConfirmation,
+		arg.UserID,
+		arg.WorkID,
+		arg.CmsSourceID,
+		arg.VodID,
+		arg.CreatedAtMs,
+		arg.UpdatedAtMs,
 	)
 	return err
 }

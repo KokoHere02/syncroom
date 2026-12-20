@@ -208,6 +208,9 @@ func run(ctx context.Context, addr string) error {
 		statsDone := make(chan struct{})
 		go func() { defer close(statsDone); ops.Run(workerCtx) }()
 		defer func() { cancel(); <-statsDone }()
+		healthDone := make(chan struct{})
+		go func() { defer close(healthDone); playbacks.RunHealth(workerCtx) }()
+		defer func() { cancel(); <-healthDone }()
 		defer func() { cancel(); <-done }()
 	}
 	var space *personal.Service

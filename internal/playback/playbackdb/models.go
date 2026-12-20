@@ -8,6 +8,32 @@ import (
 	"database/sql"
 )
 
+type PlaybackCmsConfirmation struct {
+	UserID      string
+	WorkID      string
+	CmsSourceID string
+	VodID       string
+	CreatedAtMs int64
+	UpdatedAtMs int64
+}
+
+type PlaybackCmsSource struct {
+	ID                  string
+	Name                string
+	BaseUrl             string
+	MediaHosts          string
+	Priority            int32
+	Enabled             bool
+	HealthStatus        string
+	LastProbeAtMs       int64
+	LastOkAtMs          int64
+	LastErrorCode       string
+	LastErrorMessage    string
+	ConsecutiveFailures int32
+	CreatedAtMs         int64
+	UpdatedAtMs         int64
+}
+
 type PlaybackResource struct {
 	// 房间与播放共用的内容锚点 ID
 	ID              string
@@ -30,23 +56,25 @@ type PlaybackResource struct {
 }
 
 type PlaybackSource struct {
-	ID            string
-	ResourceID    string
-	Provider      string
-	Delivery      string
-	LocatorType   string
-	Locator       string
-	LocatorHash   string
-	VariantLabel  string
-	Width         int32
-	Height        int32
-	BitrateKbps   int32
-	DurationMs    int64
-	Status        string
-	Priority      int32
-	LastProbeAtMs int64
-	LastOkAtMs    int64
-	LastErrorCode string
-	CreatedAtMs   int64
-	UpdatedAtMs   int64
+	ID                  string
+	ResourceID          string
+	Provider            string
+	Delivery            string
+	LocatorType         string
+	Locator             string
+	LocatorHash         string
+	VariantLabel        string
+	Width               int32
+	Height              int32
+	BitrateKbps         int32
+	DurationMs          int64
+	Status              string
+	Priority            int32
+	LastProbeAtMs       int64
+	LastOkAtMs          int64
+	LastErrorCode       string
+	ConsecutiveFailures int32
+	UnavailableAtMs     int64
+	CreatedAtMs         int64
+	UpdatedAtMs         int64
 }

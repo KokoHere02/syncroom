@@ -51,7 +51,8 @@ func TestValidateRemoteURL(t *testing.T) {
 			t.Fatalf("accepted invalid URL %q", raw)
 		}
 	}
-	if _, err := strict.validateRemoteURL("https://evil.test/x.mp4", func(host string) bool { return hostAllowed("cs50", host) }); err == nil {
+	if _, err := strict.validateRemoteURL("https://evil.test/x.mp4", func(host string) bool { return hostAllowed("cs50", host) }); !hasCode(err, "PLAYBACK_HOST_NOT_ALLOWED") ||
+		!strings.Contains(err.Error(), "evil.test") {
 		t.Fatal("accepted host outside provider allowlist")
 	}
 }
@@ -136,6 +137,9 @@ func TestProbeMP4Range(t *testing.T) {
 		case "no-range":
 			w.Header().Set("Content-Type", "video/mp4")
 			w.WriteHeader(http.StatusOK)
+		case "html-full":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
 		case "html":
 			w.Header().Set("Content-Type", "text/html")
 			w.WriteHeader(http.StatusPartialContent)
@@ -151,6 +155,10 @@ func TestProbeMP4Range(t *testing.T) {
 	if _, err := s.probeMediaURL(context.Background(), server.URL+"/video.mp4", "mp4", nil); !hasCode(err, "PLAYBACK_RANGE_UNSUPPORTED") {
 		t.Fatal("expected range failure", err)
 	}
+	mode = "html-full"
+	if _, err := s.probeMediaURL(context.Background(), server.URL+"/video.mp4", "mp4", nil); !hasCode(err, "PLAYBACK_CONTENT_TYPE") {
+		t.Fatal("expected HTML page to fail content type before range check", err)
+	}
 	mode = "html"
 	if _, err := s.probeMediaURL(context.Background(), server.URL+"/video.mp4", "mp4", nil); !hasCode(err, "PLAYBACK_CONTENT_TYPE") {
 		t.Fatal("expected content type failure", err)
@@ -163,6 +171,49 @@ func TestProbeMP4Range(t *testing.T) {
 func hasCode(err error, code string) bool {
 	var fault *Fault
 	return errors.As(err, &fault) && fault.Code == code
+}
+
+type timeoutProbeError struct{}
+
+func (timeoutProbeError) Error() string   { return "timeout" }
+func (timeoutProbeError) Timeout() bool   { return true }
+func (timeoutProbeError) Temporary() bool { return true }
+
+func TestProbeClientErrorReportsHostTimeout(t *testing.T) {
+	err := probeClientError(
+		context.Background(),
+		timeoutProbeError{},
+		"读取 HLS 分片超时（cdn.example）",
+		"无法读取 HLS 分片（cdn.example）",
+	)
+	if !hasCode(err, "PLAYBACK_PROBE_FAILED") || !strings.Contains(err.Error(), "cdn.example") ||
+		!strings.Contains(err.Error(), "超时") {
+		t.Fatalf("probe error = %v", err)
+	}
+}
+
+func TestPlaybackProxyAndUserAgent(t *testing.T) {
+	var gotUA, gotHost, gotRange string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		gotHost = r.Host
+		gotRange = r.Header.Get("Range")
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Range", "bytes 0-1023/120000")
+		w.WriteHeader(http.StatusPartialContent)
+	}))
+	defer proxy.Close()
+	t.Setenv("PLAYBACK_PROXY_URL", proxy.URL)
+
+	service := &Service{client: newSafeHTTPClient(true), allowInsecure: true}
+	policy := func(host string) bool { return host == "media.test" }
+	err := service.probeMP4Range(context.Background(), "http://media.test/video.mp4", policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotUA != playbackUserAgent || gotHost != "media.test" || gotRange != "bytes=0-1023" {
+		t.Fatalf("proxied request = ua %q, host %q, range %q", gotUA, gotHost, gotRange)
+	}
 }
 
 func TestProbeHLSPicksHighestVariantAndRejectsLive(t *testing.T) {

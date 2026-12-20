@@ -37,6 +37,7 @@ var providers = map[string]providerSpec{
 	"mit_ocw":          {Label: "MIT OCW", Hosts: []string{"ocw.mit.edu", "archive.org"}},
 	"internet_archive": {Label: "Internet Archive", Hosts: []string{"archive.org"}},
 	"blender":          {Label: "Blender Open Movies", Hosts: []string{"blender.org"}},
+	"maccms":           {Label: "CMS 采集源", Hosts: nil},
 }
 
 func providerLabel(provider string) string {
@@ -51,13 +52,35 @@ func hostAllowed(provider, host string) bool {
 	if !ok {
 		return false
 	}
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	for _, allowed := range spec.Hosts {
-		if host == allowed || strings.HasSuffix(host, "."+allowed) {
+	return hostMatchesAny(host, spec.Hosts)
+}
+
+func hostMatchesAny(host string, allowed []string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "" {
+		return false
+	}
+	for _, suffix := range allowed {
+		suffix = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(suffix)), "*.")
+		suffix = strings.TrimPrefix(suffix, ".")
+		if suffix != "" && (host == suffix || strings.HasSuffix(host, "."+suffix)) {
 			return true
 		}
 	}
 	return false
+}
+
+func (s *Service) hostAllowed(provider, host string) bool {
+	if provider == "maccms" {
+		if s == nil {
+			return false
+		}
+		s.cmsHostsMu.RLock()
+		hosts := s.cmsHosts
+		s.cmsHostsMu.RUnlock()
+		return hostMatchesAny(host, hosts)
+	}
+	return hostAllowed(provider, host)
 }
 
 func (s *Service) validateRemoteURL(raw string, checkHost func(string) bool) (*url.URL, error) {
@@ -69,7 +92,8 @@ func (s *Service) validateRemoteURL(raw string, checkHost func(string) bool) (*u
 		return nil, sourceFault("PLAYBACK_HTTPS_REQUIRED", "外部播放来源必须使用 HTTPS", 400)
 	}
 	if checkHost != nil && !checkHost(strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))) {
-		return nil, sourceFault("PLAYBACK_HOST_NOT_ALLOWED", "该地址不属于所选内容提供方", 400)
+		host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+		return nil, sourceFault("PLAYBACK_HOST_NOT_ALLOWED", "播放来源域名 "+host+" 不在允许的域名范围内", 400)
 	}
 	return u, nil
 }
@@ -78,10 +102,10 @@ func (s *Service) resolveLocator(ctx context.Context, provider, locatorType, loc
 	if provider == "cos" {
 		return locator, nil
 	}
-	ctx = withHostPolicy(ctx, func(host string) bool { return hostAllowed(provider, host) })
+	ctx = withHostPolicy(ctx, func(host string) bool { return s.hostAllowed(provider, host) })
 	switch locatorType {
 	case "url":
-		u, err := s.validateRemoteURL(locator, func(host string) bool { return hostAllowed(provider, host) })
+		u, err := s.validateRemoteURL(locator, func(host string) bool { return s.hostAllowed(provider, host) })
 		if err != nil {
 			return "", err
 		}
@@ -130,7 +154,7 @@ func (s *Service) resolveInternetArchive(ctx context.Context, locator string) (s
 		return archiveDownloadURL(identifier, file), nil
 	}
 	metaURL := (&url.URL{Scheme: "https", Host: "archive.org", Path: path.Join("/metadata", identifier)}).String()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
+	req, err := newPlaybackRequest(ctx, http.MethodGet, metaURL)
 	if err != nil {
 		return "", err
 	}
@@ -194,6 +218,9 @@ func validateSourceInput(provider, delivery, locatorType, locator string) error 
 	}
 	if locatorType == "external_id" && provider != "internet_archive" {
 		return sourceFault("PLAYBACK_LOCATOR_UNSUPPORTED", "该提供方暂只支持直接媒体地址", 400)
+	}
+	if provider == "maccms" && locatorType != "url" {
+		return sourceFault("PLAYBACK_LOCATOR_UNSUPPORTED", "CMS 来源必须使用直接媒体地址", 400)
 	}
 	return nil
 }

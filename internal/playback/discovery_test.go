@@ -1,0 +1,151 @@
+package playback
+
+import (
+	"net/url"
+	"strings"
+	"testing"
+)
+
+func TestNormalizeTitleAndSearchKeywords(t *testing.T) {
+	if got := normalizeTitle("  【鬼滅之刃】 第一季！ "); got != "鬼灭之刃第一季" {
+		t.Fatalf("normalizeTitle = %q", got)
+	}
+	work := catalogWorkLookup{
+		Title: "鬼灭之刃", OriginalTitle: "鬼滅の刃",
+		Aliases: "鬼灭,Kimetsu no Yaiba,炭治郎,第四个别名,第五个别名",
+	}
+	keywords := workSearchKeywords(work)
+	if len(keywords) != 5 {
+		t.Fatalf("keyword count = %d, keywords = %v", len(keywords), keywords)
+	}
+	if keywords[0] != "鬼灭之刃" || keywords[1] != "鬼滅の刃" || keywords[2] != "鬼灭" {
+		t.Fatalf("unexpected keywords = %v", keywords)
+	}
+	if got := splitWorkAliases("甲，乙、丙;丁/戊|己"); len(got) != 6 {
+		t.Fatalf("aliases = %v", got)
+	}
+}
+
+func TestScoreAndClassifyWorkMatches(t *testing.T) {
+	work := catalogWorkLookup{
+		ID: "work", Title: "鬼灭之刃", OriginalTitle: "Kimetsu no Yaiba",
+		Aliases: "炭治郎, Demon Slayer", ReleaseYear: 2019,
+	}
+	exact := macCMSVideo{
+		ID: "101", Name: "鬼灭之刃", En: "Demon Slayer", Year: "2019",
+	}
+	score := scoreCMSVideo(exact, work, catalogWorkNames(work))
+	if score < 1 {
+		t.Fatalf("exact score = %.4f", score)
+	}
+	wrongYear := exact
+	wrongYear.Year = "2005"
+	if penalized := scoreCMSVideo(wrongYear, work, catalogWorkNames(work)); penalized >= score-0.1 {
+		t.Fatalf("year penalty too small: exact=%.4f penalized=%.4f", score, penalized)
+	}
+	unrelated := macCMSVideo{ID: "102", Name: "星际穿越", Year: "2019"}
+	if got := scoreCMSVideo(unrelated, work, catalogWorkNames(work)); got != 0 {
+		t.Fatalf("unrelated score = %.4f", got)
+	}
+	season := macCMSVideo{ID: "103", Name: "鬼灭之刃 第一季", Year: "2019"}
+	seasonStatus, seasonMatch, _ := classifyWorkMatches(rankedWorkMatches([]macCMSVideo{season}, work))
+	if seasonStatus != workPlaybackMatched || seasonMatch == nil || seasonMatch.VodID != "103" {
+		t.Fatalf("same-year season match = %s %+v", seasonStatus, seasonMatch)
+	}
+	bleach := catalogWorkLookup{
+		ID: "work-bleach", Title: "死神", OriginalTitle: "Bleach", ReleaseYear: 2004,
+	}
+	original := macCMSVideo{ID: "102", Name: "死神Bleach", Year: "2004"}
+	originalStatus, originalMatch, _ := classifyWorkMatches(rankedWorkMatches([]macCMSVideo{original}, bleach))
+	if originalStatus != workPlaybackMatched || originalMatch == nil || originalMatch.VodID != "102" {
+		t.Fatalf("original series match = %s %+v", originalStatus, originalMatch)
+	}
+	spinOff := macCMSVideo{
+		ID: "104", Name: "死神 千年血战篇", En: "Bleach: Thousand-Year Blood War", Year: "2022",
+	}
+	spinOffStatus, spinOffMatch, _ := classifyWorkMatches(rankedWorkMatches([]macCMSVideo{spinOff}, bleach))
+	if spinOffStatus != workPlaybackAmbiguous || spinOffMatch != nil {
+		t.Fatalf("different-year spin-off match = %s %+v", spinOffStatus, spinOffMatch)
+	}
+	if _, err := ensureWorkVideoMatches(work, unrelated); !hasCode(err, "PLAYBACK_CMS_MISMATCH") {
+		t.Fatalf("unrelated video error = %v", err)
+	}
+
+	matchedStatus, matched, _ := classifyWorkMatches([]WorkPlaybackMatch{
+		{VodID: "101", Title: "鬼灭之刃", Score: 0.96},
+		{VodID: "102", Title: "鬼灭之刃 剧场版", Score: 0.88},
+	})
+	if matchedStatus != workPlaybackMatched || matched == nil || matched.VodID != "101" {
+		t.Fatalf("classified = %s %+v", matchedStatus, matched)
+	}
+	ambiguousStatus, ambiguous, candidates := classifyWorkMatches([]WorkPlaybackMatch{
+		{VodID: "101", Title: "鬼灭之刃", Score: 0.90},
+		{VodID: "102", Title: "鬼灭之刃 剧场版", Score: 0.89},
+	})
+	if ambiguousStatus != workPlaybackAmbiguous || ambiguous != nil || len(candidates) != 2 {
+		t.Fatalf("ambiguous = %s %+v %+v", ambiguousStatus, ambiguous, candidates)
+	}
+	unmatchedStatus, unmatched, empty := classifyWorkMatches(nil)
+	if unmatchedStatus != workPlaybackUnmatched || unmatched != nil || len(empty) != 0 {
+		t.Fatalf("unmatched = %s %+v %+v", unmatchedStatus, unmatched, empty)
+	}
+}
+
+func TestGatherCMSCandidatesStartsWithSelectedLineAndDeduplicates(t *testing.T) {
+	lines := []macCMSLine{
+		{Name: "主线路", Episodes: []macCMSEpisode{{Name: "1", URL: "https://cdn.example/a1.m3u8"}, {Name: "2", URL: "https://cdn.example/a2.m3u8"}}},
+		{Name: "备用线路", Episodes: []macCMSEpisode{{Name: "1", URL: "https://cdn.example/b1.m3u8"}, {Name: "2", URL: "https://cdn.example/b2.m3u8"}}},
+		{Name: "重复线路", Episodes: []macCMSEpisode{{Name: "1", URL: "https://cdn.example/b1.m3u8"}, {Name: "2", URL: "https://cdn.example/b2.m3u8"}}},
+	}
+	candidates := gatherCMSCandidatesWithFallback(lines, "备用线路", 1)
+	if len(candidates) != 2 {
+		t.Fatalf("candidate count = %d, candidates = %+v", len(candidates), candidates)
+	}
+	if candidates[0].lineName != "备用线路" || candidates[0].rawURL != "https://cdn.example/b2.m3u8" || candidates[0].priority != 10 {
+		t.Fatalf("first candidate = %+v", candidates[0])
+	}
+	if candidates[1].lineName != "主线路" || candidates[1].rawURL != "https://cdn.example/a2.m3u8" || candidates[1].priority != 20 {
+		t.Fatalf("fallback candidate = %+v", candidates[1])
+	}
+}
+
+func TestDynamicPlaybackKeyAndInputValidation(t *testing.T) {
+	base := cmsDynamicEntryKey("work", "source", "vod", 0, "主线路")
+	if len(base) != 64 || strings.ToLower(base) != base {
+		t.Fatalf("unexpected key = %q", base)
+	}
+	if base == cmsDynamicEntryKey("work", "source", "vod", 1, "主线路") {
+		t.Fatal("episode index must change dynamic key")
+	}
+	if base == cmsDynamicEntryKey("work", "source", "vod", 0, "备用线路") {
+		t.Fatal("line name must change dynamic key")
+	}
+	validIndex := 2
+	normalized, index, lineName, err := validateDynamicPlaybackInput(DynamicPlaybackInput{
+		SourceID: " source ", VodID: " vod-1 ", EpisodeIndex: &validIndex, LineName: " 主线路 ",
+	})
+	if err != nil || normalized.SourceID != "source" || normalized.VodID != "vod-1" ||
+		index != 2 || lineName != "主线路" {
+		t.Fatalf("normalized = %+v, index=%d, line=%q, err=%v", normalized, index, lineName, err)
+	}
+	for _, bad := range []DynamicPlaybackInput{
+		{SourceID: "source", VodID: "vod", LineName: "主线路"},
+		{SourceID: "source", VodID: "bad id", EpisodeIndex: &validIndex},
+		{SourceID: "source", VodID: "vod", EpisodeIndex: &validIndex, LineName: strings.Repeat("线", 65)},
+	} {
+		if _, _, _, err := validateDynamicPlaybackInput(bad); err == nil {
+			t.Fatalf("accepted invalid input %+v", bad)
+		}
+	}
+}
+
+func TestCMSCacheKeyChangesWhenSourceUpdates(t *testing.T) {
+	params := url.Values{"ac": {"videolist"}, "wd": {"测试"}}
+	first := cmsCacheKey("source", 100, params)
+	if first != cmsCacheKey("source", 100, params) {
+		t.Fatal("identical cache inputs must produce the same key")
+	}
+	if first == cmsCacheKey("source", 101, params) {
+		t.Fatal("source updates must invalidate cached CMS responses")
+	}
+}

@@ -4,6 +4,73 @@ INSERT INTO playback_resources(
   license_code,license_url,attribution,source_page_url,revision,created_by_user_id,created_at_ms,updated_at_ms
 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?);
 
+-- name: ListCMSSources :many
+SELECT * FROM playback_cms_sources ORDER BY priority,id;
+
+-- name: ListEnabledCMSSources :many
+SELECT * FROM playback_cms_sources WHERE enabled=1 ORDER BY priority,id;
+
+-- name: GetCMSSource :one
+SELECT * FROM playback_cms_sources WHERE id=?;
+
+-- name: CreateCMSSource :exec
+INSERT INTO playback_cms_sources(
+  id,name,base_url,media_hosts,priority,enabled,health_status,created_at_ms,updated_at_ms
+) VALUES (?,?,?,?,?,?,?,?,?);
+
+-- name: UpdateCMSSource :execrows
+UPDATE playback_cms_sources
+SET name=?,base_url=?,media_hosts=?,priority=?,updated_at_ms=?
+WHERE id=?;
+
+-- name: SetCMSSourceEnabled :execrows
+UPDATE playback_cms_sources SET enabled=?,updated_at_ms=? WHERE id=?;
+
+-- name: UpdateCMSSourceHealth :exec
+UPDATE playback_cms_sources
+SET health_status=?,last_probe_at_ms=?,last_ok_at_ms=?,last_error_code=?,last_error_message=?,
+    consecutive_failures=?,updated_at_ms=?
+WHERE id=?;
+
+-- name: ListDueCMSSources :many
+SELECT * FROM playback_cms_sources
+WHERE enabled=1 AND (
+  (health_status IN ('unknown','healthy') AND last_probe_at_ms<=sqlc.arg(healthy_before_ms))
+  OR (health_status='unavailable' AND last_probe_at_ms<=sqlc.arg(retry_before_ms))
+)
+ORDER BY priority,last_probe_at_ms,id LIMIT ?;
+
+-- name: CreateCMSImport :exec
+INSERT INTO playback_cms_imports(resource_id,cms_source_id,vod_id,episode_index,created_at_ms)
+VALUES (?,?,?,?,?);
+
+-- name: GetResourceCMSSource :one
+SELECT s.id AS cms_source_id,s.name AS cms_source_name
+FROM playback_cms_imports i
+JOIN playback_cms_sources s ON s.id=i.cms_source_id
+WHERE i.resource_id=?;
+
+-- name: GetCMSDynamicResource :one
+SELECT resource_id FROM playback_cms_dynamic WHERE entry_key=?;
+
+-- name: CreateCMSDynamicResource :execrows
+INSERT IGNORE INTO playback_cms_dynamic(
+  entry_key,work_id,cms_source_id,vod_id,episode_index,line_name,
+  resource_id,created_at_ms,updated_at_ms
+) VALUES (?,?,?,?,?,?,?,?,?);
+
+-- name: GetCMSConfirmation :one
+SELECT * FROM playback_cms_confirmations WHERE user_id=? AND work_id=? AND cms_source_id=?;
+
+-- name: UpsertCMSConfirmation :exec
+INSERT INTO playback_cms_confirmations(
+  user_id,work_id,cms_source_id,vod_id,created_at_ms,updated_at_ms
+) VALUES (?,?,?,?,?,?)
+ON DUPLICATE KEY UPDATE vod_id=VALUES(vod_id),updated_at_ms=VALUES(updated_at_ms);
+
+-- name: DeleteCMSConfirmation :exec
+DELETE FROM playback_cms_confirmations WHERE user_id=? AND work_id=? AND cms_source_id=?;
+
 -- name: CreateSource :exec
 INSERT INTO playback_sources(
   id,resource_id,provider,delivery,locator_type,locator,locator_hash,variant_label,
@@ -38,18 +105,27 @@ SET title=?,description=?,cover_url=?,visibility=?,rights_status=?,license_code=
     revision=revision+1,updated_at_ms=?
 WHERE id=? AND revision=?;
 
--- name: UpdateSourceProbe :exec
+-- name: UpdateSourceHealth :exec
 UPDATE playback_sources
-SET status=?,duration_ms=?,width=?,height=?,bitrate_kbps=?,last_probe_at_ms=?,last_ok_at_ms=?,last_error_code=?,updated_at_ms=?
-WHERE id=?;
+SET status=?,duration_ms=?,width=?,height=?,bitrate_kbps=?,last_probe_at_ms=?,last_ok_at_ms=?,last_error_code=?,
+    consecutive_failures=?,unavailable_at_ms=?,updated_at_ms=?
+WHERE id=? AND status<>'blocked';
 
--- name: FailSourceProbe :exec
+-- name: UpdateBlockedSourceProbe :exec
 UPDATE playback_sources
-SET status='unavailable',last_probe_at_ms=?,last_error_code=?,updated_at_ms=?
-WHERE id=?;
+SET last_probe_at_ms=?,last_ok_at_ms=?,last_error_code=?,updated_at_ms=?
+WHERE id=? AND status='blocked';
 
--- name: UpdateSourceStatus :exec
-UPDATE playback_sources SET status=?,last_error_code=?,updated_at_ms=? WHERE id=?;
+-- name: SetSourceBlocked :exec
+UPDATE playback_sources SET status='blocked',unavailable_at_ms=0,updated_at_ms=? WHERE id=? AND resource_id=?;
+
+-- name: SetSourceEnabled :exec
+UPDATE playback_sources
+SET status='candidate',consecutive_failures=0,unavailable_at_ms=0,updated_at_ms=?
+WHERE id=? AND resource_id=? AND status='blocked';
+
+-- name: UpdateSourcePriority :execrows
+UPDATE playback_sources SET priority=?,updated_at_ms=? WHERE id=? AND resource_id=?;
 
 -- name: UpdateResourceProbe :exec
 UPDATE playback_resources SET status=?,duration_ms=?,revision=revision+1,updated_at_ms=? WHERE id=?;
@@ -79,12 +155,15 @@ ORDER BY r.updated_at_ms DESC,r.id DESC LIMIT ?;
 
 -- name: ListAdminResources :many
 SELECT r.*,COALESCE(s.provider,'') AS provider,COALESCE(s.delivery,'') AS delivery,
-  (SELECT COUNT(*) FROM playback_sources s3 WHERE s3.resource_id=r.id AND s3.status IN ('ready','degraded')) AS ready_sources
+  (SELECT COUNT(*) FROM playback_sources s3 WHERE s3.resource_id=r.id AND s3.status IN ('ready','degraded')) AS ready_sources,
+  COALESCE(cs.id,'') AS cms_source_id,COALESCE(cs.name,'') AS cms_source_name
 FROM playback_resources r
 LEFT JOIN playback_sources s ON s.id=(
   SELECT s2.id FROM playback_sources s2
   WHERE s2.resource_id=r.id ORDER BY s2.priority,s2.id LIMIT 1
 )
+LEFT JOIN playback_cms_imports ci ON ci.resource_id=r.id
+LEFT JOIN playback_cms_sources cs ON cs.id=ci.cms_source_id
 WHERE (sqlc.arg(query)='' OR LOCATE(sqlc.arg(query),r.title)>0 OR LOCATE(sqlc.arg(query),r.attribution)>0)
   AND (sqlc.arg(status)='' OR r.status=sqlc.arg(status))
   AND (sqlc.arg(provider)='' OR EXISTS(
@@ -179,7 +258,21 @@ LEFT JOIN playback_sources ps ON ps.id=(
 WHERE e.episode_id=? AND r.kind='external' AND r.visibility='public' AND r.rights_status='verified' AND r.status IN ('ready','degraded')
 ORDER BY e.is_primary DESC,r.updated_at_ms DESC,r.id DESC;
 
--- name: ListProbeTargets :many
-SELECT id,resource_id FROM playback_sources
-WHERE status IN ('ready','degraded')
+-- name: ListDueProbeSources :many
+SELECT * FROM playback_sources
+WHERE (status IN ('ready','degraded') AND last_probe_at_ms<=sqlc.arg(ready_before_ms))
+   OR (status='unavailable' AND unavailable_at_ms>0 AND unavailable_at_ms<=sqlc.arg(retry_before_ms))
 ORDER BY last_probe_at_ms,id LIMIT ?;
+
+-- name: InsertSourceReport :execrows
+INSERT IGNORE INTO playback_source_reports(source_id,report_id,reporter_user_id,error_code,stage,created_at_ms)
+VALUES (?,?,?,?,?,?);
+
+-- name: CountSourceReports :one
+SELECT COUNT(*) FROM playback_source_reports WHERE source_id=? AND created_at_ms>=?;
+
+-- name: DeleteOldSourceReports :exec
+DELETE FROM playback_source_reports WHERE created_at_ms<?;
+
+-- name: DeleteExternalResource :exec
+DELETE FROM playback_resources WHERE id=? AND kind='external';

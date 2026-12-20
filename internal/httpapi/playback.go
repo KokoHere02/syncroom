@@ -27,7 +27,15 @@ func (a accountEndpoints) playbackRoutes(r chi.Router) {
 				return
 			}
 			var user auth.Identity
-			if role != "public" {
+			if role == "optional" {
+				if a.sessions != nil && a.sessions.GetString(r.Context(), "user_id") != "" {
+					var ok bool
+					user, ok = a.identity(w, r)
+					if !ok {
+						return
+					}
+				}
+			} else if role != "public" {
 				var ok bool
 				user, ok = a.identity(w, r)
 				if !ok {
@@ -56,6 +64,46 @@ func (a accountEndpoints) playbackRoutes(r chi.Router) {
 			sendJSON(w, status, data)
 		}
 	}
+
+	r.Method(http.MethodGet, "/works/{work}/playback-sources", handle("optional", func(_ http.ResponseWriter, r *http.Request, u auth.Identity) (int, any, error) {
+		result, err := a.playback.WorkPlaybackOptions(r.Context(), u.ID, chi.URLParam(r, "work"))
+		return http.StatusOK, result, err
+	}))
+	r.Method(http.MethodGet, "/works/{work}/playback-sources/{source}", handle("public", func(_ http.ResponseWriter, r *http.Request, _ auth.Identity) (int, any, error) {
+		result, err := a.playback.WorkPlaybackSourceDetail(
+			r.Context(),
+			chi.URLParam(r, "work"),
+			chi.URLParam(r, "source"),
+			r.URL.Query().Get("vod_id"),
+		)
+		return http.StatusOK, result, err
+	}))
+	r.With(a.checkCSRF).Method(http.MethodPost, "/works/{work}/playback-sources/{source}/confirm", handle("user", func(w http.ResponseWriter, r *http.Request, u auth.Identity) (int, any, error) {
+		var in struct {
+			VodID string `json:"vod_id"`
+		}
+		if !readJSON(w, r, &in) {
+			return 0, nil, nil
+		}
+		match, err := a.playback.ConfirmWorkPlayback(
+			r.Context(), u.ID, chi.URLParam(r, "work"), chi.URLParam(r, "source"), in.VodID,
+		)
+		return http.StatusOK, match, err
+	}))
+	r.With(a.checkCSRF).Method(http.MethodDelete, "/works/{work}/playback-sources/{source}/confirm", handle("user", func(_ http.ResponseWriter, r *http.Request, u auth.Identity) (int, any, error) {
+		err := a.playback.ResetWorkPlaybackConfirmation(
+			r.Context(), u.ID, chi.URLParam(r, "work"), chi.URLParam(r, "source"),
+		)
+		return http.StatusNoContent, nil, err
+	}))
+	r.With(a.checkCSRF).Method(http.MethodPost, "/works/{work}/playback-items", handle("user", func(w http.ResponseWriter, r *http.Request, u auth.Identity) (int, any, error) {
+		var in playback.DynamicPlaybackInput
+		if !readJSON(w, r, &in) {
+			return 0, nil, nil
+		}
+		result, err := a.playback.PrepareWorkPlayback(r.Context(), u.ID, chi.URLParam(r, "work"), in)
+		return http.StatusOK, result, err
+	}))
 
 	r.Method(http.MethodGet, "/playback-resources/available", handle("user", func(_ http.ResponseWriter, r *http.Request, u auth.Identity) (int, any, error) {
 		filter, err := parsePlaybackFilter(r)
@@ -87,6 +135,73 @@ func (a accountEndpoints) playbackRoutes(r chi.Router) {
 		}
 		session, err := a.openPlaybackSession(r, u, chi.URLParam(r, "id"), roomID, personal, review)
 		return http.StatusOK, session, err
+	}))
+	r.With(a.checkCSRF).Method(http.MethodPost, "/playback-resources/{id}/sources/{source}/reports", handle("user", func(w http.ResponseWriter, r *http.Request, u auth.Identity) (int, any, error) {
+		var in playback.SourceReportInput
+		if !readJSON(w, r, &in) {
+			return 0, nil, nil
+		}
+		result, err := a.playback.ReportSourceFailure(r.Context(), u.ID, chi.URLParam(r, "id"), chi.URLParam(r, "source"), in)
+		return http.StatusOK, result, err
+	}))
+
+	r.Method(http.MethodGet, "/admin/playback-cms/sources", handle("staff", func(_ http.ResponseWriter, r *http.Request, _ auth.Identity) (int, any, error) {
+		result, err := a.playback.ListCMSSources(r.Context())
+		return http.StatusOK, result, err
+	}))
+	r.With(a.checkCSRF).Method(http.MethodPost, "/admin/playback-cms/sources", handle("staff", func(w http.ResponseWriter, r *http.Request, _ auth.Identity) (int, any, error) {
+		var in playback.CMSSourceInput
+		if !readJSON(w, r, &in) {
+			return 0, nil, nil
+		}
+		source, err := a.playback.CreateCMSSource(r.Context(), in)
+		return http.StatusCreated, source, err
+	}))
+	r.With(a.checkCSRF).Method(http.MethodPatch, "/admin/playback-cms/sources/{source}", handle("staff", func(w http.ResponseWriter, r *http.Request, _ auth.Identity) (int, any, error) {
+		var in playback.CMSSourceInput
+		if !readJSON(w, r, &in) {
+			return 0, nil, nil
+		}
+		source, err := a.playback.UpdateCMSSource(r.Context(), chi.URLParam(r, "source"), in)
+		return http.StatusOK, source, err
+	}))
+	r.With(a.checkCSRF).Method(http.MethodPost, "/admin/playback-cms/sources/{source}/state", handle("staff", func(w http.ResponseWriter, r *http.Request, _ auth.Identity) (int, any, error) {
+		var in struct {
+			Action string `json:"action"`
+		}
+		if !readJSON(w, r, &in) {
+			return 0, nil, nil
+		}
+		source, err := a.playback.SetCMSSourceState(r.Context(), chi.URLParam(r, "source"), in.Action)
+		return http.StatusOK, source, err
+	}))
+	r.With(a.checkCSRF).Method(http.MethodPost, "/admin/playback-cms/sources/{source}/probe", handle("staff", func(_ http.ResponseWriter, r *http.Request, _ auth.Identity) (int, any, error) {
+		source, err := a.playback.ProbeCMSSource(r.Context(), chi.URLParam(r, "source"))
+		return http.StatusOK, source, err
+	}))
+	r.Method(http.MethodGet, "/admin/playback-cms/search", handle("staff", func(_ http.ResponseWriter, r *http.Request, _ auth.Identity) (int, any, error) {
+		page := 0
+		if raw := r.URL.Query().Get("page"); raw != "" {
+			value, err := strconv.Atoi(raw)
+			if err != nil || value < 1 {
+				return 0, nil, &playback.Fault{Code: "PLAYBACK_CMS_INPUT", Message: "CMS 页码无效", Status: http.StatusBadRequest}
+			}
+			page = value
+		}
+		result, err := a.playback.SearchCMS(r.Context(), r.URL.Query().Get("q"), page, r.URL.Query().Get("source_id"))
+		return http.StatusOK, result, err
+	}))
+	r.Method(http.MethodGet, "/admin/playback-cms/items/{vod}", handle("staff", func(_ http.ResponseWriter, r *http.Request, _ auth.Identity) (int, any, error) {
+		item, err := a.playback.CMSItem(r.Context(), chi.URLParam(r, "vod"), r.URL.Query().Get("source_id"))
+		return http.StatusOK, item, err
+	}))
+	r.With(a.checkCSRF).Method(http.MethodPost, "/admin/playback-cms/import", handle("staff", func(w http.ResponseWriter, r *http.Request, u auth.Identity) (int, any, error) {
+		var in playback.CMSImportInput
+		if !readJSON(w, r, &in) {
+			return 0, nil, nil
+		}
+		result, err := a.playback.ImportCMS(r.Context(), u.ID, in)
+		return http.StatusCreated, result, err
 	}))
 
 	r.Method(http.MethodGet, "/admin/playback-resources", handle("staff", func(_ http.ResponseWriter, r *http.Request, _ auth.Identity) (int, any, error) {
@@ -127,6 +242,29 @@ func (a accountEndpoints) playbackRoutes(r chi.Router) {
 	}))
 	r.With(a.checkCSRF).Method(http.MethodPost, "/admin/playback-resources/{id}/sources/{source}/probe", handle("staff", func(_ http.ResponseWriter, r *http.Request, _ auth.Identity) (int, any, error) {
 		source, err := a.playback.ProbeSource(r.Context(), chi.URLParam(r, "id"), chi.URLParam(r, "source"))
+		return http.StatusOK, source, err
+	}))
+	r.With(a.checkCSRF).Method(http.MethodPost, "/admin/playback-resources/{id}/sources/{source}/state", handle("staff", func(w http.ResponseWriter, r *http.Request, _ auth.Identity) (int, any, error) {
+		var in struct {
+			Action string `json:"action"`
+		}
+		if !readJSON(w, r, &in) {
+			return 0, nil, nil
+		}
+		source, err := a.playback.SetSourceState(r.Context(), chi.URLParam(r, "id"), chi.URLParam(r, "source"), in.Action)
+		return http.StatusOK, source, err
+	}))
+	r.With(a.checkCSRF).Method(http.MethodPatch, "/admin/playback-resources/{id}/sources/{source}", handle("staff", func(w http.ResponseWriter, r *http.Request, _ auth.Identity) (int, any, error) {
+		var in struct {
+			Priority *int32 `json:"priority"`
+		}
+		if !readJSON(w, r, &in) {
+			return 0, nil, nil
+		}
+		if in.Priority == nil {
+			return 0, nil, &playback.Fault{Code: "PLAYBACK_SOURCE_INVALID", Message: "请填写线路优先级", Status: http.StatusBadRequest}
+		}
+		source, err := a.playback.UpdateSourcePriority(r.Context(), chi.URLParam(r, "id"), chi.URLParam(r, "source"), *in.Priority)
 		return http.StatusOK, source, err
 	}))
 	r.With(a.checkCSRF).Method(http.MethodPost, "/admin/playback-resources/{id}/works/{work}", handle("staff", func(w http.ResponseWriter, r *http.Request, _ auth.Identity) (int, any, error) {

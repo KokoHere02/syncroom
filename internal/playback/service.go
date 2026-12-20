@@ -8,10 +8,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -19,9 +22,13 @@ import (
 )
 
 const (
-	defaultSessionTTL = 6 * time.Hour
-	defaultLimit      = 24
-	maxLimit          = 50
+	defaultSessionTTL      = 6 * time.Hour
+	defaultLimit           = 24
+	maxLimit               = 50
+	maxSessionSources      = 8
+	durationToleranceMS    = 2000
+	clientFailureWindow    = 10 * time.Minute
+	clientFailureThreshold = 3
 )
 
 // Fault is a stable playback domain error that HTTP handlers can map directly.
@@ -40,13 +47,24 @@ var (
 
 // Service owns playback resources, provider sources and probe state.
 type Service struct {
-	db            *sql.DB
-	q             *playbackdb.Queries
-	client        *http.Client
-	durationProbe durationProbe
-	probePath     string
-	allowInsecure bool
-	now           func() time.Time
+	db                  *sql.DB
+	q                   *playbackdb.Queries
+	client              *http.Client
+	durationProbe       durationProbe
+	probePath           string
+	allowInsecure       bool
+	now                 func() time.Time
+	healthInterval      time.Duration
+	healthCooldown      time.Duration
+	healthBatch         int
+	cmsHostsMu          sync.RWMutex
+	cmsHosts            []string
+	legacyCMSBaseURL    *url.URL
+	legacyCMSLabel      string
+	legacyCMSMediaHosts []string
+	cmsCacheMu          sync.Mutex
+	cmsCache            map[string]cmsCacheEntry
+	cmsDynamicLocks     sync.Map
 }
 
 // New creates the playback service using environment configuration for ffprobe.
@@ -58,9 +76,22 @@ func New(db *sql.DB) *Service {
 	if probePath == "" {
 		probePath = "ffprobe"
 	}
-	s := &Service{db: db, q: playbackdb.New(db), probePath: probePath, now: time.Now}
+	s := &Service{
+		db: db, q: playbackdb.New(db), probePath: probePath, now: time.Now,
+		healthInterval: 30 * time.Minute, healthCooldown: 10 * time.Minute, healthBatch: 20,
+	}
 	s.client = newSafeHTTPClient(false)
 	s.durationProbe = s.ffprobeDuration
+	s.configureCMS()
+	s.configureHealth()
+	if db != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		s.bootstrapLegacyCMS(ctx)
+		if err := s.refreshCMSHostCache(ctx); err != nil {
+			slog.Warn("playback CMS host cache unavailable", "error_type", fmt.Sprintf("%T", err))
+		}
+		cancel()
+	}
 	return s
 }
 
@@ -101,6 +132,8 @@ type ResourceInfo struct {
 	SourcePageURL string `json:"source_page_url,omitempty"`
 	Provider      string `json:"provider,omitempty"`
 	Delivery      string `json:"delivery,omitempty"`
+	CMSSourceID   string `json:"cms_source_id,omitempty"`
+	CMSSourceName string `json:"cms_source_name,omitempty"`
 	Revision      int64  `json:"revision"`
 	CreatedAtMS   int64  `json:"created_at_ms,omitempty"`
 	UpdatedAtMS   int64  `json:"updated_at_ms,omitempty"`
@@ -179,12 +212,23 @@ type AvailablePage struct {
 }
 
 type Session struct {
-	ResourceID string `json:"playback_resource_id"`
-	Kind       string `json:"kind"`
-	Provider   string `json:"provider"`
-	Delivery   string `json:"delivery"`
-	URL        string `json:"url"`
-	ExpiresAt  int64  `json:"expires_at_ms"`
+	ResourceID string          `json:"playback_resource_id"`
+	Kind       string          `json:"kind"`
+	Provider   string          `json:"provider"`
+	Delivery   string          `json:"delivery"`
+	URL        string          `json:"url"`
+	SourceID   string          `json:"source_id,omitempty"`
+	Sources    []SessionSource `json:"sources,omitempty"`
+	ExpiresAt  int64           `json:"expires_at_ms"`
+}
+
+type SessionSource struct {
+	ID           string `json:"id"`
+	Provider     string `json:"provider"`
+	Delivery     string `json:"delivery"`
+	VariantLabel string `json:"variant_label,omitempty"`
+	URL          string `json:"url"`
+	Priority     int32  `json:"priority,omitempty"`
 }
 
 func (s *Service) nowMS() int64 { return s.now().UnixMilli() }
@@ -368,6 +412,12 @@ func (s *Service) AdminDetail(ctx context.Context, id string) (ResourceDetail, e
 		return ResourceDetail{}, err
 	}
 	info := ResourceDetail{ResourceInfo: presentResource(r, "", ""), Sources: make([]SourceInfo, 0, len(sources))}
+	cmsSource, err := s.q.GetResourceCMSSource(ctx, id)
+	if err == nil {
+		info.CMSSourceID, info.CMSSourceName = cmsSource.CmsSourceID, cmsSource.CmsSourceName
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return ResourceDetail{}, err
+	}
 	for _, src := range sources {
 		info.Sources = append(info.Sources, presentSource(src))
 		if info.Provider == "" && (src.Status == "ready" || src.Status == "degraded" || info.Provider == "") {
@@ -402,6 +452,7 @@ func (s *Service) ListAdmin(ctx context.Context, f Filter) (Page, error) {
 			DurationMS: r.DurationMs, Status: r.Status, Visibility: r.Visibility, RightsStatus: r.RightsStatus,
 			LicenseCode: r.LicenseCode, LicenseURL: r.LicenseUrl, Attribution: r.Attribution,
 			SourcePageURL: r.SourcePageUrl, Provider: r.Provider, Delivery: r.Delivery,
+			CMSSourceID: r.CmsSourceID, CMSSourceName: r.CmsSourceName,
 			Revision: r.Revision, CreatedAtMS: r.CreatedAtMs, UpdatedAtMS: r.UpdatedAtMs,
 		})
 	}
@@ -551,6 +602,9 @@ func (s *Service) AddSource(ctx context.Context, resourceID string, in SourceInp
 	if in.Priority == 0 {
 		in.Priority = 100
 	}
+	if in.Priority < 1 || in.Priority > 10000 {
+		return SourceInfo{}, sourceFault("PLAYBACK_SOURCE_INVALID", "线路优先级必须在 1 到 10000 之间", 400)
+	}
 	if err := validateSourceInput(in.Provider, in.Delivery, in.LocatorType, in.Locator); err != nil {
 		return SourceInfo{}, err
 	}
@@ -558,7 +612,7 @@ func (s *Service) AddSource(ctx context.Context, resourceID string, in SourceInp
 		return SourceInfo{}, sourceFault("PLAYBACK_PROVIDER_INVALID", "COS 来源由上传流程自动维护", 400)
 	}
 	if in.LocatorType == "url" {
-		if _, err := s.validateRemoteURL(in.Locator, func(host string) bool { return hostAllowed(in.Provider, host) }); err != nil {
+		if _, err := s.validateRemoteURL(in.Locator, func(host string) bool { return s.hostAllowed(in.Provider, host) }); err != nil {
 			return SourceInfo{}, err
 		}
 	} else if in.LocatorType == "external_id" {
@@ -602,70 +656,6 @@ func (s *Service) AddSource(ctx context.Context, resourceID string, in SourceInp
 		return SourceInfo{}, err
 	}
 	return presentSource(src), nil
-}
-
-func (s *Service) ProbeSource(ctx context.Context, resourceID, sourceID string) (SourceInfo, error) {
-	if !validUUID(resourceID) || !validUUID(sourceID) {
-		return SourceInfo{}, errNotFound
-	}
-	src, err := s.q.GetSource(ctx, playbackdb.GetSourceParams{ID: sourceID, ResourceID: resourceID})
-	if errors.Is(err, sql.ErrNoRows) {
-		return SourceInfo{}, errNotFound
-	}
-	if err != nil {
-		return SourceInfo{}, err
-	}
-	if _, err = s.q.GetResource(ctx, resourceID); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return SourceInfo{}, errNotFound
-		}
-		return SourceInfo{}, err
-	}
-	now := s.nowMS()
-	resolved, resolveErr := s.resolveLocator(ctx, src.Provider, src.LocatorType, src.Locator)
-	if resolveErr == nil {
-		var facts mediaFacts
-		facts, resolveErr = s.probeMediaURL(ctx, resolved, src.Delivery, func(host string) bool {
-			return hostAllowed(src.Provider, host)
-		})
-		if resolveErr == nil {
-			if err = s.q.UpdateSourceProbe(ctx, playbackdb.UpdateSourceProbeParams{
-				Status: "ready", DurationMs: facts.DurationMS, Width: facts.Width, Height: facts.Height,
-				BitrateKbps: facts.BitrateKbps, LastProbeAtMs: now, LastOkAtMs: now,
-				LastErrorCode: "", UpdatedAtMs: now, ID: src.ID,
-			}); err != nil {
-				return SourceInfo{}, err
-			}
-			if err = s.recomputeResourceProbe(ctx, resourceID); err != nil {
-				return SourceInfo{}, err
-			}
-			src, err = s.q.GetSource(ctx, playbackdb.GetSourceParams{ID: sourceID, ResourceID: resourceID})
-			if err != nil {
-				return SourceInfo{}, err
-			}
-			return presentSource(src), nil
-		}
-	}
-	code := "PLAYBACK_PROBE_FAILED"
-	if fault, ok := asFault(resolveErr); ok && fault.Code != "" {
-		code = fault.Code
-	}
-	if errors.Is(resolveErr, context.Canceled) || errors.Is(resolveErr, context.DeadlineExceeded) {
-		return SourceInfo{}, resolveErr
-	}
-	if err = s.q.FailSourceProbe(ctx, playbackdb.FailSourceProbeParams{
-		LastProbeAtMs: now, LastErrorCode: code, UpdatedAtMs: now, ID: sourceID,
-	}); err != nil {
-		return SourceInfo{}, err
-	}
-	if err = s.recomputeResourceProbe(ctx, resourceID); err != nil {
-		return SourceInfo{}, err
-	}
-	src, err = s.q.GetSource(ctx, playbackdb.GetSourceParams{ID: sourceID, ResourceID: resourceID})
-	if err != nil {
-		return SourceInfo{}, err
-	}
-	return presentSource(src), resolveErr
 }
 
 func (s *Service) recomputeResourceProbe(ctx context.Context, resourceID string) error {
@@ -803,37 +793,59 @@ func (s *Service) Resource(ctx context.Context, id string) (ResourceInfo, error)
 
 // SourceForPlayback picks the highest-priority ready source for an external resource.
 func (s *Service) SourceForPlayback(ctx context.Context, id string) (provider, delivery, rawURL string, err error) {
-	if !validUUID(id) {
-		return "", "", "", errNotFound
-	}
-	if _, err = s.q.GetPublicResource(ctx, id); errors.Is(err, sql.ErrNoRows) {
-		return "", "", "", sourceFault("PLAYBACK_NOT_PUBLIC", "播放资源不可公开播放", 403)
-	} else if err != nil {
-		return "", "", "", err
-	}
-	sources, err := s.q.ListReadySources(ctx, id)
+	session, err := s.ExternalSession(ctx, id)
 	if err != nil {
 		return "", "", "", err
 	}
-	if len(sources) == 0 {
-		return "", "", "", sourceFault("PLAYBACK_SOURCE_UNAVAILABLE", "播放资源暂时没有可用来源", 409)
-	}
-	src := sources[0]
-	resolved, err := s.resolveLocator(ctx, src.Provider, src.LocatorType, src.Locator)
-	if err != nil {
-		return "", "", "", err
-	}
-	return src.Provider, src.Delivery, resolved, nil
+	return session.Provider, session.Delivery, session.URL, nil
 }
 
-// ExternalSession issues a short-lived playback session for an external resource.
+// ExternalSession issues a short-lived playback session with ordered candidate lines.
 func (s *Service) ExternalSession(ctx context.Context, id string) (Session, error) {
-	provider, delivery, rawURL, err := s.SourceForPlayback(ctx, id)
+	if !validUUID(id) {
+		return Session{}, errNotFound
+	}
+	resource, err := s.q.GetResource(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Session{}, errNotFound
+	}
 	if err != nil {
 		return Session{}, err
 	}
+	if resource.Kind != "external" || resource.Visibility != "public" || resource.RightsStatus != "verified" {
+		return Session{}, sourceFault("PLAYBACK_NOT_PUBLIC", "播放资源不可公开播放", 403)
+	}
+	if resource.Status != "ready" && resource.Status != "degraded" {
+		return Session{}, sourceFault("PLAYBACK_SOURCE_UNAVAILABLE", "播放资源暂时没有可用来源", 409)
+	}
+	sources, err := s.q.ListReadySources(ctx, id)
+	if err != nil {
+		return Session{}, err
+	}
+	candidates := make([]SessionSource, 0, min(len(sources), maxSessionSources))
+	for _, src := range sources {
+		if len(candidates) >= maxSessionSources {
+			break
+		}
+		resolved, resolveErr := s.resolveLocator(ctx, src.Provider, src.LocatorType, src.Locator)
+		if resolveErr != nil {
+			if ctx.Err() != nil {
+				return Session{}, ctx.Err()
+			}
+			continue
+		}
+		candidates = append(candidates, SessionSource{
+			ID: src.ID, Provider: src.Provider, Delivery: src.Delivery,
+			VariantLabel: src.VariantLabel, URL: resolved, Priority: src.Priority,
+		})
+	}
+	if len(candidates) == 0 {
+		return Session{}, sourceFault("PLAYBACK_SOURCE_UNAVAILABLE", "播放资源暂时没有可用来源", 409)
+	}
+	first := candidates[0]
 	return Session{
-		ResourceID: id, Kind: "external", Provider: provider, Delivery: delivery, URL: rawURL,
+		ResourceID: id, Kind: "external", Provider: first.Provider, Delivery: first.Delivery,
+		URL: first.URL, SourceID: first.ID, Sources: candidates,
 		ExpiresAt: s.now().Add(defaultSessionTTL).UnixMilli(),
 	}, nil
 }

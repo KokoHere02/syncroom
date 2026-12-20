@@ -143,6 +143,33 @@ CREATE TABLE IF NOT EXISTS media_assets (
     FOREIGN KEY (owner_id) REFERENCES users(id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
+CREATE TABLE IF NOT EXISTS playback_cms_sources (
+    id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
+    name VARCHAR(80) NOT NULL,
+    base_url VARCHAR(1024) NOT NULL,
+    media_hosts VARCHAR(1024) NOT NULL DEFAULT '',
+    priority INT NOT NULL DEFAULT 100,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    health_status VARCHAR(16) NOT NULL DEFAULT 'unknown',
+    last_probe_at_ms BIGINT NOT NULL DEFAULT 0,
+    last_ok_at_ms BIGINT NOT NULL DEFAULT 0,
+    last_error_code VARCHAR(64) NOT NULL DEFAULT '',
+    last_error_message VARCHAR(500) NOT NULL DEFAULT '',
+    consecutive_failures INT NOT NULL DEFAULT 0,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
+    INDEX idx_cms_sources_order (enabled,priority,id),
+    INDEX idx_cms_sources_health (enabled,health_status,last_probe_at_ms),
+    CONSTRAINT chk_playback_cms_sources_name CHECK (CHAR_LENGTH(TRIM(name)) > 0),
+    CONSTRAINT chk_playback_cms_sources_priority CHECK (priority BETWEEN 1 AND 10000),
+    CONSTRAINT chk_playback_cms_sources_health CHECK (health_status IN ('unknown','healthy','unavailable')),
+    CONSTRAINT chk_playback_cms_sources_failures CHECK (consecutive_failures >= 0),
+    CONSTRAINT chk_playback_cms_sources_times CHECK (
+        created_at_ms >= 0 AND updated_at_ms >= created_at_ms
+        AND last_probe_at_ms >= 0 AND last_ok_at_ms >= 0
+    )
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
+
 CREATE TABLE IF NOT EXISTS playback_resources (
     id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY COMMENT '房间与播放共用的内容锚点 ID',
     kind VARCHAR(16) NOT NULL CHECK (kind IN ('upload','external','peer')),
@@ -166,10 +193,23 @@ CREATE TABLE IF NOT EXISTS playback_resources (
     FOREIGN KEY (created_by_user_id) REFERENCES users(id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
+CREATE TABLE IF NOT EXISTS playback_cms_imports (
+    resource_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
+    cms_source_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    vod_id VARCHAR(64) NOT NULL DEFAULT '',
+    episode_index INT NOT NULL DEFAULT 0,
+    created_at_ms BIGINT NOT NULL,
+    INDEX idx_cms_imports_source (cms_source_id,created_at_ms),
+    CONSTRAINT chk_playback_cms_imports_episode CHECK (episode_index >= 0),
+    CONSTRAINT chk_playback_cms_imports_time CHECK (created_at_ms >= 0),
+    CONSTRAINT fk_playback_cms_imports_resource FOREIGN KEY (resource_id) REFERENCES playback_resources(id) ON DELETE CASCADE,
+    CONSTRAINT fk_playback_cms_imports_source FOREIGN KEY (cms_source_id) REFERENCES playback_cms_sources(id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
+
 CREATE TABLE IF NOT EXISTS playback_sources (
     id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
     resource_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
-    provider VARCHAR(32) NOT NULL CHECK (provider IN ('cos','cs50','mit_ocw','internet_archive','blender')),
+    provider VARCHAR(32) NOT NULL CHECK (provider IN ('cos','cs50','mit_ocw','internet_archive','blender','maccms')),
     delivery VARCHAR(16) NOT NULL CHECK (delivery IN ('mp4','hls')),
     locator_type VARCHAR(16) NOT NULL CHECK (locator_type IN ('object_key','url','external_id')),
     locator VARCHAR(1024) NOT NULL,
@@ -184,12 +224,27 @@ CREATE TABLE IF NOT EXISTS playback_sources (
     last_probe_at_ms BIGINT NOT NULL DEFAULT 0,
     last_ok_at_ms BIGINT NOT NULL DEFAULT 0,
     last_error_code VARCHAR(64) NOT NULL DEFAULT '',
+    consecutive_failures INT NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
+    unavailable_at_ms BIGINT NOT NULL DEFAULT 0,
     created_at_ms BIGINT NOT NULL,
     updated_at_ms BIGINT NOT NULL,
     UNIQUE KEY uq_source_locator (resource_id,locator_hash),
     INDEX idx_source_pick (resource_id,status,priority,id),
     INDEX idx_source_probe (status,last_probe_at_ms),
     FOREIGN KEY (resource_id) REFERENCES playback_resources(id) ON DELETE CASCADE
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS playback_source_reports (
+    source_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    report_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    reporter_user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    error_code VARCHAR(64) NOT NULL,
+    stage VARCHAR(32) NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (source_id, report_id),
+    INDEX idx_source_report_time (source_id, created_at_ms),
+    FOREIGN KEY (source_id) REFERENCES playback_sources(id) ON DELETE CASCADE,
+    FOREIGN KEY (reporter_user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS media_versions (
@@ -280,6 +335,40 @@ CREATE TABLE IF NOT EXISTS catalog_works (
   ,INDEX idx_catalog_works_filter (work_type,region,release_year,popularity)
   ,INDEX idx_catalog_works_sort (work_type,air_status,popularity)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS playback_cms_dynamic (
+    entry_key CHAR(64) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
+    work_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    cms_source_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    vod_id VARCHAR(64) NOT NULL,
+    episode_index INT NOT NULL,
+    line_name VARCHAR(64) NOT NULL DEFAULT '',
+    resource_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
+    UNIQUE KEY uq_playback_cms_dynamic_resource (resource_id),
+    INDEX idx_playback_cms_dynamic_work (work_id,updated_at_ms),
+    CONSTRAINT chk_playback_cms_dynamic_episode CHECK (episode_index >= 0),
+    CONSTRAINT chk_playback_cms_dynamic_time CHECK (created_at_ms >= 0 AND updated_at_ms >= created_at_ms),
+    CONSTRAINT fk_playback_cms_dynamic_work FOREIGN KEY (work_id) REFERENCES catalog_works(id) ON DELETE CASCADE,
+    CONSTRAINT fk_playback_cms_dynamic_source FOREIGN KEY (cms_source_id) REFERENCES playback_cms_sources(id),
+    CONSTRAINT fk_playback_cms_dynamic_resource FOREIGN KEY (resource_id) REFERENCES playback_resources(id) ON DELETE CASCADE
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS playback_cms_confirmations (
+    user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    work_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    cms_source_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    vod_id VARCHAR(64) NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (user_id,work_id,cms_source_id),
+    INDEX idx_playback_cms_confirmations_source (cms_source_id,vod_id),
+    CONSTRAINT chk_playback_cms_confirmations_time CHECK (created_at_ms >= 0 AND updated_at_ms >= created_at_ms),
+    CONSTRAINT fk_playback_cms_confirmations_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    CONSTRAINT fk_playback_cms_confirmations_work FOREIGN KEY (work_id) REFERENCES catalog_works(id) ON DELETE CASCADE,
+    CONSTRAINT fk_playback_cms_confirmations_source FOREIGN KEY (cms_source_id) REFERENCES playback_cms_sources(id) ON DELETE CASCADE
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS catalog_external_ids (
   work_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,

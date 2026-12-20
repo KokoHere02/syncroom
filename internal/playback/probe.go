@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -18,7 +20,10 @@ import (
 	"time"
 )
 
-const maxPlaylistBytes = 2 << 20
+const (
+	maxPlaylistBytes  = 2 << 20
+	playbackUserAgent = "SyncRoom/1.0"
+)
 
 type mediaFacts struct {
 	DurationMS  int64
@@ -30,10 +35,15 @@ type mediaFacts struct {
 type durationProbe func(context.Context, string) (mediaFacts, error)
 
 func newSafeHTTPClient(allowInsecure bool) *http.Client {
+	proxyURL := configuredPlaybackProxy()
+	proxyAddresses := playbackProxyAddresses(proxyURL)
 	dialer := &net.Dialer{
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
 		Control: func(_, address string, _ syscall.RawConn) error {
+			if _, ok := proxyAddresses[address]; ok {
+				return nil
+			}
 			host, _, err := net.SplitHostPort(address)
 			if err != nil {
 				return errBlockedAddress
@@ -48,8 +58,12 @@ func newSafeHTTPClient(allowInsecure bool) *http.Client {
 			return nil
 		},
 	}
+	var proxy func(*http.Request) (*url.URL, error)
+	if proxyURL != nil {
+		proxy = http.ProxyURL(proxyURL)
+	}
 	transport := &http.Transport{
-		Proxy:                 nil,
+		Proxy:                 proxy,
 		DialContext:           dialer.DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          20,
@@ -75,11 +89,59 @@ func newSafeHTTPClient(allowInsecure bool) *http.Client {
 			}
 			if checkHost := hostPolicyFromContext(req.Context()); checkHost != nil &&
 				!checkHost(strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))) {
-				return sourceFault("PLAYBACK_HOST_NOT_ALLOWED", "播放来源重定向到了未授权域名", 502)
+				host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+				return sourceFault("PLAYBACK_HOST_NOT_ALLOWED", "播放来源重定向到了未授权域名 "+host, 502)
 			}
 			return nil
 		},
 	}
+}
+
+func configuredPlaybackProxy() *url.URL {
+	raw := strings.TrimSpace(os.Getenv("PLAYBACK_PROXY_URL"))
+	if raw == "" {
+		return nil
+	}
+	proxy, err := url.Parse(raw)
+	if err != nil || proxy.Hostname() == "" || proxy.Fragment != "" || proxy.RawQuery != "" ||
+		(proxy.Path != "" && proxy.Path != "/") ||
+		(proxy.Scheme != "http" && proxy.Scheme != "https") {
+		slog.Warn("playback proxy ignored", "reason", "invalid PLAYBACK_PROXY_URL")
+		return nil
+	}
+	return proxy
+}
+
+func playbackProxyAddresses(proxy *url.URL) map[string]struct{} {
+	if proxy == nil {
+		return nil
+	}
+	port := proxy.Port()
+	if port == "" {
+		port = "80"
+		if proxy.Scheme == "https" {
+			port = "443"
+		}
+	}
+	ips := make([]net.IP, 0, 2)
+	if ip := net.ParseIP(proxy.Hostname()); ip != nil {
+		ips = append(ips, ip)
+	} else if resolved, err := net.LookupIP(proxy.Hostname()); err == nil {
+		ips = append(ips, resolved...)
+	}
+	addresses := make(map[string]struct{}, len(ips))
+	for _, ip := range ips {
+		addresses[net.JoinHostPort(ip.String(), port)] = struct{}{}
+	}
+	return addresses
+}
+
+func newPlaybackRequest(ctx context.Context, method, rawURL string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
+	if err == nil {
+		req.Header.Set("User-Agent", playbackUserAgent)
+	}
+	return req, err
 }
 
 var errBlockedAddress = errors.New("blocked playback network address")
@@ -109,18 +171,19 @@ func (s *Service) fetchLimited(ctx context.Context, rawURL, accept string, limit
 		return nil, "", err
 	}
 	ctx = withHostPolicy(ctx, checkHost)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	req, err := newPlaybackRequest(ctx, http.MethodGet, u.String())
 	if err != nil {
 		return nil, "", err
 	}
 	req.Header.Set("Accept", accept)
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return nil, "", sourceFault("PLAYBACK_PROBE_FAILED", "无法连接播放来源", 502)
+		host := u.Hostname()
+		return nil, "", probeClientError(ctx, err, "连接播放来源超时（"+host+"）", "无法连接播放来源（"+host+"）")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", sourceFault("PLAYBACK_PROBE_FAILED", "播放来源返回异常状态", 502)
+		return nil, "", sourceFault("PLAYBACK_PROBE_FAILED", "播放来源返回异常状态（HTTP "+strconv.Itoa(resp.StatusCode)+"）", 502)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil || int64(len(body)) > limit {
@@ -149,7 +212,7 @@ func (s *Service) probeMP4Range(ctx context.Context, rawURL string, checkHost fu
 		return err
 	}
 	ctx = withHostPolicy(ctx, checkHost)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	req, err := newPlaybackRequest(ctx, http.MethodGet, u.String())
 	if err != nil {
 		return err
 	}
@@ -157,19 +220,20 @@ func (s *Service) probeMP4Range(ctx context.Context, rawURL string, checkHost fu
 	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return sourceFault("PLAYBACK_PROBE_FAILED", "无法读取播放来源", 502)
+		host := u.Hostname()
+		return probeClientError(ctx, err, "读取播放来源超时（"+host+"）", "无法读取播放来源（"+host+"）")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return sourceFault("PLAYBACK_PROBE_FAILED", "播放来源无法访问", 502)
-	}
-	if resp.StatusCode == http.StatusOK && !strings.Contains(strings.ToLower(resp.Header.Get("Accept-Ranges")), "bytes") {
-		return sourceFault("PLAYBACK_RANGE_UNSUPPORTED", "该来源不支持分段读取，无法保证拖动与晚加入同步", 422)
+		return sourceFault("PLAYBACK_PROBE_FAILED", "播放来源无法访问（HTTP "+strconv.Itoa(resp.StatusCode)+"）", 502)
 	}
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
 	if contentType != "" && !strings.Contains(contentType, "video/") &&
 		!strings.Contains(contentType, "octet-stream") && !strings.Contains(contentType, "mp4") {
 		return sourceFault("PLAYBACK_CONTENT_TYPE", "播放来源不是 MP4 媒体", 422)
+	}
+	if resp.StatusCode == http.StatusOK && !strings.Contains(strings.ToLower(resp.Header.Get("Accept-Ranges")), "bytes") {
+		return sourceFault("PLAYBACK_RANGE_UNSUPPORTED", "该来源不支持分段读取，无法保证拖动与晚加入同步", 422)
 	}
 	return nil
 }
@@ -190,6 +254,9 @@ func (s *Service) probeHLS(ctx context.Context, rawURL string, checkHost func(st
 		text := strings.TrimPrefix(string(body), "\ufeff")
 		if !strings.HasPrefix(strings.TrimSpace(text), "#EXTM3U") {
 			return mediaFacts{}, sourceFault("PLAYBACK_HLS_INVALID", "HLS 清单格式无效", 422)
+		}
+		if err := s.validateHLSURIs(u, text, checkHost); err != nil {
+			return mediaFacts{}, err
 		}
 		next, variant, master, err := parseHLSPlaylist(u, text)
 		if err != nil {
@@ -217,6 +284,35 @@ func (s *Service) probeHLS(ctx context.Context, rawURL string, checkHost func(st
 		return facts, nil
 	}
 	return mediaFacts{}, sourceFault("PLAYBACK_HLS_INVALID", "HLS 主清单嵌套层级过多", 422)
+}
+
+func (s *Service) validateHLSURIs(base *url.URL, text string, checkHost func(string) bool) error {
+	for _, rawLine := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		var reference string
+		if strings.HasPrefix(line, "#") {
+			if strings.Contains(line, "URI=") {
+				reference = parseHLSAttributes(line)["URI"]
+			}
+		} else {
+			reference = line
+		}
+		if reference == "" {
+			continue
+		}
+		ref, err := url.Parse(reference)
+		if err != nil {
+			return sourceFault("PLAYBACK_HLS_INVALID", "HLS 清单中的地址无效", 422)
+		}
+		resolved := base.ResolveReference(ref)
+		if _, err := s.validateRemoteURL(resolved.String(), checkHost); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func parseHLSAttributes(line string) map[string]string {
@@ -334,7 +430,7 @@ func (s *Service) probeSegment(ctx context.Context, rawURL string, checkHost fun
 		return err
 	}
 	ctx = withHostPolicy(ctx, checkHost)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	req, err := newPlaybackRequest(ctx, http.MethodGet, u.String())
 	if err != nil {
 		return err
 	}
@@ -342,13 +438,28 @@ func (s *Service) probeSegment(ctx context.Context, rawURL string, checkHost fun
 	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return sourceFault("PLAYBACK_PROBE_FAILED", "无法读取 HLS 分片", 502)
+		host := u.Hostname()
+		return probeClientError(ctx, err, "读取 HLS 分片超时（"+host+"）", "无法读取 HLS 分片（"+host+"）")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return sourceFault("PLAYBACK_PROBE_FAILED", "HLS 分片无法访问", 502)
+		return sourceFault("PLAYBACK_PROBE_FAILED", "HLS 分片无法访问（HTTP "+strconv.Itoa(resp.StatusCode)+"）", 502)
 	}
 	return nil
+}
+
+func probeClientError(ctx context.Context, err error, timeoutMessage, fallbackMessage string) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		return err
+	}
+	if fault, ok := asFault(err); ok {
+		return fault
+	}
+	var networkError net.Error
+	if errors.As(err, &networkError) && networkError.Timeout() {
+		return sourceFault("PLAYBACK_PROBE_FAILED", timeoutMessage, 502)
+	}
+	return sourceFault("PLAYBACK_PROBE_FAILED", fallbackMessage, 502)
 }
 
 func (s *Service) ffprobeDuration(ctx context.Context, rawURL string) (mediaFacts, error) {
@@ -431,7 +542,7 @@ func (s *Service) probeInput(ctx context.Context, upstream string) (string, func
 				http.NotFound(w, r)
 				return
 			}
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstream, nil)
+			req, err := newPlaybackRequest(ctx, http.MethodGet, upstream)
 			if err != nil {
 				w.WriteHeader(http.StatusBadGateway)
 				return
