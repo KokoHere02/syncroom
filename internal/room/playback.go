@@ -13,14 +13,14 @@ var errDuration = &Fault{"MEDIA_PREPARING", "片源时长正在核对，请稍�
 
 // Playback is the room's media clock at AnchorMS, shared by authorized viewers.
 type Playback struct {
-	MediaVersionID string  `json:"media_version_id"`
-	Epoch          int64   `json:"media_epoch"`
-	Version        int64   `json:"playback_version"`
-	PositionMS     int64   `json:"position_ms"`
-	DurationMS     int64   `json:"duration_ms"`
-	AnchorMS       int64   `json:"anchor_server_ms"`
-	Rate           float64 `json:"rate"`
-	Playing        bool    `json:"playing"`
+	PlaybackResourceID string  `json:"playback_resource_id"`
+	Epoch              int64   `json:"media_epoch"`
+	Version            int64   `json:"playback_version"`
+	PositionMS         int64   `json:"position_ms"`
+	DurationMS         int64   `json:"duration_ms"`
+	AnchorMS           int64   `json:"anchor_server_ms"`
+	Rate               float64 `json:"rate"`
+	Playing            bool    `json:"playing"`
 }
 
 func timeline(r roomdb.Room, duration int64) Playback {
@@ -28,7 +28,7 @@ func timeline(r roomdb.Room, duration int64) Playback {
 	if at == 0 {
 		at = r.CreatedAtMs
 	}
-	return Playback{r.MediaVersionID, r.MediaEpoch, r.PlaybackVersion, r.PositionMs, duration, at, r.PlaybackRate, r.Playing}
+	return Playback{r.PlaybackResourceID, r.MediaEpoch, r.PlaybackVersion, r.PositionMs, duration, at, r.PlaybackRate, r.Playing}
 }
 func (p Playback) position(now int64) int64 {
 	pos := p.PositionMS
@@ -46,7 +46,7 @@ func (p *Playback) finish(now int64) {
 func (p *Playback) save(ctx context.Context, q *roomdb.Queries, id string, now int64) error {
 	p.AnchorMS = now
 	p.Version++
-	return q.SetPlayback(ctx, roomdb.SetPlaybackParams{ID: id, MediaVersionID: p.MediaVersionID, MediaEpoch: p.Epoch, PositionMs: p.PositionMS, PlaybackRate: p.Rate, Playing: p.Playing, AnchorServerMs: now})
+	return q.SetPlayback(ctx, roomdb.SetPlaybackParams{ID: id, PlaybackResourceID: p.PlaybackResourceID, MediaEpoch: p.Epoch, PositionMs: p.PositionMS, PlaybackRate: p.Rate, Playing: p.Playing, AnchorServerMs: now})
 }
 func playbackCapability(kind string) string {
 	switch kind {
@@ -60,10 +60,10 @@ func playbackCapability(kind string) string {
 	return ""
 }
 func (s *Service) changePlayback(ctx context.Context, q *roomdb.Queries, r roomdb.Room, actor string, c Command, now int64) (string, any, error) {
-	if c.MediaEpoch != r.MediaEpoch || c.MediaVersionID != r.MediaVersionID {
+	if c.MediaEpoch != r.MediaEpoch || c.PlaybackResourceID != r.PlaybackResourceID {
 		return "", nil, errMediaChanged
 	}
-	video, err := lockedVideo(ctx, q, actor, r.ID, r.MediaVersionID)
+	video, err := lockedVideo(ctx, q, actor, r.ID, r.PlaybackResourceID)
 	if err != nil {
 		return "", nil, err
 	}
@@ -126,27 +126,26 @@ func changeMedia(ctx context.Context, q *roomdb.Queries, r roomdb.Room, actor st
 	if c.MediaEpoch != r.MediaEpoch {
 		return "", nil, errMediaChanged
 	}
-	if !uuidPattern.MatchString(c.MediaVersionID) {
+	if !uuidPattern.MatchString(c.PlaybackResourceID) {
 		return "", nil, ErrInput
 	}
-	if c.MediaVersionID == r.MediaVersionID {
+	if c.PlaybackResourceID == r.PlaybackResourceID {
 		return "", nil, nil
 	}
 	if c.Peer != nil {
-		return switchTimeline(ctx, q, r, c.MediaVersionID, c.Peer.Duration, now)
+		return switchTimeline(ctx, q, r, c.PlaybackResourceID, c.Peer.Duration, now)
 	}
-	if _, err := q.LockSwitchAsset(ctx, c.MediaVersionID); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return "", nil, ErrWatch
-		}
-		return "", nil, err
-	}
-	v, err := q.Watchable(ctx, roomdb.WatchableParams{Viewer: actor, RoomID: r.ID, VersionID: c.MediaVersionID})
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil, ErrWatch
-	}
+	v, err := lockedVideo(ctx, q, actor, r.ID, c.PlaybackResourceID)
 	if err != nil {
 		return "", nil, err
+	}
+	if v.Kind == "upload" {
+		if _, err = q.LockSwitchAsset(ctx, c.PlaybackResourceID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return "", nil, ErrWatch
+			}
+			return "", nil, err
+		}
 	}
 	if c.AssetRevision != 0 && v.Revision != c.AssetRevision {
 		return "", nil, errMediaChanged
@@ -154,7 +153,7 @@ func changeMedia(ctx context.Context, q *roomdb.Queries, r roomdb.Room, actor st
 	if v.DurationMs <= 0 {
 		return "", nil, errDuration
 	}
-	if v.PublicationStatus != "published" && v.GrantedRoom != r.ID {
+	if v.Kind == "upload" && v.PublicationStatus != "published" && v.GrantedRoom != r.ID {
 		missing, err := q.MissingViewers(ctx, roomdb.MissingViewersParams{RoomID: r.ID, OwnerID: v.OwnerID, AssetID: v.AssetID})
 		if err != nil {
 			return "", nil, err
@@ -173,15 +172,15 @@ func changeMedia(ctx context.Context, q *roomdb.Queries, r roomdb.Room, actor st
 			if err = q.MarkAssetGrant(ctx, v.AssetID); err != nil {
 				return "", nil, err
 			}
-			if err = q.AuditShare(ctx, roomdb.AuditShareParams{AssetID: v.AssetID, VersionID: c.MediaVersionID, ActorID: actor, TargetRoomID: sql.NullString{String: r.ID, Valid: true}, CreatedAtMs: now}); err != nil {
+			if err = q.AuditShare(ctx, roomdb.AuditShareParams{AssetID: v.AssetID, PlaybackResourceID: c.PlaybackResourceID, ActorID: actor, TargetRoomID: sql.NullString{String: r.ID, Valid: true}, CreatedAtMs: now}); err != nil {
 				return "", nil, err
 			}
 		}
 	}
-	return switchTimeline(ctx, q, r, c.MediaVersionID, v.DurationMs, now)
+	return switchTimeline(ctx, q, r, c.PlaybackResourceID, v.DurationMs, now)
 }
-func switchTimeline(ctx context.Context, q *roomdb.Queries, r roomdb.Room, version string, duration, now int64) (string, any, error) {
-	p := Playback{MediaVersionID: version, Epoch: r.MediaEpoch + 1, Version: r.PlaybackVersion, DurationMS: duration, Rate: 1}
+func switchTimeline(ctx context.Context, q *roomdb.Queries, r roomdb.Room, resource string, duration, now int64) (string, any, error) {
+	p := Playback{PlaybackResourceID: resource, Epoch: r.MediaEpoch + 1, Version: r.PlaybackVersion, DurationMS: duration, Rate: 1}
 	err := p.save(ctx, q, r.ID, now)
 	return "room.media.changed", p, err
 }

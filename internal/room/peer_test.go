@@ -81,11 +81,11 @@ func TestMySQLPeerSourceLifecycle(t *testing.T) {
 	if err != nil || snap.Peer == nil || *snap.Peer != *create.Peer {
 		t.Fatal("source", err)
 	}
-	id := snap.MediaVersionID
+	id := snap.PlaybackResourceID
 	if _, e := s.Create(ctx, owner, Command{ID: newID(), Settings: create.Settings, MediaVersionID: id}); !errors.Is(e, ErrWatch) {
 		t.Fatal("peer leaked to another room", e)
 	}
-	if _, e := catalogdb.New(db).RoomPlaybackKey(ctx, catalogdb.RoomPlaybackKeyParams{RoomID: a.RoomID, Viewer: owner, VersionID: id}); !errors.Is(e, sql.ErrNoRows) {
+	if _, e := catalogdb.New(db).RoomPlaybackKey(ctx, catalogdb.RoomPlaybackKeyParams{RoomID: a.RoomID, Viewer: owner, ResourceID: id}); !errors.Is(e, sql.ErrNoRows) {
 		t.Fatal("peer received COS key", e)
 	}
 	play := Command{Type: "playback.play", ID: newID(), MediaVersionID: id, MediaEpoch: 1}
@@ -112,7 +112,7 @@ func TestMySQLPeerSourceLifecycle(t *testing.T) {
 		t.Fatal("duplicate change", e)
 	}
 	snap, err = s.Snapshot(ctx, a.RoomID, owner)
-	if err != nil || snap.MediaEpoch != 2 || snap.MediaVersionID == id || snap.Playback.Playing {
+	if err != nil || snap.MediaEpoch != 2 || snap.PlaybackResourceID == id || snap.Playback.Playing {
 		t.Fatal("wrong new timeline", err)
 	}
 }

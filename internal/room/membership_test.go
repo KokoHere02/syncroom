@@ -43,7 +43,8 @@ func TestMySQLMembershipTransitions(t *testing.T) {
 	}
 	asset, version := newID(), newID()
 	exec("INSERT INTO media_assets(id,owner_id,title,description,publication_status,created_at_ms) VALUES (?,?,'test','','published',1)", asset, a)
-	exec("INSERT INTO media_versions(id,asset_id,object_key,status,updated_at_ms) VALUES (?,?,?,'ready',1)", version, asset, version)
+	exec("INSERT INTO playback_resources(id,kind,title,description,status,visibility,rights_status,created_at_ms,updated_at_ms) VALUES (?,'upload','test','','ready','unlisted','own',1,1)", version)
+	exec("INSERT INTO media_versions(id,playback_resource_id,asset_id,object_key,status,updated_at_ms) VALUES (?,?,?,?,'ready',1)", version, version, asset, version)
 	s := New(db, 1, [32]byte{})
 	create := func(actor string) string {
 		t.Helper()

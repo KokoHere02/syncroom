@@ -28,12 +28,15 @@ func (p PeerSource) valid() bool {
 }
 
 func (p PeerSource) create(ctx context.Context, q *roomdb.Queries, room, owner, version string, now int64) error {
+	if err := q.CreatePeerResource(ctx, roomdb.CreatePeerResourceParams{ID: version, Title: p.Title, DurationMs: p.Duration, CreatedByUserID: sql.NullString{String: owner, Valid: owner != ""}, CreatedAtMs: now, UpdatedAtMs: now}); err != nil {
+		return err
+	}
 	asset := newID()
 	err := q.CreatePeerAsset(ctx, roomdb.CreatePeerAssetParams{ID: asset, OwnerID: owner, PeerRoomID: sql.NullString{String: room, Valid: true}, Title: p.Title, CreatedAtMs: now})
 	if err != nil {
 		return err
 	}
-	return q.CreatePeerVersion(ctx, roomdb.CreatePeerVersionParams{ID: version, AssetID: asset, ObjectKey: "peer/" + version, FileSha256: p.Hash, SizeBytes: p.Size, DurationMs: p.Duration, UpdatedAtMs: now})
+	return q.CreatePeerVersion(ctx, roomdb.CreatePeerVersionParams{ID: version, PlaybackResourceID: version, AssetID: asset, ObjectKey: "peer/" + version, FileSha256: p.Hash, SizeBytes: p.Size, DurationMs: p.Duration, UpdatedAtMs: now})
 }
 
 // PeerSignal is transient and addressed to a socket, including when a user has multiple tabs.
@@ -53,12 +56,12 @@ type peerHub struct {
 	rooms map[string]map[string]*PeerSocket
 }
 type PeerSocket struct {
-	svc                            *Service
-	id, room, user, owner, version string
-	epoch                          int64
-	membership                     int64
-	serving                        bool
-	incoming                       chan PeerSignal
+	svc                             *Service
+	id, room, user, owner, resource string
+	epoch                           int64
+	membership                      int64
+	serving                         bool
+	incoming                        chan PeerSignal
 }
 
 func (s *Service) PeerSocket(room, user string) *PeerSocket {
@@ -84,7 +87,7 @@ func (p *PeerSocket) Update(s Snapshot) {
 	if p.epoch != s.MediaEpoch || p.owner != s.OwnerID {
 		p.remove(group)
 	}
-	p.epoch, p.owner, p.version = s.MediaEpoch, s.OwnerID, s.MediaVersionID
+	p.epoch, p.owner, p.resource = s.MediaEpoch, s.OwnerID, s.PlaybackResourceID
 	p.membership = s.Self.Version
 	group[p.id] = p
 }
@@ -119,7 +122,7 @@ func (p *PeerSocket) Close() {
 	if serving {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, err := p.svc.Apply(ctx, p.room, p.user, Command{Type: "playback.pause", ID: newID(), providerLost: true, MediaVersionID: p.version, MediaEpoch: p.epoch})
+		_, err := p.svc.Apply(ctx, p.room, p.user, Command{Type: "playback.pause", ID: newID(), providerLost: true, PlaybackResourceID: p.resource, MediaEpoch: p.epoch})
 		if err != nil && !errors.Is(err, ErrClosed) && !errors.Is(err, errMediaChanged) && !errors.Is(err, ErrDenied) {
 			slog.Warn("could not pause disconnected peer source", "room", p.room, "error", err)
 		}
@@ -202,7 +205,7 @@ func (s *Service) RecoverPeerPlayback(ctx context.Context) error {
 		return err
 	}
 	for _, r := range rows {
-		if _, err = s.Apply(ctx, r.ID, r.OwnerID, Command{ID: newID(), Type: "playback.pause", MediaVersionID: r.MediaVersionID, MediaEpoch: r.MediaEpoch}); err != nil {
+		if _, err = s.Apply(ctx, r.ID, r.OwnerID, Command{ID: newID(), Type: "playback.pause", PlaybackResourceID: r.PlaybackResourceID, MediaEpoch: r.MediaEpoch}); err != nil {
 			return err
 		}
 	}

@@ -19,17 +19,17 @@ type ShareInput struct {
 	Target   string `json:"target"`
 }
 type SharedNote struct {
-	ID       string `json:"id"`
-	Title    string `json:"title"`
-	Body     string `json:"body,omitempty"`
-	Scope    string `json:"scope"`
-	Target   string `json:"target"`
-	Author   string `json:"author"`
-	Created  int64  `json:"created_at_ms"`
-	Media    string `json:"media_title,omitempty"`
-	Version  string `json:"media_version_id,omitempty"`
-	Room     string `json:"source_room,omitempty"`
-	Position int64  `json:"position_ms"`
+	ID                 string `json:"id"`
+	Title              string `json:"title"`
+	Body               string `json:"body,omitempty"`
+	Scope              string `json:"scope"`
+	Target             string `json:"target"`
+	Author             string `json:"author"`
+	Created            int64  `json:"created_at_ms"`
+	Media              string `json:"media_title,omitempty"`
+	PlaybackResourceID string `json:"playback_resource_id,omitempty"`
+	Room               string `json:"source_room,omitempty"`
+	Position           int64  `json:"position_ms"`
 }
 type ExportSelection struct {
 	ID       string `json:"id"`
@@ -154,11 +154,11 @@ func (s *Service) ShareNote(ctx context.Context, actor, id string, in ShareInput
 		return "", &Fault{"SHARE_EXISTS", "已经向该对象分享，请先撤回现有分享", 409}
 	}
 	position := n.PositionMs
-	if n.MediaVersionID == "" {
+	if n.PlaybackResourceID == "" {
 		position = -1
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO note_shares(id,author_id,note_id,scope,target_id,revision,title,body,media_title,media_version_id,source_room,position_ms,created_at_ms)
- VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, in.ID, actor, id, in.Scope, target, n.Revision, noteHeading(n.Title, n.Body), sharedText(n.Body), sharedText(n.MediaTitle), n.MediaVersionID, n.RoomID, position, time.Now().UnixMilli())
+	_, err = tx.ExecContext(ctx, `INSERT INTO note_shares(id,author_id,note_id,scope,target_id,revision,title,body,media_title,playback_resource_id,source_room,position_ms,created_at_ms)
+ VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, in.ID, actor, id, in.Scope, target, n.Revision, noteHeading(n.Title, n.Body), sharedText(n.Body), sharedText(n.MediaTitle), n.PlaybackResourceID, n.RoomID, position, time.Now().UnixMilli())
 	if err != nil {
 		return "", err
 	}
@@ -260,7 +260,7 @@ func (s *Service) NoteShares(ctx context.Context, actor, note, room, cursor stri
 }
 func (s *Service) ReadNoteShare(ctx context.Context, actor, id string) (SharedNote, error) {
 	var v SharedNote
-	err := s.db.QueryRowContext(ctx, "SELECT "+shareLabels+",s.body,s.media_title,s.media_version_id,CASE WHEN EXISTS(SELECT 1 FROM room_members m WHERE m.room_id=s.source_room AND m.user_id=? AND m.status='active') THEN s.source_room ELSE '' END"+shareSelect+" AND s.id=? AND (s.author_id=? OR "+shareAudience+")", actor, id, actor, actor, actor).Scan(&v.ID, &v.Title, &v.Scope, &v.Target, &v.Author, &v.Created, &v.Position, &v.Body, &v.Media, &v.Version, &v.Room)
+	err := s.db.QueryRowContext(ctx, "SELECT "+shareLabels+",s.body,s.media_title,s.playback_resource_id,CASE WHEN EXISTS(SELECT 1 FROM room_members m WHERE m.room_id=s.source_room AND m.user_id=? AND m.status='active') THEN s.source_room ELSE '' END"+shareSelect+" AND s.id=? AND (s.author_id=? OR "+shareAudience+")", actor, id, actor, actor, actor).Scan(&v.ID, &v.Title, &v.Scope, &v.Target, &v.Author, &v.Created, &v.Position, &v.Body, &v.Media, &v.PlaybackResourceID, &v.Room)
 	if errors.Is(err, sql.ErrNoRows) {
 		return v, noteMissing
 	}
@@ -282,9 +282,9 @@ func (s *Service) ExportNotes(ctx context.Context, actor string, in NoteExport) 
 			return "", ErrInput
 		}
 		seen[item.ID] = true
-		var title, body, media, version string
+		var title, body, media, resource string
 		var revision, ms int64
-		err = tx.QueryRowContext(ctx, "SELECT title,body,media_title,media_version_id,revision,position_ms FROM notes WHERE user_id=? AND id=?", actor, item.ID).Scan(&title, &body, &media, &version, &revision, &ms)
+		err = tx.QueryRowContext(ctx, "SELECT title,body,media_title,playback_resource_id,revision,position_ms FROM notes WHERE user_id=? AND id=?", actor, item.ID).Scan(&title, &body, &media, &resource, &revision, &ms)
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", noteMissing
 		}
@@ -301,7 +301,7 @@ func (s *Service) ExportNotes(ctx context.Context, actor string, in NoteExport) 
 			out.WriteString("## ")
 		}
 		out.WriteString(noteHeading(title, body) + "\n")
-		if version != "" && ms >= 0 {
+		if resource != "" && ms >= 0 {
 			fmt.Fprintf(&out, "%s · %02d:%02d:%02d\n", sharedText(media), ms/3600000, ms/60000%60, ms/1000%60)
 		}
 		out.WriteString("\n" + sharedText(body) + "\n")

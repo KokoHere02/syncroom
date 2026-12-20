@@ -38,7 +38,8 @@ func TestMySQLNotesAfterForcedArchive(t *testing.T) {
 		t.Helper()
 		a, v := newID(), newID()
 		exec("INSERT INTO media_assets(id,owner_id,title,description,created_at_ms) VALUES(?,?,'教学视频','',1)", a, owner)
-		exec("INSERT INTO media_versions(id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES(?,?,?,'ready',10000,1)", v, a, v)
+		exec("INSERT INTO playback_resources(id,kind,title,description,duration_ms,status,visibility,rights_status,created_at_ms,updated_at_ms) VALUES(?,'upload','教学视频','',10000,'ready','unlisted','own',1,1)", v)
+		exec("INSERT INTO media_versions(id,playback_resource_id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES(?,?,?,?,'ready',10000,1)", v, v, a, v)
 		return a, v
 	}
 	asset, a := media()
@@ -62,7 +63,7 @@ func TestMySQLNotesAfterForcedArchive(t *testing.T) {
 		t.Fatal("admin room search", managed, e)
 	}
 	listed := managed.Items[0]
-	if listed.ID != id || listed.Capacity != 3 || listed.JoinPolicy != "invite_only" || listed.MediaTitle != "教学视频" || listed.MediaVersionID != b || listed.OperatorName != "" {
+	if listed.ID != id || listed.Capacity != 3 || listed.JoinPolicy != "invite_only" || listed.MediaTitle != "教学视频" || listed.PlaybackResourceID != b || listed.OperatorName != "" {
 		t.Fatal("admin room list summary", listed)
 	}
 	command := newID()
@@ -85,7 +86,7 @@ func TestMySQLNotesAfterForcedArchive(t *testing.T) {
 		t.Fatal(e)
 	}
 	archive, e := s.Archive(ctx, peer, id)
-	if e != nil || len(archive.Segments) != 2 || archive.Segments[0].Version != a || archive.Kind != "admin" {
+	if e != nil || len(archive.Segments) != 2 || archive.Segments[0].PlaybackResourceID != a || archive.Kind != "admin" {
 		t.Fatal(archive, e)
 	}
 	detail, e := s.AdminRoom(ctx, admin, id)
@@ -119,7 +120,7 @@ func TestMySQLNotesAfterForcedArchive(t *testing.T) {
 	if e != nil || len(page.Items) != 1 || page.Rooms[0].Label != "复习" {
 		t.Fatal(page, e)
 	}
-	signing := catalogdb.RoomPlaybackKeyParams{RoomID: id, Viewer: peer, VersionID: a, Personal: true}
+	signing := catalogdb.RoomPlaybackKeyParams{RoomID: id, Viewer: peer, ResourceID: a, Personal: true}
 	catalog := catalogdb.New(db)
 	if _, e = catalog.RoomPlaybackKey(ctx, signing); e != nil {
 		t.Fatal(e)

@@ -67,7 +67,8 @@ func TestMySQLAnnotationRevisionsAndRecovery(t *testing.T) {
 	}
 	asset, version := newID(), newID()
 	exec("INSERT INTO media_assets(id,owner_id,title,description,publication_status,created_at_ms) VALUES (?,?,'lesson','','published',1)", asset, owner)
-	exec("INSERT INTO media_versions(id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES (?,?,?,'ready',6000,1)", version, asset, version)
+	exec("INSERT INTO playback_resources(id,kind,title,description,duration_ms,status,visibility,rights_status,created_at_ms,updated_at_ms) VALUES (?,'upload','lesson','',6000,'ready','unlisted','own',1,1)", version)
+	exec("INSERT INTO media_versions(id,playback_resource_id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES (?,?,?,?,'ready',6000,1)", version, version, asset, version)
 	s := New(db, 2, [32]byte{})
 	room, err := s.Create(ctx, owner, Command{ID: newID(), MediaVersionID: version, Settings: Settings{Name: "Annotation", Capacity: 2, JoinPolicy: "invite_only"}})
 	if err != nil {
@@ -119,7 +120,7 @@ func TestMySQLAnnotationRevisionsAndRecovery(t *testing.T) {
 	edit.MediaEpoch = 1
 	edit.Type = "annotation.delete"
 	del := apply(member, edit)
-	params := url.Values{"media_version_id": {version}, "mode": {"baseline"}, "through_seq": {strconv.FormatInt(a.Seq, 10)}}
+	params := url.Values{"playback_resource_id": {version}, "mode": {"baseline"}, "through_seq": {strconv.FormatInt(a.Seq, 10)}}
 	page, err := s.Annotations(ctx, room.RoomID, owner, params)
 	if err != nil || len(page.Items) != 1 {
 		t.Fatal("historical baseline", page, err)
@@ -152,7 +153,7 @@ func TestMySQLAnnotationRevisionsAndRecovery(t *testing.T) {
 			firstRevision = high
 		}
 	}
-	base := url.Values{"media_version_id": {version}, "mode": {"baseline"}, "through_seq": {strconv.FormatInt(high.Seq, 10)}}
+	base := url.Values{"playback_resource_id": {version}, "mode": {"baseline"}, "through_seq": {strconv.FormatInt(high.Seq, 10)}}
 	first, err := s.Annotations(ctx, room.RoomID, owner, base)
 	if err != nil || len(first.Items) != 32 || first.Next == 0 {
 		t.Fatal("baseline first page", err)
@@ -192,9 +193,10 @@ func TestMySQLAnnotationRevisionsAndRecovery(t *testing.T) {
 	otherVersion := newID()
 	secondAsset := newID()
 	exec("INSERT INTO media_assets(id,owner_id,title,description,publication_status,created_at_ms) VALUES (?,?,'second lesson','','published',2)", secondAsset, owner)
-	exec("INSERT INTO media_versions(id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES (?,?,?,'ready',6000,2)", otherVersion, secondAsset, otherVersion)
+	exec("INSERT INTO playback_resources(id,kind,title,description,duration_ms,status,visibility,rights_status,created_at_ms,updated_at_ms) VALUES (?,'upload','second lesson','',6000,'ready','unlisted','own',2,2)", otherVersion)
+	exec("INSERT INTO media_versions(id,playback_resource_id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES (?,?,?,?,'ready',6000,2)", otherVersion, otherVersion, secondAsset, otherVersion)
 	apply(owner, Command{Type: "room.media.change", MediaEpoch: 1, MediaVersionID: otherVersion})
-	view := url.Values{"media_version_id": {otherVersion}}
+	view := url.Values{"playback_resource_id": {otherVersion}}
 	page, err = s.Annotations(ctx, room.RoomID, owner, view)
 	if err != nil || len(page.Items) != 0 {
 		t.Fatal("drawing leaked across versions", err)
@@ -206,7 +208,7 @@ func TestMySQLAnnotationRevisionsAndRecovery(t *testing.T) {
 	if _, err = s.Apply(ctx, room.RoomID, member, stale); !errors.Is(err, errMediaChanged) {
 		t.Fatal("previous visit accepted", err)
 	}
-	view.Set("media_version_id", version)
+	view.Set("playback_resource_id", version)
 	page, err = s.Annotations(ctx, room.RoomID, owner, view)
 	if err != nil || len(page.Items) != 32 {
 		t.Fatal("return to original version", err)

@@ -35,7 +35,8 @@ func TestMySQLRoomCollaborationAndNoteScopes(t *testing.T) {
 	}
 	asset, version := newID(), newID()
 	exec("INSERT INTO media_assets(id,owner_id,title,description,publication_status,created_at_ms) VALUES (?,?,'课程','','published',1)", asset, host)
-	exec("INSERT INTO media_versions(id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES (?,?,?,'ready',90000,1)", version, asset, version)
+	exec("INSERT INTO playback_resources(id,kind,title,description,duration_ms,status,visibility,rights_status,created_by_user_id,created_at_ms,updated_at_ms) VALUES (?,'upload','课程','',90000,'ready','unlisted','own',?,1,1)", version, host)
+	exec("INSERT INTO media_versions(id,playback_resource_id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES (?,?,?,?,'ready',90000,1)", version, version, asset, version)
 	s := New(db, 3, [32]byte{})
 	created, err := s.Create(ctx, host, Command{ID: newID(), MediaVersionID: version, Settings: Settings{Name: "协作", Capacity: 3, JoinPolicy: "invite_only"}})
 	if err != nil {
@@ -121,7 +122,7 @@ func TestMySQLRoomCollaborationAndNoteScopes(t *testing.T) {
 	}
 	mute := apply(host, Command{Type: "member.chat.mute", Target: peer, TargetVersion: 1})
 	denied(peer, Command{Type: "chat.send", Body: "引用", ReplyTo: question.Seq}, errMuted)
-	n := NoteWrite{ID: newID(), Operation: newID(), Title: "标题", Body: "第一稿 https://fixture.test/a?q-signature=secret", Anchor: &NoteAnchor{RoomID: id, Version: version, Epoch: 1, Position: ms}}
+	n := NoteWrite{ID: newID(), Operation: newID(), Title: "标题", Body: "第一稿 https://fixture.test/a?q-signature=secret", Anchor: &NoteAnchor{RoomID: id, PlaybackResourceID: version, Epoch: 1, Position: ms}}
 	if _, err = s.WriteNote(ctx, peer, "POST", n); err != nil {
 		t.Fatal("muted note", err)
 	}

@@ -100,10 +100,10 @@ func annotationColor(color string) bool {
 }
 
 func changeAnnotation(ctx context.Context, q *roomdb.Queries, r roomdb.Room, actor string, c Command, ack *Ack, now int64) (string, any, error) {
-	if c.MediaVersionID != r.MediaVersionID || c.MediaEpoch != r.MediaEpoch {
+	if c.PlaybackResourceID != r.PlaybackResourceID || c.MediaEpoch != r.MediaEpoch {
 		return "", nil, errMediaChanged
 	}
-	if err := checkWatch(ctx, q, actor, r.ID, r.MediaVersionID); err != nil {
+	if err := checkWatch(ctx, q, actor, r.ID, r.PlaybackResourceID); err != nil {
 		return "", nil, err
 	}
 	if actor != r.OwnerID {
@@ -132,7 +132,7 @@ func changeAnnotation(ctx context.Context, q *roomdb.Queries, r roomdb.Room, act
 			return "", nil, errRevision
 		}
 	} else {
-		if !exists || row.Deleted || row.MediaVersionID != r.MediaVersionID {
+		if !exists || row.Deleted || row.PlaybackResourceID != r.PlaybackResourceID {
 			return "", nil, errRevision
 		}
 		if actor != row.AuthorID && actor != r.OwnerID {
@@ -149,7 +149,7 @@ func changeAnnotation(ctx context.Context, q *roomdb.Queries, r roomdb.Room, act
 	if deleted {
 		a.Drawing = nil
 	} else {
-		duration, err := q.MediaDuration(ctx, r.MediaVersionID)
+		duration, err := q.MediaDuration(ctx, r.PlaybackResourceID)
 		if err != nil {
 			return "", nil, err
 		}
@@ -162,17 +162,17 @@ func changeAnnotation(ctx context.Context, q *roomdb.Queries, r roomdb.Room, act
 	if err != nil {
 		return "", nil, err
 	}
-	err = q.AppendAnnotation(ctx, roomdb.AppendAnnotationParams{RoomID: r.ID, MediaVersionID: r.MediaVersionID, AnnotationID: a.ID, AuthorID: a.Author, Seq: ack.Seq + 1, Revision: a.Revision, AtMs: at, Deleted: deleted, Annotation: data})
+	err = q.AppendAnnotation(ctx, roomdb.AppendAnnotationParams{RoomID: r.ID, PlaybackResourceID: r.PlaybackResourceID, AnnotationID: a.ID, AuthorID: a.Author, Seq: ack.Seq + 1, Revision: a.Revision, AtMs: at, Deleted: deleted, Annotation: data})
 	if err != nil {
 		return "", nil, err
 	}
-	if err = q.DiscardRedo(ctx, roomdb.DiscardRedoParams{RoomID: r.ID, MediaVersionID: r.MediaVersionID, ActorID: actor}); err != nil {
+	if err = q.DiscardRedo(ctx, roomdb.DiscardRedoParams{RoomID: r.ID, PlaybackResourceID: r.PlaybackResourceID, ActorID: actor}); err != nil {
 		return "", nil, err
 	}
 	if err = q.InvalidateForeignOperations(ctx, roomdb.InvalidateForeignOperationsParams{RoomID: r.ID, AnnotationID: a.ID, ActorID: actor}); err != nil {
 		return "", nil, err
 	}
-	if err = q.NewAnnotationOperation(ctx, roomdb.NewAnnotationOperationParams{RoomID: r.ID, Seq: ack.Seq + 1, MediaVersionID: r.MediaVersionID, ActorID: actor, AnnotationID: a.ID, Kind: c.Type, OriginalRevision: a.Revision}); err != nil {
+	if err = q.NewAnnotationOperation(ctx, roomdb.NewAnnotationOperationParams{RoomID: r.ID, Seq: ack.Seq + 1, PlaybackResourceID: r.PlaybackResourceID, ActorID: actor, AnnotationID: a.ID, Kind: c.Type, OriginalRevision: a.Revision}); err != nil {
 		return "", nil, err
 	}
 	ack.AnnotationID = a.ID
@@ -198,10 +198,17 @@ func cursorNumber(params url.Values, key string) (int64, error) {
 	return n, nil
 }
 
+func playbackResourceQuery(params url.Values) string {
+	if value := params.Get("playback_resource_id"); value != "" {
+		return value
+	}
+	return params.Get("media_version_id")
+}
+
 // Annotations pages a stable baseline or delta through a fixed room sequence.
 func (s *Service) Annotations(ctx context.Context, id, actor string, params url.Values) (annotationPage, error) {
 	page := annotationPage{Items: []json.RawMessage{}}
-	version := params.Get("media_version_id")
+	resource := playbackResourceQuery(params)
 	after, err := cursorNumber(params, "after_seq")
 	if err != nil {
 		return page, err
@@ -227,11 +234,11 @@ func (s *Service) Annotations(ctx context.Context, id, actor string, params url.
 	if err != nil {
 		return page, err
 	}
-	if version != r.MediaVersionID && r.Status != "ended" {
+	if resource != r.PlaybackResourceID && r.Status != "ended" {
 		return page, errMediaChanged
 	}
-	if version != r.MediaVersionID {
-		used, e := q.RoomUsedVersion(ctx, roomdb.RoomUsedVersionParams{RoomID: id, MediaVersionID: version})
+	if resource != r.PlaybackResourceID {
+		used, e := q.RoomUsedVersion(ctx, roomdb.RoomUsedVersionParams{RoomID: id, PlaybackResourceID: resource})
 		if e != nil {
 			return page, e
 		}
@@ -239,7 +246,7 @@ func (s *Service) Annotations(ctx context.Context, id, actor string, params url.
 			return page, ErrWatch
 		}
 	}
-	_, err = q.Watchable(ctx, roomdb.WatchableParams{Viewer: actor, RoomID: id, VersionID: version})
+	_, err = q.Watchable(ctx, roomdb.WatchableParams{Viewer: actor, RoomID: id, ResourceID: resource})
 	if errors.Is(err, sql.ErrNoRows) {
 		return page, ErrWatch
 	}
@@ -264,7 +271,7 @@ func (s *Service) Annotations(ctx context.Context, id, actor string, params url.
 		return page, ErrInput
 	}
 	if mode == "baseline" || (mode == "" && !params.Has("after_seq")) {
-		rows, err := q.AnnotationBaseline(ctx, roomdb.AnnotationBaselineParams{RoomID: id, MediaVersionID: version, AfterSeq: after, ThroughSeq: through})
+		rows, err := q.AnnotationBaseline(ctx, roomdb.AnnotationBaselineParams{RoomID: id, PlaybackResourceID: resource, AfterSeq: after, ThroughSeq: through})
 		if err != nil {
 			return page, err
 		}
@@ -272,7 +279,7 @@ func (s *Service) Annotations(ctx context.Context, id, actor string, params url.
 			appendRow(row.Seq, row.Annotation)
 		}
 	} else {
-		rows, err := q.AnnotationDelta(ctx, roomdb.AnnotationDeltaParams{RoomID: id, MediaVersionID: version, AfterSeq: after, ThroughSeq: through})
+		rows, err := q.AnnotationDelta(ctx, roomdb.AnnotationDeltaParams{RoomID: id, PlaybackResourceID: resource, AfterSeq: after, ThroughSeq: through})
 		if err != nil {
 			return page, err
 		}

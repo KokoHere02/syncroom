@@ -20,7 +20,7 @@ func historyCandidate(ctx context.Context, q *roomdb.Queries, r roomdb.Room, act
 	if state == "undone" {
 		blocked = "blockedRedo"
 	}
-	op, err := q.AnnotationCandidate(ctx, roomdb.AnnotationCandidateParams{RoomID: r.ID, MediaVersionID: r.MediaVersionID, ActorID: actor, StackState: state, BlockedState: blocked})
+	op, err := q.AnnotationCandidate(ctx, roomdb.AnnotationCandidateParams{RoomID: r.ID, PlaybackResourceID: r.PlaybackResourceID, ActorID: actor, StackState: state, BlockedState: blocked})
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, op, nil
 	}
@@ -77,7 +77,7 @@ func restoreAnnotation(ctx context.Context, q *roomdb.Queries, r roomdb.Room, ac
 	if err != nil {
 		return "", nil, err
 	}
-	if err = q.AppendAnnotation(ctx, roomdb.AppendAnnotationParams{RoomID: r.ID, MediaVersionID: r.MediaVersionID, AnnotationID: op.AnnotationID, AuthorID: restored.Author, Seq: ack.Seq + 1, Revision: restored.Revision, AtMs: at, Deleted: restored.Drawing == nil, Annotation: raw}); err != nil {
+	if err = q.AppendAnnotation(ctx, roomdb.AppendAnnotationParams{RoomID: r.ID, PlaybackResourceID: r.PlaybackResourceID, AnnotationID: op.AnnotationID, AuthorID: restored.Author, Seq: ack.Seq + 1, Revision: restored.Revision, AtMs: at, Deleted: restored.Drawing == nil, Annotation: raw}); err != nil {
 		return "", nil, err
 	}
 	if err = q.SetOperationState(ctx, transition); err != nil {

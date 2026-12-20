@@ -378,7 +378,11 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if transient {
-				a.rooms.PublishPreview(ctx, id, actor, snap.Self.Version, room.Preview{Type: c.Type, Gesture: c.Gesture, Frame: c.Frame, Version: c.MediaVersionID, Epoch: c.MediaEpoch, Drawing: c.Drawing})
+				resource := c.PlaybackResourceID
+				if resource == "" {
+					resource = c.MediaVersionID
+				}
+				a.rooms.PublishPreview(ctx, id, actor, snap.Self.Version, room.Preview{Type: c.Type, Gesture: c.Gesture, Frame: c.Frame, PlaybackResourceID: resource, Epoch: c.MediaEpoch, Drawing: c.Drawing})
 				continue
 			}
 			var ack room.Ack

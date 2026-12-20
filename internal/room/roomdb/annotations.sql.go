@@ -12,7 +12,7 @@ import (
 
 const annotationBaseline = `-- name: AnnotationBaseline :many
 SELECT a.seq, a.annotation FROM room_annotation_changes a
-WHERE a.room_id=? AND a.media_version_id=?
+WHERE a.room_id=? AND a.playback_resource_id=?
 AND a.seq>? AND a.seq<=? AND a.deleted=0
 AND NOT EXISTS (SELECT 1 FROM room_annotation_changes b WHERE b.room_id=a.room_id
 AND b.annotation_id=a.annotation_id AND b.revision>a.revision AND b.seq<=?)
@@ -20,10 +20,10 @@ ORDER BY a.seq LIMIT 33
 `
 
 type AnnotationBaselineParams struct {
-	RoomID         string
-	MediaVersionID string
-	AfterSeq       int64
-	ThroughSeq     int64
+	RoomID             string
+	PlaybackResourceID string
+	AfterSeq           int64
+	ThroughSeq         int64
 }
 
 type AnnotationBaselineRow struct {
@@ -34,7 +34,7 @@ type AnnotationBaselineRow struct {
 func (q *Queries) AnnotationBaseline(ctx context.Context, arg AnnotationBaselineParams) ([]AnnotationBaselineRow, error) {
 	rows, err := q.db.QueryContext(ctx, annotationBaseline,
 		arg.RoomID,
-		arg.MediaVersionID,
+		arg.PlaybackResourceID,
 		arg.AfterSeq,
 		arg.ThroughSeq,
 		arg.ThroughSeq,
@@ -61,15 +61,15 @@ func (q *Queries) AnnotationBaseline(ctx context.Context, arg AnnotationBaseline
 }
 
 const annotationDelta = `-- name: AnnotationDelta :many
-SELECT seq, annotation FROM room_annotation_changes WHERE room_id=? AND media_version_id=?
+SELECT seq, annotation FROM room_annotation_changes WHERE room_id=? AND playback_resource_id=?
 AND seq>? AND seq<=? ORDER BY seq LIMIT 33
 `
 
 type AnnotationDeltaParams struct {
-	RoomID         string
-	MediaVersionID string
-	AfterSeq       int64
-	ThroughSeq     int64
+	RoomID             string
+	PlaybackResourceID string
+	AfterSeq           int64
+	ThroughSeq         int64
 }
 
 type AnnotationDeltaRow struct {
@@ -80,7 +80,7 @@ type AnnotationDeltaRow struct {
 func (q *Queries) AnnotationDelta(ctx context.Context, arg AnnotationDeltaParams) ([]AnnotationDeltaRow, error) {
 	rows, err := q.db.QueryContext(ctx, annotationDelta,
 		arg.RoomID,
-		arg.MediaVersionID,
+		arg.PlaybackResourceID,
 		arg.AfterSeq,
 		arg.ThroughSeq,
 	)
@@ -106,7 +106,7 @@ func (q *Queries) AnnotationDelta(ctx context.Context, arg AnnotationDeltaParams
 }
 
 const annotationHead = `-- name: AnnotationHead :one
-SELECT author_id, media_version_id, revision, deleted, at_ms FROM room_annotation_changes
+SELECT author_id, playback_resource_id, revision, deleted, at_ms FROM room_annotation_changes
 WHERE room_id=? AND annotation_id=? ORDER BY revision DESC LIMIT 1
 `
 
@@ -116,11 +116,11 @@ type AnnotationHeadParams struct {
 }
 
 type AnnotationHeadRow struct {
-	AuthorID       string
-	MediaVersionID string
-	Revision       int64
-	Deleted        bool
-	AtMs           int64
+	AuthorID           string
+	PlaybackResourceID string
+	Revision           int64
+	Deleted            bool
+	AtMs               int64
 }
 
 func (q *Queries) AnnotationHead(ctx context.Context, arg AnnotationHeadParams) (AnnotationHeadRow, error) {
@@ -128,7 +128,7 @@ func (q *Queries) AnnotationHead(ctx context.Context, arg AnnotationHeadParams) 
 	var i AnnotationHeadRow
 	err := row.Scan(
 		&i.AuthorID,
-		&i.MediaVersionID,
+		&i.PlaybackResourceID,
 		&i.Revision,
 		&i.Deleted,
 		&i.AtMs,
@@ -137,26 +137,26 @@ func (q *Queries) AnnotationHead(ctx context.Context, arg AnnotationHeadParams) 
 }
 
 const appendAnnotation = `-- name: AppendAnnotation :exec
-INSERT INTO room_annotation_changes(room_id, media_version_id, annotation_id, author_id, seq, revision, at_ms, deleted, annotation)
+INSERT INTO room_annotation_changes(room_id, playback_resource_id, annotation_id, author_id, seq, revision, at_ms, deleted, annotation)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type AppendAnnotationParams struct {
-	RoomID         string
-	MediaVersionID string
-	AnnotationID   string
-	AuthorID       string
-	Seq            int64
-	Revision       int64
-	AtMs           int64
-	Deleted        bool
-	Annotation     json.RawMessage
+	RoomID             string
+	PlaybackResourceID string
+	AnnotationID       string
+	AuthorID           string
+	Seq                int64
+	Revision           int64
+	AtMs               int64
+	Deleted            bool
+	Annotation         json.RawMessage
 }
 
 func (q *Queries) AppendAnnotation(ctx context.Context, arg AppendAnnotationParams) error {
 	_, err := q.db.ExecContext(ctx, appendAnnotation,
 		arg.RoomID,
-		arg.MediaVersionID,
+		arg.PlaybackResourceID,
 		arg.AnnotationID,
 		arg.AuthorID,
 		arg.Seq,
@@ -170,15 +170,15 @@ func (q *Queries) AppendAnnotation(ctx context.Context, arg AppendAnnotationPara
 
 const liveAnnotations = `-- name: LiveAnnotations :many
 SELECT seq, annotation FROM room_annotation_changes
-WHERE room_id=? AND media_version_id=? AND seq>? AND seq<=?
+WHERE room_id=? AND playback_resource_id=? AND seq>? AND seq<=?
 ORDER BY seq LIMIT 128
 `
 
 type LiveAnnotationsParams struct {
-	RoomID         string
-	MediaVersionID string
-	AfterSeq       int64
-	ThroughSeq     int64
+	RoomID             string
+	PlaybackResourceID string
+	AfterSeq           int64
+	ThroughSeq         int64
 }
 
 type LiveAnnotationsRow struct {
@@ -189,7 +189,7 @@ type LiveAnnotationsRow struct {
 func (q *Queries) LiveAnnotations(ctx context.Context, arg LiveAnnotationsParams) ([]LiveAnnotationsRow, error) {
 	rows, err := q.db.QueryContext(ctx, liveAnnotations,
 		arg.RoomID,
-		arg.MediaVersionID,
+		arg.PlaybackResourceID,
 		arg.AfterSeq,
 		arg.ThroughSeq,
 	)

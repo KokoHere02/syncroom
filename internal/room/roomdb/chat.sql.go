@@ -12,17 +12,17 @@ import (
 )
 
 const addMessage = `-- name: AddMessage :exec
-INSERT INTO room_messages(room_id,seq,actor_id,command_id,media_version_id,created_at_ms,message) VALUES (?,?,?,?,?,?,?)
+INSERT INTO room_messages(room_id,seq,actor_id,command_id,playback_resource_id,created_at_ms,message) VALUES (?,?,?,?,?,?,?)
 `
 
 type AddMessageParams struct {
-	RoomID         string
-	Seq            int64
-	ActorID        sql.NullString
-	CommandID      sql.NullString
-	MediaVersionID sql.NullString
-	CreatedAtMs    int64
-	Message        json.RawMessage
+	RoomID             string
+	Seq                int64
+	ActorID            sql.NullString
+	CommandID          sql.NullString
+	PlaybackResourceID sql.NullString
+	CreatedAtMs        int64
+	Message            json.RawMessage
 }
 
 func (q *Queries) AddMessage(ctx context.Context, arg AddMessageParams) error {
@@ -31,7 +31,7 @@ func (q *Queries) AddMessage(ctx context.Context, arg AddMessageParams) error {
 		arg.Seq,
 		arg.ActorID,
 		arg.CommandID,
-		arg.MediaVersionID,
+		arg.PlaybackResourceID,
 		arg.CreatedAtMs,
 		arg.Message,
 	)

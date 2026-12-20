@@ -33,24 +33,54 @@ func (q *Queries) CreatePeerAsset(ctx context.Context, arg CreatePeerAssetParams
 	return err
 }
 
+const createPeerResource = `-- name: CreatePeerResource :exec
+INSERT INTO playback_resources(
+  id,kind,title,description,cover_url,duration_ms,status,visibility,rights_status,
+  license_code,license_url,attribution,source_page_url,revision,created_by_user_id,created_at_ms,updated_at_ms
+) VALUES (?, 'peer', ?, '', '', ?, 'ready', 'unlisted', 'own', '', '', '', '', 1, ?, ?, ?)
+`
+
+type CreatePeerResourceParams struct {
+	ID              string
+	Title           string
+	DurationMs      int64
+	CreatedByUserID sql.NullString
+	CreatedAtMs     int64
+	UpdatedAtMs     int64
+}
+
+func (q *Queries) CreatePeerResource(ctx context.Context, arg CreatePeerResourceParams) error {
+	_, err := q.db.ExecContext(ctx, createPeerResource,
+		arg.ID,
+		arg.Title,
+		arg.DurationMs,
+		arg.CreatedByUserID,
+		arg.CreatedAtMs,
+		arg.UpdatedAtMs,
+	)
+	return err
+}
+
 const createPeerVersion = `-- name: CreatePeerVersion :exec
-INSERT INTO media_versions(id,asset_id,object_key,status,file_sha256,size_bytes,duration_ms,updated_at_ms)
-VALUES (?,?,?,'ready',?,?,?,?)
+INSERT INTO media_versions(id,playback_resource_id,asset_id,object_key,status,file_sha256,size_bytes,duration_ms,updated_at_ms)
+VALUES (?,?,?,?,'ready',?,?,?,?)
 `
 
 type CreatePeerVersionParams struct {
-	ID          string
-	AssetID     string
-	ObjectKey   string
-	FileSha256  string
-	SizeBytes   int64
-	DurationMs  int64
-	UpdatedAtMs int64
+	ID                 string
+	PlaybackResourceID string
+	AssetID            string
+	ObjectKey          string
+	FileSha256         string
+	SizeBytes          int64
+	DurationMs         int64
+	UpdatedAtMs        int64
 }
 
 func (q *Queries) CreatePeerVersion(ctx context.Context, arg CreatePeerVersionParams) error {
 	_, err := q.db.ExecContext(ctx, createPeerVersion,
 		arg.ID,
+		arg.PlaybackResourceID,
 		arg.AssetID,
 		arg.ObjectKey,
 		arg.FileSha256,
@@ -62,15 +92,15 @@ func (q *Queries) CreatePeerVersion(ctx context.Context, arg CreatePeerVersionPa
 }
 
 const playingPeerRooms = `-- name: PlayingPeerRooms :many
-SELECT r.id,r.owner_id,r.media_version_id,r.media_epoch FROM rooms r JOIN media_versions v ON v.id=r.media_version_id
+SELECT r.id,r.owner_id,r.playback_resource_id,r.media_epoch FROM rooms r JOIN media_versions v ON v.playback_resource_id=r.playback_resource_id
 JOIN media_assets a ON a.id=v.asset_id WHERE r.status='active' AND r.playing AND a.peer_room_id=r.id
 `
 
 type PlayingPeerRoomsRow struct {
-	ID             string
-	OwnerID        string
-	MediaVersionID string
-	MediaEpoch     int64
+	ID                 string
+	OwnerID            string
+	PlaybackResourceID string
+	MediaEpoch         int64
 }
 
 func (q *Queries) PlayingPeerRooms(ctx context.Context) ([]PlayingPeerRoomsRow, error) {
@@ -85,7 +115,7 @@ func (q *Queries) PlayingPeerRooms(ctx context.Context) ([]PlayingPeerRoomsRow, 
 		if err := rows.Scan(
 			&i.ID,
 			&i.OwnerID,
-			&i.MediaVersionID,
+			&i.PlaybackResourceID,
 			&i.MediaEpoch,
 		); err != nil {
 			return nil, err

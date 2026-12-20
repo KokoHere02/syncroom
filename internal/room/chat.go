@@ -22,19 +22,19 @@ type Quote struct {
 	Name  string `json:"nickname"`
 }
 type ChatMessage struct {
-	Quote     *Quote `json:"quote,omitempty"`
-	Status    string `json:"question_status,omitempty"`
-	Revision  int64  `json:"revision,omitempty"`
-	Seq       int64  `json:"seq"`
-	Kind      string `json:"kind"`
-	Body      string `json:"body"`
-	Created   int64  `json:"created_at_ms"`
-	Actor     string `json:"actor_id,omitempty"`
-	Name      string `json:"nickname,omitempty"`
-	CommandID string `json:"command_id,omitempty"`
-	Version   string `json:"media_version_id,omitempty"`
-	Epoch     int64  `json:"media_epoch,omitempty"`
-	Position  *int64 `json:"position_ms,omitempty"`
+	Quote              *Quote `json:"quote,omitempty"`
+	Status             string `json:"question_status,omitempty"`
+	Revision           int64  `json:"revision,omitempty"`
+	Seq                int64  `json:"seq"`
+	Kind               string `json:"kind"`
+	Body               string `json:"body"`
+	Created            int64  `json:"created_at_ms"`
+	Actor              string `json:"actor_id,omitempty"`
+	Name               string `json:"nickname,omitempty"`
+	CommandID          string `json:"command_id,omitempty"`
+	PlaybackResourceID string `json:"playback_resource_id,omitempty"`
+	Epoch              int64  `json:"media_epoch,omitempty"`
+	Position           *int64 `json:"position_ms,omitempty"`
 }
 
 func saveMessage(ctx context.Context, q *roomdb.Queries, id string, m ChatMessage) error {
@@ -47,7 +47,7 @@ func saveMessage(ctx context.Context, q *roomdb.Queries, id string, m ChatMessag
 func qMessage(id string, m ChatMessage, data []byte) roomdb.AddMessageParams {
 	return roomdb.AddMessageParams{RoomID: id, Seq: m.Seq, CreatedAtMs: m.Created, Message: data,
 		ActorID: sql.NullString{String: m.Actor, Valid: m.Actor != ""}, CommandID: sql.NullString{String: m.CommandID, Valid: m.CommandID != ""},
-		MediaVersionID: sql.NullString{String: m.Version, Valid: m.Version != ""}}
+		PlaybackResourceID: sql.NullString{String: m.PlaybackResourceID, Valid: m.PlaybackResourceID != ""}}
 }
 
 func sendChat(ctx context.Context, q *roomdb.Queries, r roomdb.Room, actor string, c Command, ack *Ack, now int64) (string, any, error) {
@@ -88,14 +88,14 @@ func sendChat(ctx context.Context, q *roomdb.Queries, r roomdb.Room, actor strin
 		}
 		m.Quote = &Quote{original.Seq, string(excerpt), original.Actor, original.Name}
 	}
-	if c.PositionMS != nil || c.MediaVersionID != "" || c.MediaEpoch != 0 {
-		if c.MediaEpoch != r.MediaEpoch || c.MediaVersionID != r.MediaVersionID {
+	if c.PositionMS != nil || c.PlaybackResourceID != "" || c.MediaEpoch != 0 {
+		if c.MediaEpoch != r.MediaEpoch || c.PlaybackResourceID != r.PlaybackResourceID {
 			return "", nil, errMediaChanged
 		}
-		if err = checkWatch(ctx, q, actor, r.ID, r.MediaVersionID); err != nil {
+		if err = checkWatch(ctx, q, actor, r.ID, r.PlaybackResourceID); err != nil {
 			return "", nil, err
 		}
-		duration, err := q.MediaDuration(ctx, r.MediaVersionID)
+		duration, err := q.MediaDuration(ctx, r.PlaybackResourceID)
 		if err != nil {
 			return "", nil, err
 		}
@@ -104,7 +104,7 @@ func sendChat(ctx context.Context, q *roomdb.Queries, r roomdb.Room, actor strin
 		}
 		m.Kind = "question"
 		m.Status = "open"
-		m.Version = c.MediaVersionID
+		m.PlaybackResourceID = c.PlaybackResourceID
 		m.Epoch = c.MediaEpoch
 		m.Position = c.PositionMS
 	}

@@ -10,13 +10,13 @@ import (
 )
 
 type Event struct {
-	Annotation json.RawMessage `json:"annotation,omitempty"`
-	Version    string          `json:"media_version_id,omitempty"`
-	Epoch      int64           `json:"media_epoch,omitempty"`
-	Message    json.RawMessage `json:"message,omitempty"`
-	Type       string          `json:"type"`
-	Seq        int64           `json:"seq"`
-	Payload    json.RawMessage `json:"payload"`
+	Annotation         json.RawMessage `json:"annotation,omitempty"`
+	PlaybackResourceID string          `json:"playback_resource_id,omitempty"`
+	Epoch              int64           `json:"media_epoch,omitempty"`
+	Message            json.RawMessage `json:"message,omitempty"`
+	Type               string          `json:"type"`
+	Seq                int64           `json:"seq"`
+	Payload            json.RawMessage `json:"payload"`
 }
 
 // Events returns a bounded continuous range. A nil range requests a full snapshot.
@@ -71,24 +71,24 @@ func (s *Service) LiveEvents(ctx context.Context, viewer string, after int64, sn
 	if err != nil {
 		return nil, err
 	}
-	if r.MediaEpoch != snap.MediaEpoch || r.MediaVersionID != snap.MediaVersionID {
+	if r.MediaEpoch != snap.MediaEpoch || r.PlaybackResourceID != snap.PlaybackResourceID {
 		return events, nil
 	}
-	_, err = q.Watchable(ctx, roomdb.WatchableParams{Viewer: viewer, RoomID: r.ID, VersionID: r.MediaVersionID})
+	_, err = q.Watchable(ctx, roomdb.WatchableParams{Viewer: viewer, RoomID: r.ID, ResourceID: r.PlaybackResourceID})
 	if errors.Is(err, sql.ErrNoRows) {
 		return events, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	rows, err := q.LiveAnnotations(ctx, roomdb.LiveAnnotationsParams{RoomID: r.ID, MediaVersionID: r.MediaVersionID, AfterSeq: after, ThroughSeq: snap.Seq})
+	rows, err := q.LiveAnnotations(ctx, roomdb.LiveAnnotationsParams{RoomID: r.ID, PlaybackResourceID: r.PlaybackResourceID, AfterSeq: after, ThroughSeq: snap.Seq})
 	if err != nil {
 		return nil, err
 	}
 	for _, row := range rows {
 		e := &events[row.Seq-after-1]
 		e.Annotation = row.Annotation
-		e.Version = r.MediaVersionID
+		e.PlaybackResourceID = r.PlaybackResourceID
 		e.Epoch = r.MediaEpoch
 	}
 	return events, tx.Commit()

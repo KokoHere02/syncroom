@@ -35,7 +35,8 @@ func TestMySQLPlaybackAndSwitch(t *testing.T) {
 	}
 	asset, version := newID(), newID()
 	exec("INSERT INTO media_assets(id,owner_id,title,description,publication_status,created_at_ms) VALUES (?,?,'test','','published',1)", asset, a)
-	exec("INSERT INTO media_versions(id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES (?,?,?,'ready',120000,1)", version, asset, version)
+	exec("INSERT INTO playback_resources(id,kind,title,description,duration_ms,status,visibility,rights_status,created_at_ms,updated_at_ms) VALUES (?,'upload','test','',120000,'ready','unlisted','own',1,1)", version)
+	exec("INSERT INTO media_versions(id,playback_resource_id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES (?,?,?,?,'ready',120000,1)", version, version, asset, version)
 	s := New(db, 1, [32]byte{})
 	create := func(actor string) string {
 		t.Helper()
@@ -105,11 +106,12 @@ func TestMySQLPlaybackAndSwitch(t *testing.T) {
 	}
 	private, next := newID(), newID()
 	exec("INSERT INTO media_assets(id,owner_id,title,description,publication_status,created_at_ms) VALUES (?,?,'next','','private',1)", private, a)
-	exec("INSERT INTO media_versions(id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES (?,?,?,'ready',65000,1)", next, private, next)
-	change := Command{Type: "room.media.change", MediaEpoch: 1, MediaVersionID: next}
+	exec("INSERT INTO playback_resources(id,kind,title,description,duration_ms,status,visibility,rights_status,created_at_ms,updated_at_ms) VALUES (?,'upload','next','',65000,'ready','unlisted','own',1,1)", next)
+	exec("INSERT INTO media_versions(id,playback_resource_id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES (?,?,?,?,'ready',65000,1)", next, next, private, next)
+	change := Command{Type: "room.media.change", MediaEpoch: 1, PlaybackResourceID: next}
 	denied(b, change)
 	denied(a, change)
-	if snap().MediaVersionID != version {
+	if snap().PlaybackResourceID != version {
 		t.Fatal("partial switch")
 	}
 	change.ShareRoom = true
@@ -133,11 +135,11 @@ func TestMySQLPlaybackAndSwitch(t *testing.T) {
 	withoutGrant := change
 	withoutGrant.ShareRoom = false
 	denied(a, withoutGrant)
-	if snap().MediaVersionID != version {
+	if snap().PlaybackResourceID != version {
 		t.Fatal("media switched on rollback")
 	}
 	apply(a, change)
-	if p := snap(); p.Epoch != 2 || p.MediaVersionID != next || p.Rate != 1 || p.PositionMS != 0 || p.Playing {
+	if p := snap(); p.Epoch != 2 || p.PlaybackResourceID != next || p.Rate != 1 || p.PositionMS != 0 || p.Playing {
 		t.Fatal(p)
 	}
 	// A fresh service instance has only durable room state to recover from.
@@ -185,7 +187,8 @@ func TestMySQLPlaybackAndSwitch(t *testing.T) {
 	// Whichever wins the room lock must leave every active member able to watch.
 	privateB, versionB := newID(), newID()
 	exec("INSERT INTO media_assets(id,owner_id,title,description,publication_status,created_at_ms) VALUES (?,?,'race','','private',1)", privateB, b)
-	exec("INSERT INTO media_versions(id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES (?,?,?,'ready',50000,1)", versionB, privateB, versionB)
+	exec("INSERT INTO playback_resources(id,kind,title,description,duration_ms,status,visibility,rights_status,created_at_ms,updated_at_ms) VALUES (?,'upload','race','',50000,'ready','unlisted','own',1,1)", versionB)
+	exec("INSERT INTO media_versions(id,playback_resource_id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES (?,?,?,?,'ready',50000,1)", versionB, versionB, privateB, versionB)
 	link, err := s.Apply(ctx, other, b, Command{Type: "invite.create", ID: newID()})
 	if err != nil {
 		t.Fatal(err)

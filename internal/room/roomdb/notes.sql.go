@@ -37,11 +37,12 @@ func (q *Queries) AddForceEnd(ctx context.Context, arg AddForceEndParams) error 
 const adminRooms = `-- name: AdminRooms :many
 SELECT r.id,r.name,r.status,r.owner_id,u.nickname,r.created_at_ms,COALESCE(r.ended_at_ms,0) AS ended,
  COALESCE(f.reason,'') reason,COALESCE(f.actor_id,'') ended_by,
- COALESCE(op.nickname,'') operator_name,r.capacity,r.join_policy,r.media_version_id,COALESCE(a.title,'') media_title,
+ COALESCE(op.nickname,'') operator_name,r.capacity,r.join_policy,r.playback_resource_id,COALESCE(a.title,pr.title,'') media_title,
  (SELECT COUNT(*) FROM room_members m WHERE m.room_id=r.id AND m.status='active') member_count
 FROM rooms r JOIN users u ON u.id=r.owner_id LEFT JOIN room_force_ends f ON f.room_id=r.id
 LEFT JOIN users op ON op.id=f.actor_id
-LEFT JOIN media_versions v ON v.id=r.media_version_id LEFT JOIN media_assets a ON a.id=v.asset_id
+LEFT JOIN playback_resources pr ON pr.id=r.playback_resource_id
+LEFT JOIN media_versions v ON v.playback_resource_id=r.playback_resource_id LEFT JOIN media_assets a ON a.id=v.asset_id
 WHERE (?='' OR r.status=?) AND (LOCATE(?,r.name)>0 OR r.id=?)
 AND r.id>? ORDER BY r.id LIMIT 31
 `
@@ -54,21 +55,21 @@ type AdminRoomsParams struct {
 }
 
 type AdminRoomsRow struct {
-	ID             string
-	Name           string
-	Status         string
-	OwnerID        string
-	Nickname       string
-	CreatedAtMs    int64
-	Ended          int64
-	Reason         string
-	EndedBy        string
-	OperatorName   string
-	Capacity       int32
-	JoinPolicy     string
-	MediaVersionID string
-	MediaTitle     string
-	MemberCount    int64
+	ID                 string
+	Name               string
+	Status             string
+	OwnerID            string
+	Nickname           string
+	CreatedAtMs        int64
+	Ended              int64
+	Reason             string
+	EndedBy            string
+	OperatorName       string
+	Capacity           int32
+	JoinPolicy         string
+	PlaybackResourceID string
+	MediaTitle         string
+	MemberCount        int64
 }
 
 func (q *Queries) AdminRooms(ctx context.Context, arg AdminRoomsParams) ([]AdminRoomsRow, error) {
@@ -99,7 +100,7 @@ func (q *Queries) AdminRooms(ctx context.Context, arg AdminRoomsParams) ([]Admin
 			&i.OperatorName,
 			&i.Capacity,
 			&i.JoinPolicy,
-			&i.MediaVersionID,
+			&i.PlaybackResourceID,
 			&i.MediaTitle,
 			&i.MemberCount,
 		); err != nil {
@@ -117,24 +118,24 @@ func (q *Queries) AdminRooms(ctx context.Context, arg AdminRoomsParams) ([]Admin
 }
 
 const createNote = `-- name: CreateNote :exec
-INSERT INTO notes(user_id,id,title,body,room_id,room_name,asset_id,media_version_id,media_title,media_epoch,position_ms,annotation_id,revision,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)
+INSERT INTO notes(user_id,id,title,body,room_id,room_name,asset_id,playback_resource_id,media_title,media_epoch,position_ms,annotation_id,revision,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)
 `
 
 type CreateNoteParams struct {
-	UserID         string
-	ID             string
-	Title          string
-	Body           string
-	RoomID         string
-	RoomName       string
-	AssetID        string
-	MediaVersionID string
-	MediaTitle     string
-	MediaEpoch     int64
-	PositionMs     int64
-	AnnotationID   string
-	CreatedAtMs    int64
-	UpdatedAtMs    int64
+	UserID             string
+	ID                 string
+	Title              string
+	Body               string
+	RoomID             string
+	RoomName           string
+	AssetID            string
+	PlaybackResourceID string
+	MediaTitle         string
+	MediaEpoch         int64
+	PositionMs         int64
+	AnnotationID       string
+	CreatedAtMs        int64
+	UpdatedAtMs        int64
 }
 
 func (q *Queries) CreateNote(ctx context.Context, arg CreateNoteParams) error {
@@ -146,7 +147,7 @@ func (q *Queries) CreateNote(ctx context.Context, arg CreateNoteParams) error {
 		arg.RoomID,
 		arg.RoomName,
 		arg.AssetID,
-		arg.MediaVersionID,
+		arg.PlaybackResourceID,
 		arg.MediaTitle,
 		arg.MediaEpoch,
 		arg.PositionMs,
@@ -204,7 +205,7 @@ func (q *Queries) EditNote(ctx context.Context, arg EditNoteParams) (int64, erro
 }
 
 const getNote = `-- name: GetNote :one
-SELECT user_id, id, title, body, room_id, room_name, asset_id, media_version_id, media_title, media_epoch, position_ms, annotation_id, revision, created_at_ms, updated_at_ms, frame_jpeg FROM notes WHERE user_id=? AND id=?
+SELECT user_id, id, title, body, room_id, room_name, asset_id, playback_resource_id, media_title, media_epoch, position_ms, annotation_id, revision, created_at_ms, updated_at_ms, frame_jpeg FROM notes WHERE user_id=? AND id=?
 `
 
 type GetNoteParams struct {
@@ -223,7 +224,7 @@ func (q *Queries) GetNote(ctx context.Context, arg GetNoteParams) (Note, error) 
 		&i.RoomID,
 		&i.RoomName,
 		&i.AssetID,
-		&i.MediaVersionID,
+		&i.PlaybackResourceID,
 		&i.MediaTitle,
 		&i.MediaEpoch,
 		&i.PositionMs,
@@ -247,10 +248,10 @@ func (q *Queries) IsActiveAdmin(ctx context.Context, id string) (string, error) 
 }
 
 const listNotes = `-- name: ListNotes :many
-SELECT user_id, id, title, body, room_id, room_name, asset_id, media_version_id, media_title, media_epoch, position_ms, annotation_id, revision, created_at_ms, updated_at_ms, frame_jpeg FROM notes WHERE user_id=?
+SELECT user_id, id, title, body, room_id, room_name, asset_id, playback_resource_id, media_title, media_epoch, position_ms, annotation_id, revision, created_at_ms, updated_at_ms, frame_jpeg FROM notes WHERE user_id=?
 AND (?='' OR room_id=?)
 AND (?='' OR asset_id=?)
-AND (?='' OR media_version_id=?)
+AND (?='' OR playback_resource_id=?)
 AND (?='' OR LOCATE(?,title)>0 OR LOCATE(?,body)>0)
 AND (updated_at_ms<? OR (updated_at_ms=? AND id<?))
 ORDER BY updated_at_ms DESC,id DESC LIMIT 31
@@ -297,7 +298,7 @@ func (q *Queries) ListNotes(ctx context.Context, arg ListNotesParams) ([]Note, e
 			&i.RoomID,
 			&i.RoomName,
 			&i.AssetID,
-			&i.MediaVersionID,
+			&i.PlaybackResourceID,
 			&i.MediaTitle,
 			&i.MediaEpoch,
 			&i.PositionMs,
@@ -331,7 +332,7 @@ func (q *Queries) LockQuotaOwner(ctx context.Context, id string) (string, error)
 }
 
 const mediaSegment = `-- name: MediaSegment :one
-SELECT media_version_id FROM room_media_history WHERE room_id=? AND media_epoch=?
+SELECT playback_resource_id FROM room_media_history WHERE room_id=? AND media_epoch=?
 `
 
 type MediaSegmentParams struct {
@@ -341,9 +342,9 @@ type MediaSegmentParams struct {
 
 func (q *Queries) MediaSegment(ctx context.Context, arg MediaSegmentParams) (string, error) {
 	row := q.db.QueryRowContext(ctx, mediaSegment, arg.RoomID, arg.MediaEpoch)
-	var media_version_id string
-	err := row.Scan(&media_version_id)
-	return media_version_id, err
+	var playback_resource_id string
+	err := row.Scan(&playback_resource_id)
+	return playback_resource_id, err
 }
 
 const noteAssetOptions = `-- name: NoteAssetOptions :many
@@ -433,21 +434,21 @@ func (q *Queries) NoteRoomOptions(ctx context.Context, userID string) ([]NoteRoo
 }
 
 const recordRoomMedia = `-- name: RecordRoomMedia :exec
-INSERT INTO room_media_history(room_id,media_epoch,media_version_id,first_seq) VALUES (?,?,?,?)
+INSERT INTO room_media_history(room_id,media_epoch,playback_resource_id,first_seq) VALUES (?,?,?,?)
 `
 
 type RecordRoomMediaParams struct {
-	RoomID         string
-	MediaEpoch     int64
-	MediaVersionID string
-	FirstSeq       int64
+	RoomID             string
+	MediaEpoch         int64
+	PlaybackResourceID string
+	FirstSeq           int64
 }
 
 func (q *Queries) RecordRoomMedia(ctx context.Context, arg RecordRoomMediaParams) error {
 	_, err := q.db.ExecContext(ctx, recordRoomMedia,
 		arg.RoomID,
 		arg.MediaEpoch,
-		arg.MediaVersionID,
+		arg.PlaybackResourceID,
 		arg.FirstSeq,
 	)
 	return err
@@ -470,12 +471,12 @@ func (q *Queries) RoomNoteCount(ctx context.Context, arg RoomNoteCountParams) (i
 }
 
 const roomSegments = `-- name: RoomSegments :many
-SELECT media_epoch, media_version_id FROM room_media_history WHERE room_id=? ORDER BY media_epoch
+SELECT media_epoch, playback_resource_id FROM room_media_history WHERE room_id=? ORDER BY media_epoch
 `
 
 type RoomSegmentsRow struct {
-	MediaEpoch     int64
-	MediaVersionID string
+	MediaEpoch         int64
+	PlaybackResourceID string
 }
 
 func (q *Queries) RoomSegments(ctx context.Context, roomID string) ([]RoomSegmentsRow, error) {
@@ -487,7 +488,7 @@ func (q *Queries) RoomSegments(ctx context.Context, roomID string) ([]RoomSegmen
 	var items []RoomSegmentsRow
 	for rows.Next() {
 		var i RoomSegmentsRow
-		if err := rows.Scan(&i.MediaEpoch, &i.MediaVersionID); err != nil {
+		if err := rows.Scan(&i.MediaEpoch, &i.PlaybackResourceID); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -502,16 +503,16 @@ func (q *Queries) RoomSegments(ctx context.Context, roomID string) ([]RoomSegmen
 }
 
 const roomUsedVersion = `-- name: RoomUsedVersion :one
-SELECT EXISTS(SELECT 1 FROM room_media_history WHERE room_id=? AND media_version_id=?) AS used
+SELECT EXISTS(SELECT 1 FROM room_media_history WHERE room_id=? AND playback_resource_id=?) AS used
 `
 
 type RoomUsedVersionParams struct {
-	RoomID         string
-	MediaVersionID string
+	RoomID             string
+	PlaybackResourceID string
 }
 
 func (q *Queries) RoomUsedVersion(ctx context.Context, arg RoomUsedVersionParams) (bool, error) {
-	row := q.db.QueryRowContext(ctx, roomUsedVersion, arg.RoomID, arg.MediaVersionID)
+	row := q.db.QueryRowContext(ctx, roomUsedVersion, arg.RoomID, arg.PlaybackResourceID)
 	var used bool
 	err := row.Scan(&used)
 	return used, err
@@ -541,20 +542,20 @@ func (q *Queries) SaveNoteReceipt(ctx context.Context, arg SaveNoteReceiptParams
 }
 
 const setNoteBinding = `-- name: SetNoteBinding :exec
-UPDATE notes SET room_id=?,room_name=?,asset_id=?,media_version_id=?,media_title=?,media_epoch=?,position_ms=?,annotation_id=? WHERE user_id=? AND id=?
+UPDATE notes SET room_id=?,room_name=?,asset_id=?,playback_resource_id=?,media_title=?,media_epoch=?,position_ms=?,annotation_id=? WHERE user_id=? AND id=?
 `
 
 type SetNoteBindingParams struct {
-	RoomID         string
-	RoomName       string
-	AssetID        string
-	MediaVersionID string
-	MediaTitle     string
-	MediaEpoch     int64
-	PositionMs     int64
-	AnnotationID   string
-	UserID         string
-	ID             string
+	RoomID             string
+	RoomName           string
+	AssetID            string
+	PlaybackResourceID string
+	MediaTitle         string
+	MediaEpoch         int64
+	PositionMs         int64
+	AnnotationID       string
+	UserID             string
+	ID                 string
 }
 
 func (q *Queries) SetNoteBinding(ctx context.Context, arg SetNoteBindingParams) error {
@@ -562,7 +563,7 @@ func (q *Queries) SetNoteBinding(ctx context.Context, arg SetNoteBindingParams) 
 		arg.RoomID,
 		arg.RoomName,
 		arg.AssetID,
-		arg.MediaVersionID,
+		arg.PlaybackResourceID,
 		arg.MediaTitle,
 		arg.MediaEpoch,
 		arg.PositionMs,

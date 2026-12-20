@@ -88,27 +88,29 @@ type Command struct {
 	Drawing          *Drawing `json:"drawing,omitempty"`
 	Body             string   `json:"body,omitempty"`
 	Settings
-	Target            string  `json:"target_user_id,omitempty"`
-	TargetVersion     int64   `json:"target_membership_version,omitempty"`
-	Capability        string  `json:"capability,omitempty"`
-	ExpectedGrant     int64   `json:"expected_grant_seq,omitempty"`
-	ExpectedShare     int64   `json:"expected_share_revision,omitempty"`
-	ShareID           string  `json:"share_id,omitempty"`
-	Expires           *int64  `json:"expires_at_ms,omitempty"`
-	LeaveAfter        bool    `json:"leave_after_transfer,omitempty"`
-	Ban               bool    `json:"ban_rejoin,omitempty"`
-	MediaEpoch        int64   `json:"media_epoch,omitempty"`
-	PositionMS        *int64  `json:"position_ms,omitempty"`
-	Rate              float64 `json:"rate,omitempty"`
-	ShareRoom         bool    `json:"share_room,omitempty"`
-	ConnectionVersion int64   `json:"-"`
-	Type              string  `json:"type"`
-	ID                string  `json:"command_id"`
-	MediaVersionID    string  `json:"media_version_id,omitempty"`
-	ExpectedVersion   int64   `json:"expected_settings_version,omitempty"`
-	ValidHours        *int32  `json:"valid_hours,omitempty"`
-	MaxUses           *int32  `json:"max_uses,omitempty"`
-	InviteID          string  `json:"invite_id,omitempty"`
+	Target             string  `json:"target_user_id,omitempty"`
+	TargetVersion      int64   `json:"target_membership_version,omitempty"`
+	Capability         string  `json:"capability,omitempty"`
+	ExpectedGrant      int64   `json:"expected_grant_seq,omitempty"`
+	ExpectedShare      int64   `json:"expected_share_revision,omitempty"`
+	ShareID            string  `json:"share_id,omitempty"`
+	Expires            *int64  `json:"expires_at_ms,omitempty"`
+	LeaveAfter         bool    `json:"leave_after_transfer,omitempty"`
+	Ban                bool    `json:"ban_rejoin,omitempty"`
+	MediaEpoch         int64   `json:"media_epoch,omitempty"`
+	PositionMS         *int64  `json:"position_ms,omitempty"`
+	Rate               float64 `json:"rate,omitempty"`
+	ShareRoom          bool    `json:"share_room,omitempty"`
+	ConnectionVersion  int64   `json:"-"`
+	Type               string  `json:"type"`
+	ID                 string  `json:"command_id"`
+	PlaybackResourceID string  `json:"playback_resource_id,omitempty"`
+	// MediaVersionID is accepted as a legacy command alias and normalized away before hashing.
+	MediaVersionID  string `json:"media_version_id,omitempty"`
+	ExpectedVersion int64  `json:"expected_settings_version,omitempty"`
+	ValidHours      *int32 `json:"valid_hours,omitempty"`
+	MaxUses         *int32 `json:"max_uses,omitempty"`
+	InviteID        string `json:"invite_id,omitempty"`
 }
 type Ack struct {
 	EndedAt         int64        `json:"ended_at_ms,omitempty"`
@@ -133,9 +135,22 @@ func digest(c Command) []byte {
 	return h[:]
 }
 
+func (c *Command) normalizeResource() error {
+	if c.PlaybackResourceID == "" {
+		c.PlaybackResourceID = c.MediaVersionID
+	} else if c.MediaVersionID != "" && c.MediaVersionID != c.PlaybackResourceID {
+		return ErrInput
+	}
+	c.MediaVersionID = ""
+	return nil
+}
+
 func (s *Service) Create(ctx context.Context, actor string, c Command) (Ack, error) {
 	c.Name = strings.TrimSpace(c.Name)
-	if !uuidPattern.MatchString(c.ID) || !c.Settings.valid() || (c.Peer == nil && !uuidPattern.MatchString(c.MediaVersionID)) || (c.Peer != nil && (c.MediaVersionID != "" || !c.Peer.valid())) {
+	if err := c.normalizeResource(); err != nil {
+		return Ack{}, err
+	}
+	if !uuidPattern.MatchString(c.ID) || !c.Settings.valid() || (c.Peer == nil && !uuidPattern.MatchString(c.PlaybackResourceID)) || (c.Peer != nil && (c.PlaybackResourceID != "" || !c.Peer.valid())) {
 		return Ack{}, ErrInput
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -179,11 +194,11 @@ func (s *Service) Create(ctx context.Context, actor string, c Command) (Ack, err
 	id := newID()
 	now := time.Now().UnixMilli()
 	if c.Peer != nil {
-		c.MediaVersionID = newID()
-		err = c.Peer.create(ctx, q, id, actor, c.MediaVersionID, now)
+		c.PlaybackResourceID = newID()
+		err = c.Peer.create(ctx, q, id, actor, c.PlaybackResourceID, now)
 	} else {
 		var video roomdb.WatchableRow
-		video, err = lockedVideo(ctx, q, actor, "", c.MediaVersionID)
+		video, err = lockedVideo(ctx, q, actor, "", c.PlaybackResourceID)
 		if err == nil && c.AssetRevision != 0 && c.AssetRevision != video.Revision {
 			return Ack{}, errMediaChanged
 		}
@@ -191,7 +206,7 @@ func (s *Service) Create(ctx context.Context, actor string, c Command) (Ack, err
 	if err != nil {
 		return Ack{}, err
 	}
-	err = q.NewRoom(ctx, roomdb.NewRoomParams{ID: id, CreatorID: actor, OwnerID: actor, MediaVersionID: c.MediaVersionID, Name: c.Name, Description: c.Description, Capacity: c.Capacity, JoinPolicy: c.JoinPolicy, CreatedAtMs: now, UpdatedAtMs: now})
+	err = q.NewRoom(ctx, roomdb.NewRoomParams{ID: id, CreatorID: actor, OwnerID: actor, PlaybackResourceID: c.PlaybackResourceID, Name: c.Name, Description: c.Description, Capacity: c.Capacity, JoinPolicy: c.JoinPolicy, CreatedAtMs: now, UpdatedAtMs: now})
 	if err != nil {
 		return Ack{}, err
 	}
@@ -200,7 +215,7 @@ func (s *Service) Create(ctx context.Context, actor string, c Command) (Ack, err
 			return Ack{}, err
 		}
 	}
-	if err = q.RecordRoomMedia(ctx, roomdb.RecordRoomMediaParams{RoomID: id, MediaVersionID: c.MediaVersionID, MediaEpoch: 1, FirstSeq: 1}); err != nil {
+	if err = q.RecordRoomMedia(ctx, roomdb.RecordRoomMediaParams{RoomID: id, PlaybackResourceID: c.PlaybackResourceID, MediaEpoch: 1, FirstSeq: 1}); err != nil {
 		return Ack{}, err
 	}
 	if err = join(ctx, q, id, actor, now); err != nil {
@@ -214,16 +229,16 @@ func (s *Service) Create(ctx context.Context, actor string, c Command) (Ack, err
 	}
 	return Ack{Type: "ack", ID: c.ID, RoomID: id, Seq: 1, SettingsVersion: 1}, tx.Commit()
 }
-func checkWatch(ctx context.Context, q *roomdb.Queries, actor, id, version string) error {
-	_, err := lockedVideo(ctx, q, actor, id, version)
+func checkWatch(ctx context.Context, q *roomdb.Queries, actor, id, resource string) error {
+	_, err := lockedVideo(ctx, q, actor, id, resource)
 	return err
 }
 
-func lockedVideo(ctx context.Context, q *roomdb.Queries, actor, id, version string) (roomdb.WatchableRow, error) {
+func lockedVideo(ctx context.Context, q *roomdb.Queries, actor, id, resource string) (roomdb.WatchableRow, error) {
 	var video roomdb.WatchableRow
-	_, err := q.LockAssetForVersion(ctx, version)
+	_, err := q.LockResource(ctx, resource)
 	if err == nil {
-		video, err = q.Watchable(ctx, roomdb.WatchableParams{Viewer: actor, RoomID: id, VersionID: version})
+		video, err = q.Watchable(ctx, roomdb.WatchableParams{Viewer: actor, RoomID: id, ResourceID: resource})
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrWatch
@@ -270,6 +285,9 @@ func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, 
 }
 func (s *Service) apply(ctx context.Context, id, actor string, c Command, forced bool) (Ack, error) {
 	c.Name = strings.TrimSpace(c.Name)
+	if err := c.normalizeResource(); err != nil {
+		return Ack{}, err
+	}
 	if !uuidPattern.MatchString(id) || !uuidPattern.MatchString(c.ID) {
 		return Ack{}, ErrInput
 	}
@@ -355,11 +373,11 @@ func (s *Service) apply(ctx context.Context, id, actor string, c Command, forced
 		if c.MediaEpoch != r.MediaEpoch {
 			return Ack{}, errMediaChanged
 		}
-		if c.MediaVersionID != "" || !c.Peer.valid() {
+		if c.PlaybackResourceID != "" || !c.Peer.valid() {
 			return Ack{}, ErrInput
 		}
-		c.MediaVersionID = newID()
-		if err = c.Peer.create(ctx, q, r.ID, actor, c.MediaVersionID, now); err != nil {
+		c.PlaybackResourceID = newID()
+		if err = c.Peer.create(ctx, q, r.ID, actor, c.PlaybackResourceID, now); err != nil {
 			return Ack{}, err
 		}
 	}
@@ -375,7 +393,7 @@ func (s *Service) apply(ctx context.Context, id, actor string, c Command, forced
 		}
 		ack.Seq++
 		if event == "room.media.changed" {
-			err = q.RecordRoomMedia(ctx, roomdb.RecordRoomMediaParams{RoomID: id, MediaVersionID: c.MediaVersionID, MediaEpoch: r.MediaEpoch + 1, FirstSeq: ack.Seq})
+			err = q.RecordRoomMedia(ctx, roomdb.RecordRoomMediaParams{RoomID: id, PlaybackResourceID: c.PlaybackResourceID, MediaEpoch: r.MediaEpoch + 1, FirstSeq: ack.Seq})
 			if err != nil {
 				return Ack{}, err
 			}
@@ -527,7 +545,7 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 			}
 		}
 		if r.Playing {
-			duration, err := q.MediaDuration(ctx, r.MediaVersionID)
+			duration, err := q.MediaDuration(ctx, r.PlaybackResourceID)
 			if err != nil {
 				return "", nil, err
 			}
@@ -632,7 +650,7 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 		if (limits.RoomCapacity > 0 && count >= int64(limits.RoomCapacity)) || count >= int64(r.Capacity) {
 			return "", nil, ErrFull
 		}
-		if err = checkWatch(ctx, q, actor, r.ID, r.MediaVersionID); err != nil {
+		if err = checkWatch(ctx, q, actor, r.ID, r.PlaybackResourceID); err != nil {
 			return "", nil, err
 		}
 		if err = join(ctx, q, r.ID, actor, now); err != nil {

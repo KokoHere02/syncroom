@@ -11,16 +11,16 @@ import (
 
 // Preview is transient and scoped to a single gesture and playback epoch.
 type Preview struct {
-	Type       string   `json:"type"`
-	Actor      string   `json:"actor_id"`
-	Gesture    string   `json:"gesture_id"`
-	Frame      int64    `json:"frame"`
-	Version    string   `json:"media_version_id"`
-	Epoch      int64    `json:"media_epoch"`
-	Drawing    *Drawing `json:"drawing"`
-	membership int64
-	created    time.Time
-	grant      int64
+	Type               string   `json:"type"`
+	Actor              string   `json:"actor_id"`
+	Gesture            string   `json:"gesture_id"`
+	Frame              int64    `json:"frame"`
+	PlaybackResourceID string   `json:"playback_resource_id"`
+	Epoch              int64    `json:"media_epoch"`
+	Drawing            *Drawing `json:"drawing"`
+	membership         int64
+	created            time.Time
+	grant              int64
 }
 
 type previewHub struct {
@@ -59,7 +59,7 @@ func (s *Service) previewAccess(ctx context.Context, id, viewer string, member i
 	defer tx.Rollback()
 	q := s.q.WithTx(tx)
 	r, err := q.GetRoom(ctx, id)
-	if err != nil || r.Status != "active" || r.MediaVersionID != p.Version || r.MediaEpoch != p.Epoch {
+	if err != nil || r.Status != "active" || r.PlaybackResourceID != p.PlaybackResourceID || r.MediaEpoch != p.Epoch {
 		return 0, false
 	}
 	check := func(user string, v int64) bool {
@@ -67,7 +67,7 @@ func (s *Service) previewAccess(ctx context.Context, id, viewer string, member i
 		if err != nil || m.Status != "active" || m.MembershipVersion != v {
 			return false
 		}
-		media, err := q.Watchable(ctx, roomdb.WatchableParams{RoomID: id, Viewer: user, VersionID: p.Version})
+		media, err := q.Watchable(ctx, roomdb.WatchableParams{RoomID: id, Viewer: user, ResourceID: p.PlaybackResourceID})
 		return err == nil && (p.Type == "annotation.cancel" || p.Drawing.valid(media.DurationMs, true))
 	}
 	if !check(p.Actor, p.membership) || (viewer != p.Actor && !check(viewer, member)) {

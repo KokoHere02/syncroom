@@ -1,5 +1,5 @@
 -- name: AddMessage :exec
-INSERT INTO room_messages(room_id,seq,actor_id,command_id,media_version_id,created_at_ms,message) VALUES (?,?,?,?,?,?,?);
+INSERT INTO room_messages(room_id,seq,actor_id,command_id,playback_resource_id,created_at_ms,message) VALUES (?,?,?,?,?,?,?);
 -- name: MessagesBefore :many
 SELECT message FROM room_messages WHERE room_id=? AND seq<sqlc.arg(before_seq) ORDER BY seq DESC LIMIT 31;
 -- name: MessagesAfter :many

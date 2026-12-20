@@ -146,7 +146,8 @@ func TestMySQLVoiceRevocationAndTakeover(t *testing.T) {
 	}
 	asset, version := newID(), newID()
 	exec("INSERT INTO media_assets(id,owner_id,title,description,publication_status,created_at_ms) VALUES (?,?,'voice','','published',1)", asset, host)
-	exec("INSERT INTO media_versions(id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES(?,?,?,'ready',1000,1)", version, asset, version)
+	exec("INSERT INTO playback_resources(id,kind,title,description,duration_ms,status,visibility,rights_status,created_at_ms,updated_at_ms) VALUES(?,'upload','voice','',1000,'ready','unlisted','own',1,1)", version)
+	exec("INSERT INTO media_versions(id,playback_resource_id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES(?,?,?,?,'ready',1000,1)", version, version, asset, version)
 	s := New(db, 3, [32]byte{})
 	if err = s.ConfigureVoice("ws://localhost:7880", "", "key", "test"); err != nil {
 		t.Fatal(err)

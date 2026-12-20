@@ -20,11 +20,11 @@ import (
 )
 
 type NoteAnchor struct {
-	RoomID     string `json:"room_id"`
-	Version    string `json:"media_version_id"`
-	Epoch      int64  `json:"media_epoch"`
-	Position   int64  `json:"position_ms"`
-	Annotation string `json:"annotation_id,omitempty"`
+	RoomID             string `json:"room_id"`
+	PlaybackResourceID string `json:"playback_resource_id"`
+	Epoch              int64  `json:"media_epoch"`
+	Position           int64  `json:"position_ms"`
+	Annotation         string `json:"annotation_id,omitempty"`
 }
 type Note struct {
 	SourceRoom string      `json:"source_room,omitempty"`
@@ -66,7 +66,7 @@ func presentNote(row roomdb.Note) Note {
 	n.Frame = row.FrameJpeg
 	n.Global = row.PositionMs < 0
 	if row.RoomID != "" && !n.Global {
-		n.Anchor = &NoteAnchor{row.RoomID, row.MediaVersionID, row.MediaEpoch, row.PositionMs, row.AnnotationID}
+		n.Anchor = &NoteAnchor{row.RoomID, row.PlaybackResourceID, row.MediaEpoch, row.PositionMs, row.AnnotationID}
 	}
 	return n
 }
@@ -88,7 +88,7 @@ func (s *Service) Note(ctx context.Context, actor, id string) (Note, error) {
 			return Note{}, e
 		}
 		if state == "active" {
-			_, e = s.q.Watchable(ctx, roomdb.WatchableParams{RoomID: row.RoomID, Viewer: actor, VersionID: row.MediaVersionID})
+			_, e = s.q.Watchable(ctx, roomdb.WatchableParams{RoomID: row.RoomID, Viewer: actor, ResourceID: row.PlaybackResourceID})
 			if e != nil && !errors.Is(e, sql.ErrNoRows) {
 				return Note{}, e
 			}
@@ -123,7 +123,7 @@ type NotesPage struct {
 func (s *Service) Notes(ctx context.Context, actor string, params url.Values) (NotesPage, error) {
 	page := NotesPage{Items: []Note{}, Rooms: []ListOption{}, Assets: []ListOption{}}
 	filter := roomdb.ListNotesParams{Viewer: actor, RoomFilter: params.Get("room_id"), AssetFilter: params.Get("asset_id"), Term: strings.TrimSpace(params.Get("q")), BeforeMs: math.MaxInt64}
-	filter.VersionFilter = params.Get("media_version_id")
+	filter.VersionFilter = playbackResourceQuery(params)
 	if (filter.RoomFilter != "" && !uuidPattern.MatchString(filter.RoomFilter)) || (filter.AssetFilter != "" && !uuidPattern.MatchString(filter.AssetFilter)) || (filter.VersionFilter != "" && !uuidPattern.MatchString(filter.VersionFilter)) {
 		return page, ErrInput
 	}
@@ -194,20 +194,20 @@ func bindNote(ctx context.Context, q *roomdb.Queries, actor string, w NoteWrite,
 		if state != "active" {
 			return inactiveMember(state)
 		}
-		version, err := q.MediaSegment(ctx, roomdb.MediaSegmentParams{RoomID: r.ID, MediaEpoch: a.Epoch})
+		resource, err := q.MediaSegment(ctx, roomdb.MediaSegmentParams{RoomID: r.ID, MediaEpoch: a.Epoch})
 		if errors.Is(err, sql.ErrNoRows) {
 			return errMediaChanged
 		}
 		if err != nil {
 			return err
 		}
-		if version != a.Version {
+		if resource != a.PlaybackResourceID {
 			return errMediaChanged
 		}
-		if err = checkWatch(ctx, q, actor, r.ID, version); err != nil {
+		if err = checkWatch(ctx, q, actor, r.ID, resource); err != nil {
 			return err
 		}
-		media, err := q.Watchable(ctx, roomdb.WatchableParams{RoomID: r.ID, Viewer: actor, VersionID: version})
+		media, err := q.Watchable(ctx, roomdb.WatchableParams{RoomID: r.ID, Viewer: actor, ResourceID: resource})
 		if err != nil {
 			return err
 		}
@@ -219,7 +219,7 @@ func bindNote(ctx context.Context, q *roomdb.Queries, actor string, w NoteWrite,
 			if e != nil && !errors.Is(e, sql.ErrNoRows) {
 				return e
 			}
-			if e != nil || mark.Deleted || mark.MediaVersionID != version || mark.AtMs != a.Position {
+			if e != nil || mark.Deleted || mark.PlaybackResourceID != resource || mark.AtMs != a.Position {
 				return &Fault{"REFERENCE_CHANGED", "原批注已更改，请移除引用后保存", 409}
 			}
 		}
@@ -227,7 +227,7 @@ func bindNote(ctx context.Context, q *roomdb.Queries, actor string, w NoteWrite,
 		p.RoomName = r.Name
 		p.AssetID = media.AssetID
 		p.MediaTitle = media.Title
-		p.MediaVersionID = version
+		p.PlaybackResourceID = resource
 		p.MediaEpoch = a.Epoch
 		p.PositionMs = a.Position
 		p.AnnotationID = a.Annotation
@@ -317,7 +317,7 @@ func (s *Service) WriteNote(ctx context.Context, actor, method string, w NoteWri
 		return result, err
 	}
 	if method == "PATCH" && w.Anchor != nil {
-		err = q.SetNoteBinding(ctx, roomdb.SetNoteBindingParams{UserID: actor, ID: w.ID, RoomID: p.RoomID, RoomName: p.RoomName, AssetID: p.AssetID, MediaVersionID: p.MediaVersionID, MediaTitle: p.MediaTitle, MediaEpoch: p.MediaEpoch, PositionMs: p.PositionMs, AnnotationID: p.AnnotationID})
+		err = q.SetNoteBinding(ctx, roomdb.SetNoteBindingParams{UserID: actor, ID: w.ID, RoomID: p.RoomID, RoomName: p.RoomName, AssetID: p.AssetID, PlaybackResourceID: p.PlaybackResourceID, MediaTitle: p.MediaTitle, MediaEpoch: p.MediaEpoch, PositionMs: p.PositionMs, AnnotationID: p.AnnotationID})
 		if err != nil {
 			return result, err
 		}

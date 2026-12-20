@@ -36,14 +36,14 @@ SELECT message FROM room_messages WHERE room_id=? AND seq=?;
 -- name: SaveQuestionStatus :exec
 UPDATE room_messages SET message=? WHERE room_id=? AND seq=?;
 -- name: NewAnnotationOperation :exec
-INSERT INTO annotation_operations(room_id,seq,media_version_id,actor_id,annotation_id,kind,state,original_revision) VALUES(?,?,?,?,?,?,'applied',?);
+INSERT INTO annotation_operations(room_id,seq,playback_resource_id,actor_id,annotation_id,kind,state,original_revision) VALUES(?,?,?,?,?,?,'applied',?);
 -- name: InvalidateForeignOperations :exec
 UPDATE annotation_operations SET state=CASE WHEN state='applied' THEN 'blockedUndo' ELSE 'blockedRedo' END WHERE room_id=? AND annotation_id=? AND actor_id<>? AND state IN ('applied','undone');
 -- name: DiscardRedo :exec
-UPDATE annotation_operations SET state='discarded' WHERE room_id=? AND media_version_id=? AND actor_id=? AND state IN ('undone','blockedRedo');
+UPDATE annotation_operations SET state='discarded' WHERE room_id=? AND playback_resource_id=? AND actor_id=? AND state IN ('undone','blockedRedo');
 -- name: AnnotationCandidate :one
 SELECT o.seq,o.annotation_id,o.kind,o.original_revision,o.state
-FROM annotation_operations o WHERE o.room_id=? AND o.media_version_id=? AND o.actor_id=? AND (o.state=sqlc.arg(stack_state) OR o.state=sqlc.arg(blocked_state))
+FROM annotation_operations o WHERE o.room_id=? AND o.playback_resource_id=? AND o.actor_id=? AND (o.state=sqlc.arg(stack_state) OR o.state=sqlc.arg(blocked_state))
 ORDER BY CASE WHEN o.state IN ('undone','blockedRedo') THEN o.seq END ASC,o.seq DESC LIMIT 1;
 -- name: SetOperationState :exec
 UPDATE annotation_operations SET state=? WHERE room_id=? AND seq=?;

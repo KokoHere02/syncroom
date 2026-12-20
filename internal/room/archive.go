@@ -9,9 +9,9 @@ import (
 )
 
 type Segment struct {
-	Epoch   int64  `json:"media_epoch"`
-	Version string `json:"media_version_id"`
-	Title   string `json:"title"`
+	Epoch              int64  `json:"media_epoch"`
+	PlaybackResourceID string `json:"playback_resource_id"`
+	Title              string `json:"title"`
 }
 type Archive struct {
 	Ended    int64     `json:"ended_at_ms"`
@@ -61,9 +61,9 @@ func (s *Service) Archive(ctx context.Context, actor, id string) (Archive, error
 	}
 	for _, row := range rows {
 		seg := Segment{Epoch: row.MediaEpoch, Title: "片源受限"}
-		media, e := q.Watchable(ctx, roomdb.WatchableParams{RoomID: id, Viewer: actor, VersionID: row.MediaVersionID})
+		media, e := q.Watchable(ctx, roomdb.WatchableParams{RoomID: id, Viewer: actor, ResourceID: row.PlaybackResourceID})
 		if e == nil {
-			seg.Version = row.MediaVersionID
+			seg.PlaybackResourceID = row.PlaybackResourceID
 			seg.Title = media.Title
 		} else if !errors.Is(e, sql.ErrNoRows) {
 			return out, e
@@ -75,15 +75,15 @@ func (s *Service) Archive(ctx context.Context, actor, id string) (Archive, error
 
 type ManagedRoom struct {
 	Summary
-	Nickname       string `json:"owner_name"`
-	Created        int64  `json:"created_at_ms"`
-	Reason         string `json:"reason"`
-	Operator       string `json:"operator_id"`
-	OperatorName   string `json:"operator_name,omitempty"`
-	Capacity       int32  `json:"capacity"`
-	JoinPolicy     string `json:"join_policy"`
-	MediaTitle     string `json:"media_title"`
-	MediaVersionID string `json:"media_version_id"`
+	Nickname           string `json:"owner_name"`
+	Created            int64  `json:"created_at_ms"`
+	Reason             string `json:"reason"`
+	Operator           string `json:"operator_id"`
+	OperatorName       string `json:"operator_name,omitempty"`
+	Capacity           int32  `json:"capacity"`
+	JoinPolicy         string `json:"join_policy"`
+	MediaTitle         string `json:"media_title"`
+	PlaybackResourceID string `json:"playback_resource_id"`
 }
 type ManagedPage struct {
 	Items []ManagedRoom `json:"items"`
@@ -115,25 +115,25 @@ func (s *Service) AdminRooms(ctx context.Context, actor string, v url.Values) (M
 			break
 		}
 		out.Items = append(out.Items, ManagedRoom{
-			Summary:        Summary{ID: r.ID, Name: r.Name, Status: r.Status, OwnerID: r.OwnerID, Count: r.MemberCount, EndedAt: r.Ended},
-			Nickname:       r.Nickname,
-			Created:        r.CreatedAtMs,
-			Reason:         r.Reason,
-			Operator:       r.EndedBy,
-			OperatorName:   r.OperatorName,
-			Capacity:       r.Capacity,
-			JoinPolicy:     r.JoinPolicy,
-			MediaTitle:     r.MediaTitle,
-			MediaVersionID: r.MediaVersionID,
+			Summary:            Summary{ID: r.ID, Name: r.Name, Status: r.Status, OwnerID: r.OwnerID, Count: r.MemberCount, EndedAt: r.Ended},
+			Nickname:           r.Nickname,
+			Created:            r.CreatedAtMs,
+			Reason:             r.Reason,
+			Operator:           r.EndedBy,
+			OperatorName:       r.OperatorName,
+			Capacity:           r.Capacity,
+			JoinPolicy:         r.JoinPolicy,
+			MediaTitle:         r.MediaTitle,
+			PlaybackResourceID: r.PlaybackResourceID,
 		})
 	}
 	return out, nil
 }
 
 type AdminRoomSegment struct {
-	Epoch   int64  `json:"media_epoch"`
-	Version string `json:"media_version_id"`
-	Title   string `json:"title"`
+	Epoch              int64  `json:"media_epoch"`
+	PlaybackResourceID string `json:"playback_resource_id"`
+	Title              string `json:"title"`
 }
 
 type AdminRoomArchive struct {
@@ -194,12 +194,12 @@ func (s *Service) AdminRoom(ctx context.Context, actor, id string) (AdminRoomDet
 		return out, err
 	}
 	managed := ManagedRoom{
-		Summary:        Summary{ID: r.ID, Name: r.Name, Status: r.Status, OwnerID: r.OwnerID, Count: members},
-		Nickname:       ownerName,
-		Created:        r.CreatedAtMs,
-		Capacity:       r.Capacity,
-		JoinPolicy:     r.JoinPolicy,
-		MediaVersionID: r.MediaVersionID,
+		Summary:            Summary{ID: r.ID, Name: r.Name, Status: r.Status, OwnerID: r.OwnerID, Count: members},
+		Nickname:           ownerName,
+		Created:            r.CreatedAtMs,
+		Capacity:           r.Capacity,
+		JoinPolicy:         r.JoinPolicy,
+		PlaybackResourceID: r.PlaybackResourceID,
 	}
 	if r.EndedAtMs.Valid {
 		managed.Summary.EndedAt = r.EndedAtMs.Int64
@@ -215,7 +215,7 @@ func (s *Service) AdminRoom(ctx context.Context, actor, id string) (AdminRoomDet
 	} else if r.Playing {
 		out.PlaybackStatus = "playing"
 	}
-	if err = s.db.QueryRowContext(ctx, "SELECT a.title,v.duration_ms FROM media_versions v JOIN media_assets a ON a.id=v.asset_id WHERE v.id=?", r.MediaVersionID).Scan(&out.MediaTitle, &out.DurationMS); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err = s.db.QueryRowContext(ctx, "SELECT COALESCE(a.title,r.title),COALESCE(NULLIF(r.duration_ms,0),v.duration_ms,0) FROM playback_resources r LEFT JOIN media_versions v ON v.playback_resource_id=r.id LEFT JOIN media_assets a ON a.id=v.asset_id WHERE r.id=?", r.PlaybackResourceID).Scan(&out.MediaTitle, &out.DurationMS); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return out, err
 	}
 	var forceReason, forceOperator, forceOperatorName, forceCommand string
@@ -240,13 +240,13 @@ func (s *Service) AdminRoom(ctx context.Context, actor, id string) (AdminRoomDet
 			EndedAtMS: r.EndedAtMs.Int64, EndKind: endKind, FinalEpoch: r.MediaEpoch,
 			FinalSeq: r.LastSeq, PositionMS: r.PositionMs, Segments: []AdminRoomSegment{},
 		}
-		rows, queryErr := s.db.QueryContext(ctx, "SELECT h.media_epoch,h.media_version_id,COALESCE(a.title,'') FROM room_media_history h LEFT JOIN media_versions v ON v.id=h.media_version_id LEFT JOIN media_assets a ON a.id=v.asset_id WHERE h.room_id=? ORDER BY h.media_epoch", r.ID)
+		rows, queryErr := s.db.QueryContext(ctx, "SELECT h.media_epoch,h.playback_resource_id,COALESCE(a.title,pr.title,'') FROM room_media_history h LEFT JOIN playback_resources pr ON pr.id=h.playback_resource_id LEFT JOIN media_versions v ON v.playback_resource_id=h.playback_resource_id LEFT JOIN media_assets a ON a.id=v.asset_id WHERE h.room_id=? ORDER BY h.media_epoch", r.ID)
 		if queryErr != nil {
 			return out, queryErr
 		}
 		for rows.Next() {
 			var segment AdminRoomSegment
-			if queryErr = rows.Scan(&segment.Epoch, &segment.Version, &segment.Title); queryErr != nil {
+			if queryErr = rows.Scan(&segment.Epoch, &segment.PlaybackResourceID, &segment.Title); queryErr != nil {
 				rows.Close()
 				return out, queryErr
 			}

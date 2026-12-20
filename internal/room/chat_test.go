@@ -34,7 +34,8 @@ func TestMySQLChatDeliveryAndMembership(t *testing.T) {
 	}
 	asset, version := newID(), newID()
 	exec("INSERT INTO media_assets(id,owner_id,title,description,publication_status,created_at_ms) VALUES (?,?,'Chat','','published',1)", asset, owner)
-	exec("INSERT INTO media_versions(id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES (?,?,?,'ready',90000,1)", version, asset, version)
+	exec("INSERT INTO playback_resources(id,kind,title,description,duration_ms,status,visibility,rights_status,created_at_ms,updated_at_ms) VALUES (?,'upload','Chat','',90000,'ready','unlisted','own',1,1)", version)
+	exec("INSERT INTO media_versions(id,playback_resource_id,asset_id,object_key,status,duration_ms,updated_at_ms) VALUES (?,?,?,?,'ready',90000,1)", version, version, asset, version)
 	s := New(db, 5, [32]byte{})
 	created, err := s.Create(ctx, owner, Command{ID: newID(), MediaVersionID: version, Settings: Settings{Name: "Chat", Capacity: 3, JoinPolicy: "invite_only"}})
 	if err != nil {

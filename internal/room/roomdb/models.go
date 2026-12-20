@@ -19,48 +19,69 @@ type MemberCapability struct {
 }
 
 type Note struct {
-	UserID         string
-	ID             string
-	Title          string
-	Body           string
-	RoomID         string
-	RoomName       string
-	AssetID        string
-	MediaVersionID string
-	MediaTitle     string
-	MediaEpoch     int64
-	PositionMs     int64
-	AnnotationID   string
-	Revision       int64
-	CreatedAtMs    int64
-	UpdatedAtMs    int64
-	FrameJpeg      []byte
+	UserID             string
+	ID                 string
+	Title              string
+	Body               string
+	RoomID             string
+	RoomName           string
+	AssetID            string
+	PlaybackResourceID string
+	MediaTitle         string
+	MediaEpoch         int64
+	PositionMs         int64
+	AnnotationID       string
+	Revision           int64
+	CreatedAtMs        int64
+	UpdatedAtMs        int64
+	FrameJpeg          []byte
+}
+
+type PlaybackResource struct {
+	// 房间与播放共用的内容锚点 ID
+	ID              string
+	Kind            string
+	Title           string
+	Description     string
+	CoverUrl        string
+	DurationMs      int64
+	Status          string
+	Visibility      string
+	RightsStatus    string
+	LicenseCode     string
+	LicenseUrl      string
+	Attribution     string
+	SourcePageUrl   string
+	Revision        int64
+	CreatedByUserID sql.NullString
+	CreatedAtMs     int64
+	UpdatedAtMs     int64
 }
 
 type Room struct {
-	ID               string
-	CreatorID        string
-	OwnerID          string
-	MediaVersionID   string
-	Name             string
-	Description      string
-	Capacity         int32
-	JoinPolicy       string
-	Status           string
-	MediaEpoch       int64
-	PlaybackVersion  int64
-	Playing          bool
-	PositionMs       int64
-	AnchorServerMs   int64
-	PlaybackRate     float64
-	InviteValidHours int32
-	InviteMaxUses    int32
-	SettingsVersion  int64
-	LastSeq          int64
-	CreatedAtMs      int64
-	UpdatedAtMs      int64
-	EndedAtMs        sql.NullInt64
-	EndedByUserID    sql.NullString
+	ID                 string
+	CreatorID          string
+	OwnerID            string
+	PlaybackResourceID string
+	Name               string
+	Description        string
+	Capacity           int32
+	JoinPolicy         string
+	Status             string
+	MediaEpoch         int64
+	PlaybackVersion    int64
+	Playing            bool
+	PositionMs         int64
+	AnchorServerMs     int64
+	PlaybackRate       float64
+	InviteValidHours   int32
+	InviteMaxUses      int32
+	SettingsVersion    int64
+	LastSeq            int64
+	CreatedAtMs        int64
+	UpdatedAtMs        int64
+	EndedAtMs          sql.NullInt64
+	EndedByUserID      sql.NullString
 }
 
 type RoomChatLimit struct {

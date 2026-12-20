@@ -181,17 +181,17 @@ type Snapshot struct {
 	Access      string              `json:"media_access"`
 	Share       *ShareTarget        `json:"share_target,omitempty"`
 	Settings
-	ID             string   `json:"id"`
-	OwnerID        string   `json:"owner_id"`
-	Status         string   `json:"status"`
-	Seq            int64    `json:"last_seq"`
-	Version        int64    `json:"settings_version"`
-	Title          string   `json:"title"`
-	MediaVersionID string   `json:"media_version_id,omitempty"`
-	Members        []Member `json:"members"`
-	Banned         []Member `json:"banned,omitempty"`
-	ServerTime     int64    `json:"server_time_ms"`
-	Self           struct {
+	ID                 string   `json:"id"`
+	OwnerID            string   `json:"owner_id"`
+	Status             string   `json:"status"`
+	Seq                int64    `json:"last_seq"`
+	Version            int64    `json:"settings_version"`
+	Title              string   `json:"title"`
+	PlaybackResourceID string   `json:"playback_resource_id,omitempty"`
+	Members            []Member `json:"members"`
+	Banned             []Member `json:"banned,omitempty"`
+	ServerTime         int64    `json:"server_time_ms"`
+	Self               struct {
 		Version int64           `json:"membership_version"`
 		Grants  grants          `json:"grants"`
 		Role    string          `json:"role"`
@@ -229,7 +229,7 @@ func (s *Service) Snapshot(ctx context.Context, id, actor string) (Snapshot, err
 		return out, err
 	}
 	out = Snapshot{Settings: Settings{r.Name, r.Description, r.Capacity, r.JoinPolicy}, ID: id, Status: r.Status, OwnerID: r.OwnerID, Seq: r.LastSeq, Version: r.SettingsVersion, Members: []Member{}}
-	video, err := q.Watchable(ctx, roomdb.WatchableParams{Viewer: actor, RoomID: id, VersionID: r.MediaVersionID})
+	video, err := q.Watchable(ctx, roomdb.WatchableParams{Viewer: actor, RoomID: id, ResourceID: r.PlaybackResourceID})
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return out, err
 	}
@@ -242,12 +242,14 @@ func (s *Service) Snapshot(ctx context.Context, id, actor string) (Snapshot, err
 		p.finish(out.ServerTime)
 		out.Playback = &p
 		out.Title = video.Title
-		out.MediaVersionID = r.MediaVersionID
+		out.PlaybackResourceID = r.PlaybackResourceID
 		out.AssetID = video.AssetID
 		switch {
-		case video.PeerRoom == id:
+		case video.Kind == "peer" && video.PeerRoom == id:
 			out.Access = "peer"
 			out.Peer = &PeerSource{Title: video.Title, Duration: video.DurationMs, Size: video.SizeBytes, Hash: video.FileSha256}
+		case video.Kind == "external":
+			out.Access = "public"
 		case video.PublicationStatus == "published":
 			out.Access = "public"
 		case video.GrantedRoom == r.ID:
