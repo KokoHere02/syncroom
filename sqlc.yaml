@@ -29,3 +29,11 @@ sql:
               type: byte
               slice: true
         omit_unused_structs: true
+  - engine: mysql
+    schema: sql/init.sql
+    queries: db/playback
+    gen:
+      go:
+        package: playbackdb
+        out: internal/playback/playbackdb
+        omit_unused_structs: true

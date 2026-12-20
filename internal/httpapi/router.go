@@ -11,6 +11,7 @@ import (
 	"syncroom/internal/catalog"
 	"syncroom/internal/operations"
 	"syncroom/internal/personal"
+	"syncroom/internal/playback"
 	"syncroom/internal/room"
 )
 
@@ -29,12 +30,15 @@ func NewRoomRouter(accounts *auth.Accounts, sessions *scs.SessionManager, media 
 	}
 	return NewPlatformRouter(accounts, sessions, media, rooms, space, nil)
 }
-func NewPlatformRouter(accounts *auth.Accounts, sessions *scs.SessionManager, media *catalog.Service, rooms *room.Service, space *personal.Service, ops *operations.Service) http.Handler {
+func NewPlatformRouter(accounts *auth.Accounts, sessions *scs.SessionManager, media *catalog.Service, rooms *room.Service, space *personal.Service, ops *operations.Service, playbackServices ...*playback.Service) http.Handler {
 	router := chi.NewRouter()
 	router.Get("/api/v1/health", health)
 	endpoints := accountEndpoints{accounts: accounts, sessions: sessions, media: media, rooms: rooms, security: newSessionChanges()}
 	endpoints.space = space
 	endpoints.ops = ops
+	if len(playbackServices) > 0 {
+		endpoints.playback = playbackServices[0]
+	}
 	if rooms != nil {
 		router.Post("/api/v1/livekit/webhook", rooms.VoiceWebhook)
 	}

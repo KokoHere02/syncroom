@@ -23,6 +23,7 @@ import (
 	"syncroom/internal/catalog"
 	"syncroom/internal/operations"
 	"syncroom/internal/personal"
+	"syncroom/internal/playback"
 	"syncroom/internal/room"
 )
 
@@ -32,6 +33,7 @@ type accountEndpoints struct {
 	security *sessionChanges
 	rooms    *room.Service
 	media    *catalog.Service
+	playback *playback.Service
 	accounts *auth.Accounts
 	sessions *scs.SessionManager
 }
@@ -55,6 +57,7 @@ func (a accountEndpoints) routes(r chi.Router) {
 	a.personalRoutes(r)
 	a.mediaRoutes(r)
 	a.discoverRoutes(r)
+	a.playbackRoutes(r)
 	a.roomRoutes(r)
 	a.studyRoutes(r)
 	r.Get("/me", a.me)

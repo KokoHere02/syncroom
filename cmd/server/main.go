@@ -22,6 +22,7 @@ import (
 	"syncroom/internal/httpapi"
 	"syncroom/internal/operations"
 	"syncroom/internal/personal"
+	"syncroom/internal/playback"
 	"syncroom/internal/room"
 )
 
@@ -175,6 +176,7 @@ func run(ctx context.Context, addr string) error {
 		defer func() { cancel(); <-done }()
 	}
 	var ops *operations.Service
+	var playbacks *playback.Service
 	var rooms *room.Service
 	if db != nil {
 		limit := 3
@@ -189,6 +191,7 @@ func run(ctx context.Context, addr string) error {
 			return err
 		}
 		ops = operations.New(db, fileLimit, limit)
+		playbacks = playback.New(db)
 		rooms = room.New(db, limit, key)
 		if err = rooms.ConfigureVoice(os.Getenv("LIVEKIT_URL"), os.Getenv("LIVEKIT_INTERNAL_URL"), os.Getenv("LIVEKIT_API_KEY"), os.Getenv("LIVEKIT_API_SECRET")); err != nil {
 			slog.Warn("room voice disabled", "error", err)
@@ -228,7 +231,7 @@ func run(ctx context.Context, addr string) error {
 	}
 	server := &http.Server{
 		BaseContext:       func(net.Listener) context.Context { return ctx },
-		Handler:           httpapi.NewPlatformRouter(accounts, sessions, media, rooms, space, ops),
+		Handler:           httpapi.NewPlatformRouter(accounts, sessions, media, rooms, space, ops, playbacks),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       time.Minute,
 	}

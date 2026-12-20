@@ -91,7 +91,7 @@ CREATE TABLE IF NOT EXISTS study_visits (
   visit_order BIGINT AUTO_INCREMENT PRIMARY KEY,
   id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
   user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
-  version_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    playback_resource_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
   room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL DEFAULT '',
   source VARCHAR(12) NOT NULL,
   last_seen_ms BIGINT NOT NULL,
@@ -99,7 +99,7 @@ CREATE TABLE IF NOT EXISTS study_visits (
   position_ms BIGINT NOT NULL DEFAULT 0,
   UNIQUE KEY(user_id,id),
   INDEX(user_id,last_seen_ms,id),
-  INDEX(user_id,version_id,visit_order)
+    INDEX(user_id,playback_resource_id,visit_order)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS account_deletions (
@@ -143,8 +143,58 @@ CREATE TABLE IF NOT EXISTS media_assets (
     FOREIGN KEY (owner_id) REFERENCES users(id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
+CREATE TABLE IF NOT EXISTS playback_resources (
+    id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY COMMENT '房间与播放共用的内容锚点 ID',
+    kind VARCHAR(16) NOT NULL CHECK (kind IN ('upload','external','peer')),
+    title VARCHAR(200) NOT NULL,
+    description TEXT NOT NULL,
+    cover_url VARCHAR(1024) NOT NULL DEFAULT '',
+    duration_ms BIGINT NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
+    status VARCHAR(16) NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','probing','ready','degraded','unavailable','blocked')),
+    visibility VARCHAR(16) NOT NULL DEFAULT 'unlisted' CHECK (visibility IN ('public','unlisted')),
+    rights_status VARCHAR(16) NOT NULL DEFAULT 'pending' CHECK (rights_status IN ('pending','verified','restricted','own')),
+    license_code VARCHAR(64) NOT NULL DEFAULT '',
+    license_url VARCHAR(1024) NOT NULL DEFAULT '',
+    attribution VARCHAR(500) NOT NULL DEFAULT '',
+    source_page_url VARCHAR(1024) NOT NULL DEFAULT '',
+    revision BIGINT NOT NULL DEFAULT 1,
+    created_by_user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NULL,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
+    INDEX idx_resources_public (visibility,status,duration_ms,id),
+    INDEX idx_resources_updated (updated_at_ms,id),
+    FOREIGN KEY (created_by_user_id) REFERENCES users(id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS playback_sources (
+    id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
+    resource_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    provider VARCHAR(32) NOT NULL CHECK (provider IN ('cos','cs50','mit_ocw','internet_archive','blender')),
+    delivery VARCHAR(16) NOT NULL CHECK (delivery IN ('mp4','hls')),
+    locator_type VARCHAR(16) NOT NULL CHECK (locator_type IN ('object_key','url','external_id')),
+    locator VARCHAR(1024) NOT NULL,
+    locator_hash CHAR(64) CHARACTER SET ascii NOT NULL,
+    variant_label VARCHAR(64) NOT NULL DEFAULT 'default',
+    width INT NOT NULL DEFAULT 0 CHECK (width >= 0),
+    height INT NOT NULL DEFAULT 0 CHECK (height >= 0),
+    bitrate_kbps INT NOT NULL DEFAULT 0 CHECK (bitrate_kbps >= 0),
+    duration_ms BIGINT NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
+    status VARCHAR(16) NOT NULL DEFAULT 'candidate' CHECK (status IN ('candidate','ready','degraded','unavailable','blocked')),
+    priority INT NOT NULL DEFAULT 100,
+    last_probe_at_ms BIGINT NOT NULL DEFAULT 0,
+    last_ok_at_ms BIGINT NOT NULL DEFAULT 0,
+    last_error_code VARCHAR(64) NOT NULL DEFAULT '',
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
+    UNIQUE KEY uq_source_locator (resource_id,locator_hash),
+    INDEX idx_source_pick (resource_id,status,priority,id),
+    INDEX idx_source_probe (status,last_probe_at_ms),
+    FOREIGN KEY (resource_id) REFERENCES playback_resources(id) ON DELETE CASCADE
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
+
 CREATE TABLE IF NOT EXISTS media_versions (
     id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY COMMENT '播放、上传和校验共用的文件版本 ID',
+    playback_resource_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '对应可播放资源 ID',
     asset_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '所属视频条目',
     object_key VARCHAR(512) NOT NULL UNIQUE COMMENT '私有桶中区分大小写的正式文件键',
     status VARCHAR(16) NOT NULL COMMENT 'uploading、processing、ready 或 failed',
@@ -167,10 +217,12 @@ CREATE TABLE IF NOT EXISTS media_versions (
     storage_state VARCHAR(16) NOT NULL DEFAULT 'allocated',
     UNIQUE KEY uq_asset_version(asset_id,version_no),
     UNIQUE KEY uq_asset_operation(asset_id,operation_id),
+    UNIQUE KEY uq_version_resource(playback_resource_id),
     INDEX idx_version_created (created_at_ms), INDEX idx_version_failed(failed_at_ms),
     INDEX idx_media_recovery (status, updated_at_ms),
     INDEX idx_versions_lifecycle_created (lifecycle, created_at_ms, id),
     FOREIGN KEY (asset_id) REFERENCES media_assets(id),
+    FOREIGN KEY (playback_resource_id) REFERENCES playback_resources(id),
     CHECK (status IN ('uploading', 'processing', 'ready', 'failed'))
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
@@ -269,6 +321,28 @@ CREATE TABLE IF NOT EXISTS catalog_episodes (
   FOREIGN KEY(work_id) REFERENCES catalog_works(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+CREATE TABLE IF NOT EXISTS catalog_work_playback_resources (
+  work_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+  resource_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+  is_primary BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at_ms BIGINT NOT NULL,
+  PRIMARY KEY(work_id,resource_id),
+  INDEX idx_work_resource(resource_id),
+  FOREIGN KEY(work_id) REFERENCES catalog_works(id) ON DELETE CASCADE,
+  FOREIGN KEY(resource_id) REFERENCES playback_resources(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS catalog_episode_playback_resources (
+  episode_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+  resource_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+  is_primary BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at_ms BIGINT NOT NULL,
+  PRIMARY KEY(episode_id,resource_id),
+  INDEX idx_episode_resource(resource_id),
+  FOREIGN KEY(episode_id) REFERENCES catalog_episodes(id) ON DELETE CASCADE,
+  FOREIGN KEY(resource_id) REFERENCES playback_resources(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
 CREATE TABLE IF NOT EXISTS catalog_sync_jobs (
   id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
   provider VARCHAR(16) NOT NULL,
@@ -323,7 +397,7 @@ CREATE TABLE IF NOT EXISTS rooms (
     id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
     creator_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
     owner_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
-    media_version_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    playback_resource_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
     name VARCHAR(100) NOT NULL,
     description VARCHAR(500) NOT NULL,
     capacity INT NOT NULL CHECK (capacity >= 1),
@@ -353,7 +427,7 @@ CREATE TABLE IF NOT EXISTS rooms (
     FOREIGN KEY (creator_id) REFERENCES users(id),
     FOREIGN KEY (owner_id) REFERENCES users(id),
     FOREIGN KEY (ended_by_user_id) REFERENCES users(id),
-    FOREIGN KEY (media_version_id) REFERENCES media_versions(id)
+    FOREIGN KEY (playback_resource_id) REFERENCES playback_resources(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS room_members (
@@ -412,7 +486,7 @@ CREATE TABLE IF NOT EXISTS room_events (
 
 CREATE TABLE IF NOT EXISTS room_annotation_changes (
     room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
-    media_version_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    playback_resource_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
     annotation_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
     author_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
     seq BIGINT NOT NULL,
@@ -422,10 +496,10 @@ CREATE TABLE IF NOT EXISTS room_annotation_changes (
     annotation JSON NOT NULL,
     PRIMARY KEY (room_id, seq),
     UNIQUE KEY annotation_revision (room_id, annotation_id, revision),
-    KEY annotation_delta (room_id, media_version_id, seq),
-    KEY annotation_time (room_id, media_version_id, at_ms, annotation_id),
+    KEY annotation_delta (room_id, playback_resource_id, seq),
+    KEY annotation_time (room_id, playback_resource_id, at_ms, annotation_id),
     FOREIGN KEY (room_id) REFERENCES rooms(id),
-    FOREIGN KEY (media_version_id) REFERENCES media_versions(id),
+    FOREIGN KEY (playback_resource_id) REFERENCES playback_resources(id),
     FOREIGN KEY (author_id) REFERENCES users(id)
 ) ENGINE=InnoDB;
 
@@ -434,7 +508,7 @@ CREATE TABLE IF NOT EXISTS room_messages (
     seq BIGINT NOT NULL,
     actor_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NULL,
     command_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NULL,
-    media_version_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NULL,
+    playback_resource_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NULL,
     created_at_ms BIGINT NOT NULL,
     message JSON NOT NULL,
     PRIMARY KEY (room_id, seq),
@@ -442,7 +516,7 @@ CREATE TABLE IF NOT EXISTS room_messages (
     KEY message_rate (room_id, actor_id, created_at_ms),
     FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE,
     FOREIGN KEY (actor_id) REFERENCES users(id),
-    FOREIGN KEY (media_version_id) REFERENCES media_versions(id)
+    FOREIGN KEY (playback_resource_id) REFERENCES playback_resources(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS member_capabilities (
@@ -568,12 +642,12 @@ CREATE TABLE IF NOT EXISTS media_events (
 CREATE TABLE IF NOT EXISTS room_media_history (
     room_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
     media_epoch BIGINT NOT NULL,
-    media_version_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    playback_resource_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
     first_seq BIGINT NOT NULL,
     PRIMARY KEY (room_id,media_epoch),
-    INDEX idx_room_version (room_id,media_version_id),
+    INDEX idx_room_version (room_id,playback_resource_id),
     FOREIGN KEY (room_id) REFERENCES rooms(id),
-    FOREIGN KEY (media_version_id) REFERENCES media_versions(id)
+    FOREIGN KEY (playback_resource_id) REFERENCES playback_resources(id)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS room_force_ends (
@@ -595,7 +669,7 @@ CREATE TABLE IF NOT EXISTS notes (
     room_id CHAR(36) CHARACTER SET ascii NOT NULL DEFAULT '',
     room_name VARCHAR(100) NOT NULL DEFAULT '',
     asset_id CHAR(36) CHARACTER SET ascii NOT NULL DEFAULT '',
-    media_version_id CHAR(36) CHARACTER SET ascii NOT NULL DEFAULT '',
+    playback_resource_id CHAR(36) CHARACTER SET ascii NOT NULL DEFAULT '',
     media_title VARCHAR(255) NOT NULL DEFAULT '',
     media_epoch BIGINT NOT NULL DEFAULT 0,
     position_ms BIGINT NOT NULL DEFAULT 0,
@@ -661,14 +735,14 @@ CREATE TABLE IF NOT EXISTS room_chat_limits (
 CREATE TABLE IF NOT EXISTS annotation_operations (
     room_id CHAR(36) CHARACTER SET ascii NOT NULL,
     seq BIGINT NOT NULL,
-    media_version_id CHAR(36) CHARACTER SET ascii NOT NULL,
+    playback_resource_id CHAR(36) CHARACTER SET ascii NOT NULL,
     actor_id CHAR(36) CHARACTER SET ascii NOT NULL,
     annotation_id CHAR(36) CHARACTER SET ascii NOT NULL,
     kind VARCHAR(24) NOT NULL,
     state VARCHAR(12) NOT NULL,
     original_revision BIGINT NOT NULL,
     PRIMARY KEY(room_id,seq),
-    KEY actor_stack(room_id,media_version_id,actor_id,state,seq),
+    KEY actor_stack(room_id,playback_resource_id,actor_id,state,seq),
     KEY object_history(room_id,annotation_id),
     FOREIGN KEY(room_id,seq) REFERENCES room_annotation_changes(room_id,seq) ON DELETE CASCADE
 ) ENGINE=InnoDB;
@@ -683,7 +757,7 @@ CREATE TABLE IF NOT EXISTS note_shares (
     title VARCHAR(120) NOT NULL,
     body TEXT NOT NULL,
     media_title VARCHAR(255) NOT NULL,
-    media_version_id CHAR(36) CHARACTER SET ascii NOT NULL,
+    playback_resource_id CHAR(36) CHARACTER SET ascii NOT NULL,
     source_room CHAR(36) CHARACTER SET ascii NOT NULL,
     position_ms BIGINT NOT NULL,
     created_at_ms BIGINT NOT NULL,
