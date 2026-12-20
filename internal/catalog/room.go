@@ -15,8 +15,8 @@ func (s *Service) GrantTarget(ctx context.Context, actor, asset, id string) (Roo
 	return RoomGrant{row.ID, row.Name}, err
 }
 
-func (s *Service) RoomPlayback(ctx context.Context, actor, roomID, version string, personal bool) (string, error) {
-	key, err := s.q.RoomPlaybackKey(ctx, catalogdb.RoomPlaybackKeyParams{Viewer: actor, RoomID: roomID, VersionID: version, Personal: personal})
+func (s *Service) RoomPlayback(ctx context.Context, actor, roomID, resource string, personal bool) (string, error) {
+	key, err := s.q.RoomPlaybackKey(ctx, catalogdb.RoomPlaybackKeyParams{Viewer: actor, RoomID: roomID, ResourceID: resource, Personal: personal})
 	if err != nil {
 		return "", err
 	}

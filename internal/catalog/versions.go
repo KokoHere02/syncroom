@@ -2,7 +2,9 @@ package catalog
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"regexp"
@@ -10,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"syncroom/internal/catalog/catalogdb"
 	"syncroom/internal/storage"
 )
 
@@ -64,7 +67,8 @@ func (s *Service) Replace(ctx context.Context, owner, asset string, in Replaceme
 		return "", err
 	}
 	defer tx.Rollback()
-	a, err := s.q.WithTx(tx).LockMedia(ctx, asset)
+	q := s.q.WithTx(tx)
+	a, err := q.LockMedia(ctx, asset)
 	if err != nil {
 		return "", err
 	}
@@ -98,7 +102,25 @@ func (s *Service) Replace(ctx context.Context, owner, asset string, in Replaceme
 	}
 	id = newID()
 	now := time.Now().UnixMilli()
-	_, err = tx.ExecContext(ctx, "INSERT INTO media_versions(id,asset_id,object_key,status,file_sha256,expected_size_bytes,updated_at_ms,created_at_ms,version_no,lifecycle,operation_id,operation_revision) VALUES(?,?,?,'uploading',?,?,?,?,?,'candidate',?,?)", id, asset, "media/"+id+".mp4", in.Hash, in.Size, now, now, next, in.Operation, in.Revision)
+	var title, description string
+	if err = tx.QueryRowContext(ctx, "SELECT title,description FROM media_assets WHERE id=?", asset).Scan(&title, &description); err != nil {
+		return "", err
+	}
+	objectKey := "media/" + id + ".mp4"
+	if err = q.CreateUploadResource(ctx, catalogdb.CreateUploadResourceParams{
+		ID: id, Title: title, Description: description, CreatedByUserID: sql.NullString{String: owner, Valid: owner != ""},
+		CreatedAtMs: now, UpdatedAtMs: now,
+	}); err != nil {
+		return "", err
+	}
+	locatorHash := sha256.Sum256([]byte(objectKey))
+	if err = q.CreateUploadSource(ctx, catalogdb.CreateUploadSourceParams{
+		ID: newID(), ResourceID: id, Locator: objectKey, LocatorHash: hex.EncodeToString(locatorHash[:]),
+		CreatedAtMs: now, UpdatedAtMs: now,
+	}); err != nil {
+		return "", err
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO media_versions(id,playback_resource_id,asset_id,object_key,status,file_sha256,expected_size_bytes,updated_at_ms,created_at_ms,version_no,lifecycle,operation_id,operation_revision) VALUES(?,?,?,?,'uploading',?,?,?,?,?,'candidate',?,?)", id, id, asset, objectKey, in.Hash, in.Size, now, now, next, in.Operation, in.Revision)
 	if err != nil {
 		return "", err
 	}
@@ -109,17 +131,18 @@ func (s *Service) Replace(ctx context.Context, owner, asset string, in Replaceme
 }
 
 type Version struct {
-	ID        string `json:"version_id"`
-	Number    int    `json:"version_no"`
-	Stage     string `json:"lifecycle"`
-	Status    string `json:"status"`
-	Blocked   bool   `json:"blocked"`
-	WasPublic bool   `json:"was_public"`
-	Size      int64  `json:"expected_size_bytes"`
-	Duration  int64  `json:"duration_ms"`
-	Created   int64  `json:"created_at_ms"`
-	Hash      string `json:"file_sha256"`
-	Note      string `json:"review_note"`
+	ID                 string `json:"version_id"`
+	PlaybackResourceID string `json:"playback_resource_id"`
+	Number             int    `json:"version_no"`
+	Stage              string `json:"lifecycle"`
+	Status             string `json:"status"`
+	Blocked            bool   `json:"blocked"`
+	WasPublic          bool   `json:"was_public"`
+	Size               int64  `json:"expected_size_bytes"`
+	Duration           int64  `json:"duration_ms"`
+	Created            int64  `json:"created_at_ms"`
+	Hash               string `json:"file_sha256"`
+	Note               string `json:"review_note"`
 }
 
 func (s *Service) Versions(ctx context.Context, v Viewer, id string) ([]Version, error) {
@@ -131,7 +154,7 @@ func (s *Service) Versions(ctx context.Context, v Viewer, id string) ([]Version,
 	if !mine && (!v.Moderator() || status != "published" && status != "pending" && status != "offline" && status != "rejected") {
 		return nil, sql.ErrNoRows
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT id,version_no,lifecycle,status,blocked,was_public,IF(expected_size_bytes=0,size_bytes,expected_size_bytes),duration_ms,created_at_ms,IF(?,file_sha256,''),review_note FROM media_versions WHERE asset_id=? AND (? OR lifecycle IN ('active','history','pending','rejected')) ORDER BY version_no DESC", mine, id, mine)
+	rows, err := s.db.QueryContext(ctx, "SELECT id,playback_resource_id,version_no,lifecycle,status,blocked,was_public,IF(expected_size_bytes=0,size_bytes,expected_size_bytes),duration_ms,created_at_ms,IF(?,file_sha256,''),review_note FROM media_versions WHERE asset_id=? AND (? OR lifecycle IN ('active','history','pending','rejected')) ORDER BY version_no DESC", mine, id, mine)
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +162,7 @@ func (s *Service) Versions(ctx context.Context, v Viewer, id string) ([]Version,
 	out := []Version{}
 	for rows.Next() {
 		var x Version
-		if err = rows.Scan(&x.ID, &x.Number, &x.Stage, &x.Status, &x.Blocked, &x.WasPublic, &x.Size, &x.Duration, &x.Created, &x.Hash, &x.Note); err != nil {
+		if err = rows.Scan(&x.ID, &x.PlaybackResourceID, &x.Number, &x.Stage, &x.Status, &x.Blocked, &x.WasPublic, &x.Size, &x.Duration, &x.Created, &x.Hash, &x.Note); err != nil {
 			return nil, err
 		}
 		out = append(out, x)
@@ -184,6 +207,9 @@ func (s *Service) VersionAction(ctx context.Context, v Viewer, asset, id, action
 		}
 		stage = "cancelled"
 		_, err = tx.ExecContext(ctx, "UPDATE media_versions SET storage_state='cleanup' WHERE id=?", id)
+		if err == nil {
+			_, err = tx.ExecContext(ctx, "UPDATE playback_resources r JOIN media_versions v ON v.playback_resource_id=r.id SET r.status='unavailable',r.revision=r.revision+1,r.updated_at_ms=? WHERE v.id=?", time.Now().UnixMilli(), id)
+		}
 	case "submit":
 		if stage != "candidate" && stage != "rejected" || status != "ready" || blocked || a.PlaybackBlocked || a.PublicationStatus != "published" {
 			return ErrState
@@ -217,6 +243,9 @@ func (s *Service) VersionAction(ctx context.Context, v Viewer, asset, id, action
 			return sql.ErrNoRows
 		}
 		_, err = tx.ExecContext(ctx, "UPDATE media_versions SET blocked=1 WHERE id=?", id)
+		if err == nil {
+			_, err = tx.ExecContext(ctx, "UPDATE playback_resources r JOIN media_versions v ON v.playback_resource_id=r.id SET r.status='blocked',r.revision=r.revision+1,r.updated_at_ms=? WHERE v.id=?", time.Now().UnixMilli(), id)
+		}
 	default:
 		return ErrInput
 	}
@@ -229,6 +258,9 @@ func (s *Service) VersionAction(ctx context.Context, v Viewer, asset, id, action
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, "UPDATE media_assets SET current_version_id=?,published_version_id=IF(publication_status='published',?,NULL) WHERE id=?", id, id, asset); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "UPDATE playback_resources r JOIN media_versions v ON v.playback_resource_id=r.id SET r.status='ready',r.revision=r.revision+1,r.updated_at_ms=? WHERE v.id=?", time.Now().UnixMilli(), id); err != nil {
 			return err
 		}
 	}
@@ -318,6 +350,12 @@ func (s *Service) cleanVersion(ctx context.Context, id string, cutoff int64) err
 	if err = s.store.Delete(ctx, key); err != nil && !storage.Missing(err) {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, "UPDATE media_versions SET storage_state='released',upload_id='' WHERE id=? AND storage_state='cleanup'", id)
+	if _, err = s.db.ExecContext(ctx, "UPDATE media_versions SET storage_state='released',upload_id='' WHERE id=? AND storage_state='cleanup'", id); err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE playback_resources r
+		JOIN media_versions v ON v.playback_resource_id=r.id
+		SET r.status='unavailable',r.revision=r.revision+1,r.updated_at_ms=?
+		WHERE v.id=? AND r.status<>'unavailable'`, time.Now().UnixMilli(), id)
 	return err
 }

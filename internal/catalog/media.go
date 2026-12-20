@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -86,15 +88,16 @@ type Video struct {
 	Blocked     bool   `json:"playback_blocked"`
 	Revision    int64  `json:"revision"`
 	Metadata
-	ID           string `json:"id"`
-	VersionID    string `json:"version_id"`
-	Status       string `json:"status"`
-	Size         int64  `json:"size_bytes"`
-	ExpectedSize int64  `json:"expected_size_bytes"`
-	DurationMS   int64  `json:"duration_ms"`
-	HasCover     bool   `json:"has_cover"`
-	Error        string `json:"error_code"`
-	SHA256       string `json:"file_sha256"`
+	ID                 string `json:"id"`
+	VersionID          string `json:"version_id"`
+	PlaybackResourceID string `json:"playback_resource_id"`
+	Status             string `json:"status"`
+	Size               int64  `json:"size_bytes"`
+	ExpectedSize       int64  `json:"expected_size_bytes"`
+	DurationMS         int64  `json:"duration_ms"`
+	HasCover           bool   `json:"has_cover"`
+	Error              string `json:"error_code"`
+	SHA256             string `json:"file_sha256"`
 }
 
 func (s *Service) List(ctx context.Context, owner string, ready bool) ([]Video, error) {
@@ -106,7 +109,7 @@ func (s *Service) List(ctx context.Context, owner string, ready bool) ([]Video, 
 	for _, r := range rows {
 		videos = append(videos, Video{
 			Metadata:   Metadata{Tags: r.Tags, Title: r.Title, Description: r.Description, Category: r.Category},
-			GrantCount: r.GrantCount, Publication: r.PublicationStatus, Blocked: r.PlaybackBlocked, Revision: r.Revision, ID: r.ID, VersionID: r.VersionID, Status: r.Status,
+			GrantCount: r.GrantCount, Publication: r.PublicationStatus, Blocked: r.PlaybackBlocked, Revision: r.Revision, ID: r.ID, VersionID: r.VersionID, PlaybackResourceID: r.PlaybackResourceID, Status: r.Status,
 			Size: r.SizeBytes, ExpectedSize: r.ExpectedSizeBytes, DurationMS: r.DurationMs,
 			HasCover: r.CoverObjectKey != "", Error: r.ErrorCode, SHA256: r.FileSha256,
 		})
@@ -137,9 +140,14 @@ func (s *Service) EditWithCover(ctx context.Context, owner, id string, m Metadat
 				return err
 			}
 		}
-		return q.EditAsset(ctx, catalogdb.EditAssetParams{
+		if err := q.EditAsset(ctx, catalogdb.EditAssetParams{
 			ID: id, OwnerID: owner, Title: strings.TrimSpace(m.Title), Tags: strings.Join(strings.Fields(m.Tags), " "),
 			Description: m.Description, Category: strings.TrimSpace(m.Category),
+		}); err != nil {
+			return err
+		}
+		return q.SyncUploadResource(ctx, catalogdb.SyncUploadResourceParams{
+			Title: strings.TrimSpace(m.Title), Description: m.Description, UpdatedAtMs: time.Now().UnixMilli(), AssetID: id,
 		})
 	})
 }
@@ -233,6 +241,23 @@ func (s *Service) save(ctx context.Context, owner string, m Metadata, v catalogd
 		Tags: strings.Join(strings.Fields(m.Tags), " "), Title: strings.TrimSpace(m.Title), Category: strings.TrimSpace(m.Category), Description: m.Description,
 	})
 	if err != nil {
+		return err
+	}
+	if v.PlaybackResourceID == "" {
+		v.PlaybackResourceID = v.ID
+	}
+	if err = q.CreateUploadResource(ctx, catalogdb.CreateUploadResourceParams{
+		ID: v.PlaybackResourceID, Title: strings.TrimSpace(m.Title), Description: m.Description,
+		CreatedByUserID: sql.NullString{String: owner, Valid: owner != ""},
+		CreatedAtMs:     v.UpdatedAtMs, UpdatedAtMs: v.UpdatedAtMs,
+	}); err != nil {
+		return err
+	}
+	locatorHash := sha256.Sum256([]byte(v.ObjectKey))
+	if err = q.CreateUploadSource(ctx, catalogdb.CreateUploadSourceParams{
+		ID: newID(), ResourceID: v.PlaybackResourceID, Locator: v.ObjectKey,
+		LocatorHash: hex.EncodeToString(locatorHash[:]), CreatedAtMs: v.UpdatedAtMs, UpdatedAtMs: v.UpdatedAtMs,
+	}); err != nil {
 		return err
 	}
 	if err = q.CreateVersion(ctx, v); err != nil {
@@ -446,20 +471,54 @@ func (s *Service) Finish(ctx context.Context, owner, id string) error {
 		return err
 	}
 	if size <= 0 || (v.ExpectedSizeBytes != 0 && size != v.ExpectedSizeBytes) {
-		return s.fail(ctx, id, "SIZE_MISMATCH", ErrSize)
+		return s.fail(ctx, id, v.PlaybackResourceID, "SIZE_MISMATCH", ErrSize)
 	}
 	duration, err := s.store.Probe(ctx, v.ObjectKey)
 	if errors.Is(err, storage.ErrUnsupported) {
-		return s.fail(ctx, id, "UNSUPPORTED_MEDIA", err)
+		return s.fail(ctx, id, v.PlaybackResourceID, "UNSUPPORTED_MEDIA", err)
 	}
 	if err != nil {
 		return err
 	}
-	return s.q.SetReady(ctx, catalogdb.SetReadyParams{ID: id, SizeBytes: size, DurationMs: duration, UpdatedAtMs: time.Now().UnixMilli()})
+	now := time.Now().UnixMilli()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	q := s.q.WithTx(tx)
+	if err = q.SetReady(ctx, catalogdb.SetReadyParams{ID: id, SizeBytes: size, DurationMs: duration, UpdatedAtMs: now}); err != nil {
+		return err
+	}
+	if err = q.FinishUploadResource(ctx, catalogdb.FinishUploadResourceParams{DurationMs: duration, UpdatedAtMs: now, ID: v.PlaybackResourceID}); err != nil {
+		return err
+	}
+	if err = q.ReadyUploadSource(ctx, catalogdb.ReadyUploadSourceParams{DurationMs: duration, LastProbeAtMs: now, LastOkAtMs: now, UpdatedAtMs: now, ResourceID: v.PlaybackResourceID}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
-func (s *Service) fail(ctx context.Context, id, code string, reason error) error {
-	if err := s.q.SetFailed(ctx, catalogdb.SetFailedParams{ID: id, ErrorCode: code, UpdatedAtMs: time.Now().UnixMilli()}); err != nil {
+func (s *Service) fail(ctx context.Context, id, resourceID, code string, reason error) error {
+	now := time.Now().UnixMilli()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	q := s.q.WithTx(tx)
+	if err = q.SetFailed(ctx, catalogdb.SetFailedParams{ID: id, ErrorCode: code, UpdatedAtMs: now}); err != nil {
+		return err
+	}
+	if resourceID != "" {
+		if err = q.FailUploadResource(ctx, catalogdb.FailUploadResourceParams{UpdatedAtMs: now, ID: resourceID}); err != nil {
+			return err
+		}
+		if err = q.FailUploadSource(ctx, catalogdb.FailUploadSourceParams{LastProbeAtMs: now, LastErrorCode: code, UpdatedAtMs: now, ResourceID: resourceID}); err != nil {
+			return err
+		}
+	}
+	if err = tx.Commit(); err != nil {
 		return err
 	}
 	return reason
@@ -488,7 +547,11 @@ func (s *Service) RecoverChecks(ctx context.Context) {
 				afterID = v.ID
 				duration, probeErr := s.store.Probe(ctx, v.ObjectKey)
 				if probeErr == nil && duration > 0 {
+					now := time.Now().UnixMilli()
 					probeErr = s.q.FillDuration(ctx, catalogdb.FillDurationParams{DurationMs: duration, ID: v.ID})
+					if probeErr == nil {
+						probeErr = s.q.FillResourceDuration(ctx, catalogdb.FillResourceDurationParams{DurationMs: duration, UpdatedAtMs: now, ID: v.PlaybackResourceID})
+					}
 				}
 				if probeErr != nil && ctx.Err() == nil {
 					slog.Warn("duration verification pending", "version_id", v.ID)

@@ -50,10 +50,11 @@ type Work struct {
 }
 
 type WorkDetail struct {
-	Work            Work      `json:"work"`
-	Seasons         []Season  `json:"seasons"`
-	Episodes        []Episode `json:"episodes"`
-	Recommendations []Work    `json:"recommendations"`
+	Work            Work                      `json:"work"`
+	Seasons         []Season                  `json:"seasons"`
+	Episodes        []Episode                 `json:"episodes"`
+	Recommendations []Work                    `json:"recommendations"`
+	Resources       []PlaybackResourceSummary `json:"playback_resources"`
 }
 
 type Season struct {
@@ -63,14 +64,34 @@ type Season struct {
 }
 
 type Episode struct {
+	ID            string                    `json:"id"`
+	SeasonID      string                    `json:"season_id"`
+	EpisodeNumber int                       `json:"episode_number"`
+	Title         string                    `json:"title"`
+	Overview      string                    `json:"overview"`
+	DurationMS    int64                     `json:"duration_ms"`
+	AirDate       string                    `json:"air_date"`
+	StillURL      string                    `json:"still_url"`
+	Resources     []PlaybackResourceSummary `json:"playback_resources,omitempty"`
+}
+
+type PlaybackResourceSummary struct {
 	ID            string `json:"id"`
-	SeasonID      string `json:"season_id"`
-	EpisodeNumber int    `json:"episode_number"`
+	Kind          string `json:"kind"`
 	Title         string `json:"title"`
-	Overview      string `json:"overview"`
+	Description   string `json:"description,omitempty"`
+	CoverURL      string `json:"cover_url,omitempty"`
 	DurationMS    int64  `json:"duration_ms"`
-	AirDate       string `json:"air_date"`
-	StillURL      string `json:"still_url"`
+	Status        string `json:"status"`
+	Visibility    string `json:"visibility"`
+	RightsStatus  string `json:"rights_status"`
+	LicenseCode   string `json:"license_code,omitempty"`
+	LicenseURL    string `json:"license_url,omitempty"`
+	Attribution   string `json:"attribution,omitempty"`
+	SourcePageURL string `json:"source_page_url,omitempty"`
+	Provider      string `json:"provider,omitempty"`
+	Delivery      string `json:"delivery,omitempty"`
+	Revision      int64  `json:"revision"`
 }
 
 type DiscoverFilter struct {
@@ -389,20 +410,54 @@ func (s *Service) WorkDetail(ctx context.Context, id string) (WorkDetail, error)
 	detail := WorkDetail{
 		Work: workFromRow(workRow), Seasons: make([]Season, 0, len(seasonRows)),
 		Episodes: make([]Episode, 0, len(episodeRows)), Recommendations: make([]Work, 0, len(recommendRows)),
+		Resources: make([]PlaybackResourceSummary, 0),
 	}
 	for _, row := range seasonRows {
 		detail.Seasons = append(detail.Seasons, Season{ID: row.ID, SeasonNumber: int(row.SeasonNumber), Title: row.Title})
 	}
 	for _, row := range episodeRows {
-		detail.Episodes = append(detail.Episodes, Episode{
+		episode := Episode{
 			ID: row.ID, SeasonID: row.SeasonID, EpisodeNumber: int(row.EpisodeNumber), Title: row.Title,
 			Overview: row.Overview, DurationMS: row.DurationMs, AirDate: row.AirDate, StillURL: row.StillUrl,
-		})
+		}
+		resources, e := s.q.ListCatalogEpisodePlaybackResources(ctx, row.ID)
+		if e != nil {
+			return WorkDetail{}, e
+		}
+		for _, r := range resources {
+			episode.Resources = append(episode.Resources, episodePlaybackSummary(r))
+		}
+		detail.Episodes = append(detail.Episodes, episode)
 	}
 	for _, row := range recommendRows {
 		detail.Recommendations = append(detail.Recommendations, workFromRow(row))
 	}
+	workResources, err := s.q.ListCatalogWorkPlaybackResources(ctx, id)
+	if err != nil {
+		return WorkDetail{}, err
+	}
+	for _, r := range workResources {
+		detail.Resources = append(detail.Resources, playbackSummary(r))
+	}
 	return detail, nil
+}
+
+func playbackSummary(r catalogdb.ListCatalogWorkPlaybackResourcesRow) PlaybackResourceSummary {
+	return PlaybackResourceSummary{
+		ID: r.ID, Kind: r.Kind, Title: r.Title, Description: r.Description, CoverURL: r.CoverUrl,
+		DurationMS: r.DurationMs, Status: r.Status, Visibility: r.Visibility, RightsStatus: r.RightsStatus,
+		LicenseCode: r.LicenseCode, LicenseURL: r.LicenseUrl, Attribution: r.Attribution,
+		SourcePageURL: r.SourcePageUrl, Provider: r.Provider, Delivery: r.Delivery, Revision: r.Revision,
+	}
+}
+
+func episodePlaybackSummary(r catalogdb.ListCatalogEpisodePlaybackResourcesRow) PlaybackResourceSummary {
+	return PlaybackResourceSummary{
+		ID: r.ID, Kind: r.Kind, Title: r.Title, Description: r.Description, CoverURL: r.CoverUrl,
+		DurationMS: r.DurationMs, Status: r.Status, Visibility: r.Visibility, RightsStatus: r.RightsStatus,
+		LicenseCode: r.LicenseCode, LicenseURL: r.LicenseUrl, Attribution: r.Attribution,
+		SourcePageURL: r.SourcePageUrl, Provider: r.Provider, Delivery: r.Delivery, Revision: r.Revision,
+	}
 }
 
 func (s *Service) CatalogSyncJobs(ctx context.Context) ([]CatalogSyncJob, error) {

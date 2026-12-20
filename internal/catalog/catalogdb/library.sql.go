@@ -88,7 +88,7 @@ func (q *Queries) AssetGrants(ctx context.Context, assetID string) ([]AssetGrant
 
 const browseCatalog = `-- name: BrowseCatalog :many
 SELECT a.id, a.owner_id, a.title, a.description, a.curated,a.catalog_category,a.catalog_tags,a.category,a.tags,v.blocked version_blocked, a.publication_status,
-       a.cover_object_key, a.revision, a.playback_blocked, v.id AS version_id,
+       a.cover_object_key, a.revision, a.playback_blocked, v.id AS version_id, v.playback_resource_id,
        v.object_key, v.status, v.duration_ms, v.size_bytes, a.created_at_ms, u.nickname AS provider,
        CASE WHEN a.owner_id = ? OR ? = 1 THEN a.rights_source ELSE '' END AS rights_source
 FROM media_assets a
@@ -133,28 +133,29 @@ type BrowseCatalogParams struct {
 }
 
 type BrowseCatalogRow struct {
-	ID                string
-	OwnerID           string
-	Title             string
-	Description       string
-	Curated           bool
-	CatalogCategory   string
-	CatalogTags       string
-	Category          string
-	Tags              string
-	VersionBlocked    bool
-	PublicationStatus string
-	CoverObjectKey    string
-	Revision          int64
-	PlaybackBlocked   bool
-	VersionID         string
-	ObjectKey         string
-	Status            string
-	DurationMs        int64
-	SizeBytes         int64
-	CreatedAtMs       int64
-	Provider          string
-	RightsSource      string
+	ID                 string
+	OwnerID            string
+	Title              string
+	Description        string
+	Curated            bool
+	CatalogCategory    string
+	CatalogTags        string
+	Category           string
+	Tags               string
+	VersionBlocked     bool
+	PublicationStatus  string
+	CoverObjectKey     string
+	Revision           int64
+	PlaybackBlocked    bool
+	VersionID          string
+	PlaybackResourceID string
+	ObjectKey          string
+	Status             string
+	DurationMs         int64
+	SizeBytes          int64
+	CreatedAtMs        int64
+	Provider           string
+	RightsSource       string
 }
 
 func (q *Queries) BrowseCatalog(ctx context.Context, arg BrowseCatalogParams) ([]BrowseCatalogRow, error) {
@@ -216,6 +217,7 @@ func (q *Queries) BrowseCatalog(ctx context.Context, arg BrowseCatalogParams) ([
 			&i.Revision,
 			&i.PlaybackBlocked,
 			&i.VersionID,
+			&i.PlaybackResourceID,
 			&i.ObjectKey,
 			&i.Status,
 			&i.DurationMs,

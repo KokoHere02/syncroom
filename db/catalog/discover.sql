@@ -66,6 +66,32 @@ SELECT e.* FROM catalog_episodes e WHERE e.work_id=? ORDER BY e.season_id,e.epis
 -- name: ListRecommendedCatalogWorks :many
 SELECT * FROM catalog_works WHERE id<>? AND work_type=? ORDER BY popularity DESC,id LIMIT ?;
 
+-- name: ListCatalogWorkPlaybackResources :many
+SELECT r.id,r.kind,r.title,r.description,r.cover_url,r.duration_ms,r.status,r.visibility,
+  r.rights_status,r.license_code,r.license_url,r.attribution,r.source_page_url,r.revision,
+  COALESCE(ps.provider,'') AS provider,COALESCE(ps.delivery,'') AS delivery
+FROM catalog_work_playback_resources w
+JOIN playback_resources r ON r.id=w.resource_id
+LEFT JOIN playback_sources ps ON ps.id=(
+  SELECT s2.id FROM playback_sources s2 WHERE s2.resource_id=r.id AND s2.status IN ('ready','degraded')
+  ORDER BY s2.priority,s2.id LIMIT 1
+)
+WHERE w.work_id=? AND r.kind='external' AND r.visibility='public' AND r.rights_status='verified' AND r.status IN ('ready','degraded')
+ORDER BY w.is_primary DESC,r.updated_at_ms DESC,r.id DESC;
+
+-- name: ListCatalogEpisodePlaybackResources :many
+SELECT r.id,r.kind,r.title,r.description,r.cover_url,r.duration_ms,r.status,r.visibility,
+  r.rights_status,r.license_code,r.license_url,r.attribution,r.source_page_url,r.revision,
+  COALESCE(ps.provider,'') AS provider,COALESCE(ps.delivery,'') AS delivery
+FROM catalog_episode_playback_resources e
+JOIN playback_resources r ON r.id=e.resource_id
+LEFT JOIN playback_sources ps ON ps.id=(
+  SELECT s2.id FROM playback_sources s2 WHERE s2.resource_id=r.id AND s2.status IN ('ready','degraded')
+  ORDER BY s2.priority,s2.id LIMIT 1
+)
+WHERE e.episode_id=? AND r.kind='external' AND r.visibility='public' AND r.rights_status='verified' AND r.status IN ('ready','degraded')
+ORDER BY e.is_primary DESC,r.updated_at_ms DESC,r.id DESC;
+
 -- name: CreateCatalogSyncJob :exec
 INSERT INTO catalog_sync_jobs (id,provider,work_type,status,started_at_ms)
 VALUES (?, ?, ?, 'running', ?);

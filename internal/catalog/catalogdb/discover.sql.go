@@ -204,6 +204,79 @@ func (q *Queries) GetCatalogWork(ctx context.Context, id string) (CatalogWork, e
 	return i, err
 }
 
+const listCatalogEpisodePlaybackResources = `-- name: ListCatalogEpisodePlaybackResources :many
+SELECT r.id,r.kind,r.title,r.description,r.cover_url,r.duration_ms,r.status,r.visibility,
+  r.rights_status,r.license_code,r.license_url,r.attribution,r.source_page_url,r.revision,
+  COALESCE(ps.provider,'') AS provider,COALESCE(ps.delivery,'') AS delivery
+FROM catalog_episode_playback_resources e
+JOIN playback_resources r ON r.id=e.resource_id
+LEFT JOIN playback_sources ps ON ps.id=(
+  SELECT s2.id FROM playback_sources s2 WHERE s2.resource_id=r.id AND s2.status IN ('ready','degraded')
+  ORDER BY s2.priority,s2.id LIMIT 1
+)
+WHERE e.episode_id=? AND r.kind='external' AND r.visibility='public' AND r.rights_status='verified' AND r.status IN ('ready','degraded')
+ORDER BY e.is_primary DESC,r.updated_at_ms DESC,r.id DESC
+`
+
+type ListCatalogEpisodePlaybackResourcesRow struct {
+	ID            string
+	Kind          string
+	Title         string
+	Description   string
+	CoverUrl      string
+	DurationMs    int64
+	Status        string
+	Visibility    string
+	RightsStatus  string
+	LicenseCode   string
+	LicenseUrl    string
+	Attribution   string
+	SourcePageUrl string
+	Revision      int64
+	Provider      string
+	Delivery      string
+}
+
+func (q *Queries) ListCatalogEpisodePlaybackResources(ctx context.Context, episodeID string) ([]ListCatalogEpisodePlaybackResourcesRow, error) {
+	rows, err := q.db.QueryContext(ctx, listCatalogEpisodePlaybackResources, episodeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListCatalogEpisodePlaybackResourcesRow
+	for rows.Next() {
+		var i ListCatalogEpisodePlaybackResourcesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Kind,
+			&i.Title,
+			&i.Description,
+			&i.CoverUrl,
+			&i.DurationMs,
+			&i.Status,
+			&i.Visibility,
+			&i.RightsStatus,
+			&i.LicenseCode,
+			&i.LicenseUrl,
+			&i.Attribution,
+			&i.SourcePageUrl,
+			&i.Revision,
+			&i.Provider,
+			&i.Delivery,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listCatalogEpisodes = `-- name: ListCatalogEpisodes :many
 SELECT e.id, e.season_id, e.work_id, e.provider, e.external_id, e.episode_number, e.title, e.overview, e.duration_ms, e.air_date, e.still_url FROM catalog_episodes e WHERE e.work_id=? ORDER BY e.season_id,e.episode_number,e.id
 `
@@ -345,6 +418,79 @@ func (q *Queries) ListCatalogSyncJobs(ctx context.Context) ([]CatalogSyncJob, er
 			&i.ErrorMessage,
 			&i.StartedAtMs,
 			&i.FinishedAtMs,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listCatalogWorkPlaybackResources = `-- name: ListCatalogWorkPlaybackResources :many
+SELECT r.id,r.kind,r.title,r.description,r.cover_url,r.duration_ms,r.status,r.visibility,
+  r.rights_status,r.license_code,r.license_url,r.attribution,r.source_page_url,r.revision,
+  COALESCE(ps.provider,'') AS provider,COALESCE(ps.delivery,'') AS delivery
+FROM catalog_work_playback_resources w
+JOIN playback_resources r ON r.id=w.resource_id
+LEFT JOIN playback_sources ps ON ps.id=(
+  SELECT s2.id FROM playback_sources s2 WHERE s2.resource_id=r.id AND s2.status IN ('ready','degraded')
+  ORDER BY s2.priority,s2.id LIMIT 1
+)
+WHERE w.work_id=? AND r.kind='external' AND r.visibility='public' AND r.rights_status='verified' AND r.status IN ('ready','degraded')
+ORDER BY w.is_primary DESC,r.updated_at_ms DESC,r.id DESC
+`
+
+type ListCatalogWorkPlaybackResourcesRow struct {
+	ID            string
+	Kind          string
+	Title         string
+	Description   string
+	CoverUrl      string
+	DurationMs    int64
+	Status        string
+	Visibility    string
+	RightsStatus  string
+	LicenseCode   string
+	LicenseUrl    string
+	Attribution   string
+	SourcePageUrl string
+	Revision      int64
+	Provider      string
+	Delivery      string
+}
+
+func (q *Queries) ListCatalogWorkPlaybackResources(ctx context.Context, workID string) ([]ListCatalogWorkPlaybackResourcesRow, error) {
+	rows, err := q.db.QueryContext(ctx, listCatalogWorkPlaybackResources, workID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListCatalogWorkPlaybackResourcesRow
+	for rows.Next() {
+		var i ListCatalogWorkPlaybackResourcesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Kind,
+			&i.Title,
+			&i.Description,
+			&i.CoverUrl,
+			&i.DurationMs,
+			&i.Status,
+			&i.Visibility,
+			&i.RightsStatus,
+			&i.LicenseCode,
+			&i.LicenseUrl,
+			&i.Attribution,
+			&i.SourcePageUrl,
+			&i.Revision,
+			&i.Provider,
+			&i.Delivery,
 		); err != nil {
 			return nil, err
 		}

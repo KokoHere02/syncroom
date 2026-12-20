@@ -76,7 +76,7 @@ func catalogItem(r catalogdb.BrowseCatalogRow) CatalogItem {
 	return CatalogItem{
 		Video: Video{
 			Metadata: Metadata{Title: r.Title, Category: r.Category, Description: r.Description, Tags: r.Tags},
-			ID:       r.ID, VersionID: r.VersionID, Status: r.Status, DurationMS: r.DurationMs, Size: r.SizeBytes,
+			ID:       r.ID, VersionID: r.VersionID, PlaybackResourceID: r.PlaybackResourceID, Status: r.Status, DurationMS: r.DurationMs, Size: r.SizeBytes,
 			HasCover: r.CoverObjectKey != "", Publication: r.PublicationStatus, Blocked: r.PlaybackBlocked || r.VersionBlocked, Revision: r.Revision,
 		},
 		Provider: r.Provider, RightsSource: r.RightsSource, CreatedAtMS: r.CreatedAtMs,
@@ -129,6 +129,15 @@ func (s *Service) ReadMedia(ctx context.Context, v Viewer, id string, cover, rev
 		return "", ErrState
 	}
 	return s.store.ReadURL(ctx, r.ObjectKey)
+}
+
+// ReadPlaybackResource resolves the uploaded version bound to a playback resource.
+func (s *Service) ReadPlaybackResource(ctx context.Context, v Viewer, resourceID string, review bool) (string, error) {
+	var versionID string
+	if err := s.db.QueryRowContext(ctx, "SELECT id FROM media_versions WHERE playback_resource_id=?", resourceID).Scan(&versionID); err != nil {
+		return "", err
+	}
+	return s.ReadMedia(ctx, v, versionID, false, review)
 }
 
 type Command struct {
@@ -333,6 +342,23 @@ func (s *Service) Apply(ctx context.Context, v Viewer, id, action string, c Comm
 		if err := recordEvent(ctx, q, a, v.ID, action, target, c.Note); err != nil {
 			return err
 		}
+		switch action {
+		case "publish":
+			if err := setResourceStatus(ctx, tx, a.VersionID, "ready"); err != nil {
+				return err
+			}
+		case "takedown":
+			if err := setResourceStatus(ctx, tx, a.VersionID, "blocked"); err != nil {
+				return err
+			}
+		case "delete":
+			if _, err := tx.ExecContext(ctx, `UPDATE playback_resources r
+				JOIN media_versions v ON v.playback_resource_id=r.id
+				SET r.status='unavailable',r.revision=r.revision+1,r.updated_at_ms=?
+				WHERE v.asset_id=? AND r.status<>'unavailable'`, time.Now().UnixMilli(), id); err != nil {
+				return err
+			}
+		}
 		if moderate {
 			return recordAudit(ctx, tx, v.ID, v.Role, "content."+action, "media_asset", id, c.Note, "", "success",
 				map[string]any{"note": c.Note, "version_id": a.VersionID, "publication_status": status},
@@ -341,6 +367,14 @@ func (s *Service) Apply(ctx context.Context, v Viewer, id, action string, c Comm
 		}
 		return nil
 	})
+}
+
+func setResourceStatus(ctx context.Context, tx *sql.Tx, versionID, status string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE playback_resources r
+		JOIN media_versions v ON v.playback_resource_id=r.id
+		SET r.status=?,r.revision=r.revision+1,r.updated_at_ms=?
+		WHERE v.id=? AND r.status<>?`, status, time.Now().UnixMilli(), versionID, status)
+	return err
 }
 
 type Person struct {

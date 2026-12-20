@@ -104,6 +104,8 @@ type MediaAsset struct {
 type MediaVersion struct {
 	// 播放、上传和校验共用的文件版本 ID
 	ID string
+	// 对应可播放资源 ID
+	PlaybackResourceID string
 	// 所属视频条目
 	AssetID string
 	// 私有桶中区分大小写的正式文件键

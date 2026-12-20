@@ -78,7 +78,7 @@ func TestMySQLPrivateResumableVideo(t *testing.T) {
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	for _, name := range []string{"media_assets", "media_versions", "media_events", "media_user_grants", "operation_audit"} {
+	for _, name := range []string{"playback_resources", "playback_sources", "media_assets", "media_versions", "media_events", "media_user_grants", "operation_audit"} {
 		if _, err = db.Exec("CREATE TEMPORARY TABLE pattern_" + name + " LIKE " + name); err != nil {
 			t.Fatal(err)
 		}

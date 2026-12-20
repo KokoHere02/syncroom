@@ -52,7 +52,7 @@ func (q *Queries) ClearRoomGrants(ctx context.Context, assetID string) error {
 }
 
 const findGrantRoom = `-- name: FindGrantRoom :one
-SELECT r.id,r.name FROM rooms r JOIN media_versions v ON v.id=r.media_version_id JOIN media_assets a ON a.id=v.asset_id
+SELECT r.id,r.name FROM rooms r JOIN media_versions v ON v.playback_resource_id=r.playback_resource_id JOIN media_assets a ON a.id=v.asset_id
 WHERE r.id=? AND r.status='active' AND a.id=? AND a.owner_id=? AND a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL
 `
 
@@ -76,7 +76,7 @@ func (q *Queries) FindGrantRoom(ctx context.Context, arg FindGrantRoomParams) (F
 
 const grantRoom = `-- name: GrantRoom :execrows
 INSERT INTO media_room_grants(asset_id,room_id,granted_by_user_id,granted_at_ms)
-SELECT v.asset_id,r.id,?,? FROM rooms r JOIN media_versions v ON v.id=r.media_version_id
+SELECT v.asset_id,r.id,?,? FROM rooms r JOIN media_versions v ON v.playback_resource_id=r.playback_resource_id
 WHERE r.id=? AND v.asset_id=? AND r.status='active'
 `
 
@@ -144,25 +144,25 @@ func (q *Queries) RevokeRoom(ctx context.Context, arg RevokeRoomParams) (int64, 
 
 const roomPlaybackKey = `-- name: RoomPlaybackKey :one
 SELECT v.object_key FROM rooms r JOIN room_members m ON m.room_id=r.id AND m.user_id=? AND m.status='active'
-JOIN media_versions v ON v.id=? JOIN media_assets a ON a.id=v.asset_id
+JOIN media_versions v ON v.playback_resource_id=? JOIN media_assets a ON a.id=v.asset_id
 LEFT JOIN media_user_grants ug ON ug.asset_id=a.id AND ug.user_id=?
 LEFT JOIN media_room_grants rg ON rg.asset_id=a.id AND rg.room_id=r.id
-WHERE r.id=? AND (v.id=r.media_version_id OR ((r.status='ended' OR ?=1) AND EXISTS (SELECT 1 FROM room_media_history h WHERE h.room_id=r.id AND h.media_version_id=v.id)))
+WHERE r.id=? AND (v.playback_resource_id=r.playback_resource_id OR ((r.status='ended' OR ?=1) AND EXISTS (SELECT 1 FROM room_media_history h WHERE h.room_id=r.id AND h.playback_resource_id=v.playback_resource_id)))
 AND v.blocked=0 AND v.lifecycle IN ('active','history') AND v.status='ready' AND a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL AND a.playback_blocked=0
 AND ((a.publication_status='published' AND (v.lifecycle='active' OR v.was_public)) OR a.owner_id=? OR ug.user_id IS NOT NULL OR rg.room_id IS NOT NULL)
 `
 
 type RoomPlaybackKeyParams struct {
-	Viewer    string
-	VersionID string
-	RoomID    string
-	Personal  interface{}
+	Viewer     string
+	ResourceID string
+	RoomID     string
+	Personal   interface{}
 }
 
 func (q *Queries) RoomPlaybackKey(ctx context.Context, arg RoomPlaybackKeyParams) (string, error) {
 	row := q.db.QueryRowContext(ctx, roomPlaybackKey,
 		arg.Viewer,
-		arg.VersionID,
+		arg.ResourceID,
 		arg.Viewer,
 		arg.RoomID,
 		arg.Personal,

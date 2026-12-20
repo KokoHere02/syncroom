@@ -7,6 +7,7 @@ package catalogdb
 
 import (
 	"context"
+	"database/sql"
 )
 
 const createAsset = `-- name: CreateAsset :exec
@@ -36,25 +37,83 @@ func (q *Queries) CreateAsset(ctx context.Context, arg CreateAssetParams) error 
 	return err
 }
 
+const createUploadResource = `-- name: CreateUploadResource :exec
+INSERT INTO playback_resources(
+  id,kind,title,description,cover_url,duration_ms,status,visibility,rights_status,
+  license_code,license_url,attribution,source_page_url,revision,created_by_user_id,created_at_ms,updated_at_ms
+) VALUES (?, 'upload', ?, ?, '', 0, 'draft', 'unlisted', 'own', '', '', '', '', 1, ?, ?, ?)
+`
+
+type CreateUploadResourceParams struct {
+	ID              string
+	Title           string
+	Description     string
+	CreatedByUserID sql.NullString
+	CreatedAtMs     int64
+	UpdatedAtMs     int64
+}
+
+func (q *Queries) CreateUploadResource(ctx context.Context, arg CreateUploadResourceParams) error {
+	_, err := q.db.ExecContext(ctx, createUploadResource,
+		arg.ID,
+		arg.Title,
+		arg.Description,
+		arg.CreatedByUserID,
+		arg.CreatedAtMs,
+		arg.UpdatedAtMs,
+	)
+	return err
+}
+
+const createUploadSource = `-- name: CreateUploadSource :exec
+INSERT INTO playback_sources(
+  id,resource_id,provider,delivery,locator_type,locator,locator_hash,variant_label,
+  width,height,bitrate_kbps,duration_ms,status,priority,created_at_ms,updated_at_ms
+) VALUES (?, ?, 'cos', 'mp4', 'object_key', ?, ?, 'default', 0, 0, 0, 0, 'candidate', 100, ?, ?)
+`
+
+type CreateUploadSourceParams struct {
+	ID          string
+	ResourceID  string
+	Locator     string
+	LocatorHash string
+	CreatedAtMs int64
+	UpdatedAtMs int64
+}
+
+func (q *Queries) CreateUploadSource(ctx context.Context, arg CreateUploadSourceParams) error {
+	_, err := q.db.ExecContext(ctx, createUploadSource,
+		arg.ID,
+		arg.ResourceID,
+		arg.Locator,
+		arg.LocatorHash,
+		arg.CreatedAtMs,
+		arg.UpdatedAtMs,
+	)
+	return err
+}
+
 const createVersion = `-- name: CreateVersion :exec
-INSERT INTO media_versions (id, asset_id, object_key, status, upload_id, file_sha256, expected_size_bytes, updated_at_ms)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO media_versions (id, playback_resource_id, asset_id, object_key, status, upload_id, file_sha256, expected_size_bytes, updated_at_ms)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type CreateVersionParams struct {
-	ID                string
-	AssetID           string
-	ObjectKey         string
-	Status            string
-	UploadID          string
-	FileSha256        string
-	ExpectedSizeBytes int64
-	UpdatedAtMs       int64
+	ID                 string
+	PlaybackResourceID string
+	AssetID            string
+	ObjectKey          string
+	Status             string
+	UploadID           string
+	FileSha256         string
+	ExpectedSizeBytes  int64
+	UpdatedAtMs        int64
 }
 
 func (q *Queries) CreateVersion(ctx context.Context, arg CreateVersionParams) error {
 	_, err := q.db.ExecContext(ctx, createVersion,
 		arg.ID,
+		arg.PlaybackResourceID,
 		arg.AssetID,
 		arg.ObjectKey,
 		arg.Status,
@@ -91,6 +150,43 @@ func (q *Queries) EditAsset(ctx context.Context, arg EditAssetParams) error {
 	return err
 }
 
+const failUploadResource = `-- name: FailUploadResource :exec
+UPDATE playback_resources SET status='unavailable',revision=revision+1,updated_at_ms=?
+WHERE id=? AND kind='upload'
+`
+
+type FailUploadResourceParams struct {
+	UpdatedAtMs int64
+	ID          string
+}
+
+func (q *Queries) FailUploadResource(ctx context.Context, arg FailUploadResourceParams) error {
+	_, err := q.db.ExecContext(ctx, failUploadResource, arg.UpdatedAtMs, arg.ID)
+	return err
+}
+
+const failUploadSource = `-- name: FailUploadSource :exec
+UPDATE playback_sources SET status='unavailable',last_probe_at_ms=?,last_error_code=?,updated_at_ms=?
+WHERE resource_id=? AND provider='cos'
+`
+
+type FailUploadSourceParams struct {
+	LastProbeAtMs int64
+	LastErrorCode string
+	UpdatedAtMs   int64
+	ResourceID    string
+}
+
+func (q *Queries) FailUploadSource(ctx context.Context, arg FailUploadSourceParams) error {
+	_, err := q.db.ExecContext(ctx, failUploadSource,
+		arg.LastProbeAtMs,
+		arg.LastErrorCode,
+		arg.UpdatedAtMs,
+		arg.ResourceID,
+	)
+	return err
+}
+
 const fillDuration = `-- name: FillDuration :exec
 UPDATE media_versions SET duration_ms=? WHERE id=? AND duration_ms=0 AND status='ready'
 `
@@ -105,10 +201,42 @@ func (q *Queries) FillDuration(ctx context.Context, arg FillDurationParams) erro
 	return err
 }
 
+const fillResourceDuration = `-- name: FillResourceDuration :exec
+UPDATE playback_resources SET duration_ms=?,revision=revision+1,updated_at_ms=?
+WHERE id=? AND kind='upload' AND duration_ms=0
+`
+
+type FillResourceDurationParams struct {
+	DurationMs  int64
+	UpdatedAtMs int64
+	ID          string
+}
+
+func (q *Queries) FillResourceDuration(ctx context.Context, arg FillResourceDurationParams) error {
+	_, err := q.db.ExecContext(ctx, fillResourceDuration, arg.DurationMs, arg.UpdatedAtMs, arg.ID)
+	return err
+}
+
+const finishUploadResource = `-- name: FinishUploadResource :exec
+UPDATE playback_resources SET status='ready',duration_ms=?,revision=revision+1,updated_at_ms=?
+WHERE id=? AND kind='upload'
+`
+
+type FinishUploadResourceParams struct {
+	DurationMs  int64
+	UpdatedAtMs int64
+	ID          string
+}
+
+func (q *Queries) FinishUploadResource(ctx context.Context, arg FinishUploadResourceParams) error {
+	_, err := q.db.ExecContext(ctx, finishUploadResource, arg.DurationMs, arg.UpdatedAtMs, arg.ID)
+	return err
+}
+
 const listVideos = `-- name: ListVideos :many
 SELECT a.id, a.title, a.description, a.category, a.cover_object_key, a.tags, a.publication_status, a.playback_blocked, a.revision,
        (SELECT COUNT(*) FROM media_user_grants g WHERE g.asset_id = a.id) AS grant_count,
-       v.id AS version_id,
+       v.id AS version_id, v.playback_resource_id,
        v.status, v.size_bytes, v.expected_size_bytes, v.duration_ms, v.error_code, v.file_sha256
 FROM media_assets a JOIN media_versions v ON v.asset_id = a.id
 WHERE v.lifecycle='active' AND a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL AND a.owner_id = ? AND (? = 0 OR v.status = 'ready')
@@ -121,23 +249,24 @@ type ListVideosParams struct {
 }
 
 type ListVideosRow struct {
-	ID                string
-	Title             string
-	Description       string
-	Category          string
-	CoverObjectKey    string
-	Tags              string
-	PublicationStatus string
-	PlaybackBlocked   bool
-	Revision          int64
-	GrantCount        int64
-	VersionID         string
-	Status            string
-	SizeBytes         int64
-	ExpectedSizeBytes int64
-	DurationMs        int64
-	ErrorCode         string
-	FileSha256        string
+	ID                 string
+	Title              string
+	Description        string
+	Category           string
+	CoverObjectKey     string
+	Tags               string
+	PublicationStatus  string
+	PlaybackBlocked    bool
+	Revision           int64
+	GrantCount         int64
+	VersionID          string
+	PlaybackResourceID string
+	Status             string
+	SizeBytes          int64
+	ExpectedSizeBytes  int64
+	DurationMs         int64
+	ErrorCode          string
+	FileSha256         string
 }
 
 func (q *Queries) ListVideos(ctx context.Context, arg ListVideosParams) ([]ListVideosRow, error) {
@@ -161,6 +290,7 @@ func (q *Queries) ListVideos(ctx context.Context, arg ListVideosParams) ([]ListV
 			&i.Revision,
 			&i.GrantCount,
 			&i.VersionID,
+			&i.PlaybackResourceID,
 			&i.Status,
 			&i.SizeBytes,
 			&i.ExpectedSizeBytes,
@@ -182,13 +312,14 @@ func (q *Queries) ListVideos(ctx context.Context, arg ListVideosParams) ([]ListV
 }
 
 const missingDurations = `-- name: MissingDurations :many
-SELECT v.id,v.object_key FROM media_versions v JOIN media_assets a ON a.id=v.asset_id
+SELECT v.id,v.playback_resource_id,v.object_key FROM media_versions v JOIN media_assets a ON a.id=v.asset_id
 WHERE v.id>? AND v.status='ready' AND v.duration_ms=0 AND a.deleted_at_ms IS NULL ORDER BY v.id LIMIT 8
 `
 
 type MissingDurationsRow struct {
-	ID        string
-	ObjectKey string
+	ID                 string
+	PlaybackResourceID string
+	ObjectKey          string
 }
 
 func (q *Queries) MissingDurations(ctx context.Context, id string) ([]MissingDurationsRow, error) {
@@ -200,7 +331,7 @@ func (q *Queries) MissingDurations(ctx context.Context, id string) ([]MissingDur
 	var items []MissingDurationsRow
 	for rows.Next() {
 		var i MissingDurationsRow
-		if err := rows.Scan(&i.ID, &i.ObjectKey); err != nil {
+		if err := rows.Scan(&i.ID, &i.PlaybackResourceID, &i.ObjectKey); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -251,7 +382,7 @@ func (q *Queries) OwnedAsset(ctx context.Context, arg OwnedAssetParams) (MediaAs
 }
 
 const ownedVersion = `-- name: OwnedVersion :one
-SELECT v.id, v.asset_id, v.object_key, v.status, v.upload_id, v.file_sha256, v.expected_size_bytes, v.size_bytes, v.duration_ms, v.error_code, v.updated_at_ms, v.version_no, v.lifecycle, v.was_public, v.blocked, v.operation_id, v.operation_revision, v.review_note, v.created_at_ms, v.failed_at_ms, v.storage_state FROM media_versions v JOIN media_assets a ON a.id = v.asset_id WHERE (v.storage_state='allocated' OR v.status='failed') AND v.id = ? AND a.owner_id = ? AND peer_room_id IS NULL AND deleted_at_ms IS NULL
+SELECT v.id, v.playback_resource_id, v.asset_id, v.object_key, v.status, v.upload_id, v.file_sha256, v.expected_size_bytes, v.size_bytes, v.duration_ms, v.error_code, v.updated_at_ms, v.version_no, v.lifecycle, v.was_public, v.blocked, v.operation_id, v.operation_revision, v.review_note, v.created_at_ms, v.failed_at_ms, v.storage_state FROM media_versions v JOIN media_assets a ON a.id = v.asset_id WHERE (v.storage_state='allocated' OR v.status='failed') AND v.id = ? AND a.owner_id = ? AND peer_room_id IS NULL AND deleted_at_ms IS NULL
 `
 
 type OwnedVersionParams struct {
@@ -264,6 +395,7 @@ func (q *Queries) OwnedVersion(ctx context.Context, arg OwnedVersionParams) (Med
 	var i MediaVersion
 	err := row.Scan(
 		&i.ID,
+		&i.PlaybackResourceID,
 		&i.AssetID,
 		&i.ObjectKey,
 		&i.Status,
@@ -319,6 +451,30 @@ func (q *Queries) PendingChecks(ctx context.Context, updatedAtMs int64) ([]Pendi
 		return nil, err
 	}
 	return items, nil
+}
+
+const readyUploadSource = `-- name: ReadyUploadSource :exec
+UPDATE playback_sources SET status='ready',duration_ms=?,last_probe_at_ms=?,last_ok_at_ms=?,last_error_code='',updated_at_ms=?
+WHERE resource_id=? AND provider='cos'
+`
+
+type ReadyUploadSourceParams struct {
+	DurationMs    int64
+	LastProbeAtMs int64
+	LastOkAtMs    int64
+	UpdatedAtMs   int64
+	ResourceID    string
+}
+
+func (q *Queries) ReadyUploadSource(ctx context.Context, arg ReadyUploadSourceParams) error {
+	_, err := q.db.ExecContext(ctx, readyUploadSource,
+		arg.DurationMs,
+		arg.LastProbeAtMs,
+		arg.LastOkAtMs,
+		arg.UpdatedAtMs,
+		arg.ResourceID,
+	)
+	return err
 }
 
 const restartUpload = `-- name: RestartUpload :exec
@@ -432,6 +588,29 @@ func (q *Queries) SetReady(ctx context.Context, arg SetReadyParams) error {
 		arg.SizeBytes,
 		arg.UpdatedAtMs,
 		arg.ID,
+	)
+	return err
+}
+
+const syncUploadResource = `-- name: SyncUploadResource :exec
+UPDATE playback_resources r JOIN media_versions v ON v.playback_resource_id=r.id
+SET r.title=?,r.description=?,r.revision=r.revision+1,r.updated_at_ms=?
+WHERE v.asset_id=? AND v.lifecycle='active'
+`
+
+type SyncUploadResourceParams struct {
+	Title       string
+	Description string
+	UpdatedAtMs int64
+	AssetID     string
+}
+
+func (q *Queries) SyncUploadResource(ctx context.Context, arg SyncUploadResourceParams) error {
+	_, err := q.db.ExecContext(ctx, syncUploadResource,
+		arg.Title,
+		arg.Description,
+		arg.UpdatedAtMs,
+		arg.AssetID,
 	)
 	return err
 }
