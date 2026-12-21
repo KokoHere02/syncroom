@@ -685,7 +685,7 @@ func (s *Service) importCMSEpisode(ctx context.Context, in cmsEpisodeImport) (Re
 			cleanup()
 			return ResourceDetail{}, ctx.Err()
 		}
-		mediaURL, err := s.validateRemoteURL(candidate.rawURL, func(host string) bool {
+		locator, delivery, err := s.resolveCMSCandidate(ctx, candidate.rawURL, func(host string) bool {
 			return cmsSourceAllowsHost(in.source, host)
 		})
 		if err != nil {
@@ -698,7 +698,6 @@ func (s *Service) importCMSEpisode(ctx context.Context, in cmsEpisodeImport) (Re
 			}
 			continue
 		}
-		locator := mediaURL.String()
 		if len(locator) > 1024 {
 			if firstError == "" {
 				firstError = "播放地址过长"
@@ -716,7 +715,7 @@ func (s *Service) importCMSEpisode(ctx context.Context, in cmsEpisodeImport) (Re
 			variant = "default"
 		}
 		if err := s.q.CreateSource(ctx, playbackdb.CreateSourceParams{
-			ID: sourceID, ResourceID: resourceID, Provider: "maccms", Delivery: inferCMSDelivery(locator),
+			ID: sourceID, ResourceID: resourceID, Provider: "maccms", Delivery: delivery,
 			LocatorType: "url", Locator: locator, LocatorHash: hash, VariantLabel: variant,
 			Status: "candidate", Priority: candidate.priority, CreatedAtMs: s.nowMS(), UpdatedAtMs: s.nowMS(),
 		}); err != nil {

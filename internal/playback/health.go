@@ -181,6 +181,10 @@ func (s *Service) probeSource(ctx context.Context, resourceID, sourceID string) 
 			return s.hostAllowed(src.Provider, host)
 		})
 	}
+	segmentProbeTimedOut := errors.Is(probeErr, errHLSSegmentProbeTimeout)
+	if segmentProbeTimedOut {
+		probeErr = nil
+	}
 	mismatch := false
 	if probeErr == nil {
 		reference, refErr := s.referenceSourceDuration(ctx, resourceID, src.ID, resource)
@@ -196,7 +200,22 @@ func (s *Service) probeSource(ctx context.Context, resourceID, sourceID string) 
 		}
 	}
 	if probeErr == nil {
-		if src.Status == "blocked" {
+		if segmentProbeTimedOut {
+			if src.Status == "blocked" {
+				if err = s.q.UpdateBlockedSourceProbe(ctx, playbackdb.UpdateBlockedSourceProbeParams{
+					LastProbeAtMs: now, LastOkAtMs: src.LastOkAtMs, LastErrorCode: "PLAYBACK_PROBE_TIMEOUT", UpdatedAtMs: now, ID: src.ID,
+				}); err != nil {
+					return SourceInfo{}, err
+				}
+			} else if err = s.q.UpdateSourceHealth(ctx, playbackdb.UpdateSourceHealthParams{
+				Status: "degraded", DurationMs: facts.DurationMS, Width: facts.Width, Height: facts.Height,
+				BitrateKbps: facts.BitrateKbps, LastProbeAtMs: now, LastOkAtMs: src.LastOkAtMs,
+				LastErrorCode: "PLAYBACK_PROBE_TIMEOUT", ConsecutiveFailures: 0, UnavailableAtMs: 0,
+				UpdatedAtMs: now, ID: src.ID,
+			}); err != nil {
+				return SourceInfo{}, err
+			}
+		} else if src.Status == "blocked" {
 			if err = s.q.UpdateBlockedSourceProbe(ctx, playbackdb.UpdateBlockedSourceProbeParams{
 				LastProbeAtMs: now, LastOkAtMs: now, LastErrorCode: "", UpdatedAtMs: now, ID: src.ID,
 			}); err != nil {

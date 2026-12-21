@@ -47,24 +47,26 @@ var (
 
 // Service owns playback resources, provider sources and probe state.
 type Service struct {
-	db                  *sql.DB
-	q                   *playbackdb.Queries
-	client              *http.Client
-	durationProbe       durationProbe
-	probePath           string
-	allowInsecure       bool
-	now                 func() time.Time
-	healthInterval      time.Duration
-	healthCooldown      time.Duration
-	healthBatch         int
-	cmsHostsMu          sync.RWMutex
-	cmsHosts            []string
-	legacyCMSBaseURL    *url.URL
-	legacyCMSLabel      string
-	legacyCMSMediaHosts []string
-	cmsCacheMu          sync.Mutex
-	cmsCache            map[string]cmsCacheEntry
-	cmsDynamicLocks     sync.Map
+	db                   *sql.DB
+	q                    *playbackdb.Queries
+	client               *http.Client
+	durationProbe        durationProbe
+	probePath            string
+	allowInsecure        bool
+	now                  func() time.Time
+	healthInterval       time.Duration
+	healthCooldown       time.Duration
+	healthBatch          int
+	segmentProbeTimeout  time.Duration
+	cmsPlayerPageTimeout time.Duration
+	cmsHostsMu           sync.RWMutex
+	cmsHosts             []string
+	legacyCMSBaseURL     *url.URL
+	legacyCMSLabel       string
+	legacyCMSMediaHosts  []string
+	cmsCacheMu           sync.Mutex
+	cmsCache             map[string]cmsCacheEntry
+	cmsDynamicLocks      sync.Map
 }
 
 // New creates the playback service using environment configuration for ffprobe.
@@ -79,6 +81,7 @@ func New(db *sql.DB) *Service {
 	s := &Service{
 		db: db, q: playbackdb.New(db), probePath: probePath, now: time.Now,
 		healthInterval: 30 * time.Minute, healthCooldown: 10 * time.Minute, healthBatch: 20,
+		segmentProbeTimeout: defaultHLSSegmentProbeTimeout, cmsPlayerPageTimeout: defaultCMSPlayerPageTimeout,
 	}
 	s.client = newSafeHTTPClient(false)
 	s.durationProbe = s.ffprobeDuration
@@ -664,18 +667,25 @@ func (s *Service) recomputeResourceProbe(ctx context.Context, resourceID string)
 		return err
 	}
 	status := "draft"
-	var duration int64
+	var readyDuration, degradedDuration int64
 	ready, degraded := 0, 0
 	for _, src := range sources {
 		switch src.Status {
 		case "ready":
 			ready++
+			if src.DurationMs > readyDuration {
+				readyDuration = src.DurationMs
+			}
 		case "degraded":
 			degraded++
+			if src.DurationMs > degradedDuration {
+				degradedDuration = src.DurationMs
+			}
 		}
-		if src.DurationMs > duration && src.Status == "ready" {
-			duration = src.DurationMs
-		}
+	}
+	duration := readyDuration
+	if duration == 0 {
+		duration = degradedDuration
 	}
 	switch {
 	case ready > 0:

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"syncroom/internal/playback/playbackdb"
@@ -72,6 +73,59 @@ func TestCleanCMSHTMLAndCover(t *testing.T) {
 	}
 	if got := truncateRunes("同幕测试", 2); got != "同幕" {
 		t.Fatalf("truncateRunes = %q", got)
+	}
+}
+
+func TestResolveCMSCandidateExtractsAllowedPlayerHLS(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		switch r.URL.Path {
+		case "/play/allowed":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><script>
+				const ad = "https://evil.example/ad.m3u8";
+				const vid = '` + "http://" + r.Host + `/play/allowed/index.m3u8';
+			</script></html>`))
+		case "/play/disallowed":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><script>const vid = 'https://evil.example/play/index.m3u8';</script></html>`))
+		case "/play/unrelated":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><script>const ad = 'https://evil.example/ad.m3u8';</script></html>`))
+		case "/manifest":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:4.0,\nseg.ts\n#EXT-X-ENDLIST\n"))
+		case "/direct.mp4":
+			w.Header().Set("Content-Type", "video/mp4")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	service := testService(server)
+	policy := func(host string) bool { return host == "127.0.0.1" || host == "localhost" }
+	ctx := context.Background()
+
+	locator, delivery, err := service.resolveCMSCandidate(ctx, server.URL+"/play/allowed", policy)
+	if err != nil || locator != server.URL+"/play/allowed/index.m3u8" || delivery != "hls" {
+		t.Fatalf("resolved allowed page = %q %q %v", locator, delivery, err)
+	}
+	if _, _, err := service.resolveCMSCandidate(ctx, server.URL+"/play/disallowed", policy); !hasCode(err, "PLAYBACK_HOST_NOT_ALLOWED") {
+		t.Fatalf("disallowed vid host error = %v", err)
+	}
+	locator, delivery, err = service.resolveCMSCandidate(ctx, server.URL+"/play/unrelated", policy)
+	if err != nil || locator != server.URL+"/play/unrelated" || delivery != "mp4" {
+		t.Fatalf("unrelated page = %q %q %v", locator, delivery, err)
+	}
+	locator, delivery, err = service.resolveCMSCandidate(ctx, server.URL+"/manifest", policy)
+	if err != nil || locator != server.URL+"/manifest" || delivery != "hls" {
+		t.Fatalf("extensionless manifest = %q %q %v", locator, delivery, err)
+	}
+	before := hits.Load()
+	locator, delivery, err = service.resolveCMSCandidate(ctx, server.URL+"/direct.mp4", policy)
+	if err != nil || locator != server.URL+"/direct.mp4" || delivery != "mp4" || hits.Load() != before {
+		t.Fatalf("direct mp4 = %q %q %v hits=%d", locator, delivery, err, hits.Load()-before)
 	}
 }
 

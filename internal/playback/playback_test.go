@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestProviderHostAllowlist(t *testing.T) {
@@ -264,6 +265,43 @@ func TestProbeHLSRejectsVariantOutsideProviderHosts(t *testing.T) {
 	policy := func(host string) bool { return host == "127.0.0.1" }
 	if _, err := s.probeHLS(context.Background(), server.URL+"/master.m3u8", policy); !hasCode(err, "PLAYBACK_HOST_NOT_ALLOWED") {
 		t.Fatalf("expected variant host rejection, got %v", err)
+	}
+}
+
+func TestProbeHLSToleratesSlowSegmentAsSoftTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/index.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nslow.ts\n#EXT-X-ENDLIST\n"))
+		case "/slow.ts":
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	service := testService(server)
+	service.segmentProbeTimeout = 50 * time.Millisecond
+	facts, err := service.probeHLS(context.Background(), server.URL+"/index.m3u8", nil)
+	if !errors.Is(err, errHLSSegmentProbeTimeout) || facts.DurationMS != 4000 {
+		t.Fatalf("slow segment probe = facts %+v, err %v", facts, err)
+	}
+}
+
+func TestProbeHLSRejectsHTMLSegment(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/index.m3u8" {
+			_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:4.0,\nseg.ts\n#EXT-X-ENDLIST\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html>ad</html>"))
+	}))
+	defer server.Close()
+	service := testService(server)
+	if _, err := service.probeHLS(context.Background(), server.URL+"/index.m3u8", nil); !hasCode(err, "PLAYBACK_CONTENT_TYPE") || errors.Is(err, errHLSSegmentProbeTimeout) {
+		t.Fatalf("HTML segment error = %v", err)
 	}
 }
 

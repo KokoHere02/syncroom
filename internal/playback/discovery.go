@@ -1238,12 +1238,11 @@ func (s *Service) attachDynamicCandidateSources(ctx context.Context, source play
 		if err := ctx.Err(); err != nil {
 			return usable, failures, err
 		}
-		mediaURL, err := s.validateRemoteURL(candidate.rawURL, verifyHost)
+		locator, delivery, err := s.resolveCMSCandidate(ctx, candidate.rawURL, verifyHost)
 		if err != nil {
 			addFailure(candidate.lineName, faultMessage(err, err.Error()))
 			continue
 		}
-		locator := mediaURL.String()
 		if len(locator) > 1024 {
 			addFailure(candidate.lineName, "播放地址过长")
 			continue
@@ -1276,7 +1275,7 @@ func (s *Service) attachDynamicCandidateSources(ctx context.Context, source play
 			}
 			if err := s.q.CreateSource(ctx, playbackdb.CreateSourceParams{
 				ID: sourceID, ResourceID: resourceID, Provider: "maccms",
-				Delivery: inferCMSDelivery(locator), LocatorType: "url", Locator: locator,
+				Delivery: delivery, LocatorType: "url", Locator: locator,
 				LocatorHash: locatorHash, VariantLabel: variant, Status: "candidate",
 				Priority: candidate.priority, CreatedAtMs: s.nowMS(), UpdatedAtMs: s.nowMS(),
 			}); err != nil {

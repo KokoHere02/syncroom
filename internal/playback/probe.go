@@ -21,9 +21,12 @@ import (
 )
 
 const (
-	maxPlaylistBytes  = 2 << 20
-	playbackUserAgent = "SyncRoom/1.0"
+	maxPlaylistBytes              = 2 << 20
+	playbackUserAgent             = "SyncRoom/1.0"
+	defaultHLSSegmentProbeTimeout = 4 * time.Second
 )
+
+var errHLSSegmentProbeTimeout = errors.New("HLS segment probe timed out")
 
 type mediaFacts struct {
 	DurationMS  int64
@@ -277,10 +280,15 @@ func (s *Service) probeHLS(ctx context.Context, rawURL string, checkHost func(st
 		if _, err := s.validateRemoteURL(firstSegment.String(), checkHost); err != nil {
 			return mediaFacts{}, err
 		}
-		if err := s.probeSegment(ctx, firstSegment.String(), checkHost); err != nil {
+		segmentTimedOut, err := s.probeSegment(ctx, firstSegment.String(), checkHost)
+		if err != nil {
 			return mediaFacts{}, err
 		}
 		facts.DurationMS = mediaDuration
+		if segmentTimedOut {
+			slog.Warn("playback HLS segment probe timed out", "host", firstSegment.Hostname())
+			return facts, errHLSSegmentProbeTimeout
+		}
 		return facts, nil
 	}
 	return mediaFacts{}, sourceFault("PLAYBACK_HLS_INVALID", "HLS 主清单嵌套层级过多", 422)
@@ -424,28 +432,45 @@ func parseHLSMediaPlaylist(base *url.URL, text string) (*url.URL, int64, error) 
 	return firstSegment, int64(math.Round(total * 1000)), nil
 }
 
-func (s *Service) probeSegment(ctx context.Context, rawURL string, checkHost func(string) bool) error {
+func (s *Service) probeSegment(ctx context.Context, rawURL string, checkHost func(string) bool) (bool, error) {
 	u, err := s.validateRemoteURL(rawURL, checkHost)
 	if err != nil {
-		return err
+		return false, err
 	}
 	ctx = withHostPolicy(ctx, checkHost)
-	req, err := newPlaybackRequest(ctx, http.MethodGet, u.String())
+	timeout := s.segmentProbeTimeout
+	if timeout <= 0 {
+		timeout = defaultHLSSegmentProbeTimeout
+	}
+	segmentCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := newPlaybackRequest(segmentCtx, http.MethodGet, u.String())
 	if err != nil {
-		return err
+		return false, err
 	}
 	req.Header.Set("Range", "bytes=0-1023")
 	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := s.client.Do(req)
 	if err != nil {
 		host := u.Hostname()
-		return probeClientError(ctx, err, "读取 HLS 分片超时（"+host+"）", "无法读取 HLS 分片（"+host+"）")
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		var networkErr net.Error
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkErr) && networkErr.Timeout()) {
+			return true, nil
+		}
+		return false, probeClientError(ctx, err, "读取 HLS 分片超时（"+host+"）", "无法读取 HLS 分片（"+host+"）")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return sourceFault("PLAYBACK_PROBE_FAILED", "HLS 分片无法访问（HTTP "+strconv.Itoa(resp.StatusCode)+"）", 502)
+		return false, sourceFault("PLAYBACK_PROBE_FAILED", "HLS 分片无法访问（HTTP "+strconv.Itoa(resp.StatusCode)+"）", 502)
 	}
-	return nil
+	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(contentType, "text/html") || strings.Contains(contentType, "application/json") {
+		return false, sourceFault("PLAYBACK_CONTENT_TYPE", "HLS 分片不是受支持的媒体", 422)
+	}
+	return false, nil
 }
 
 func probeClientError(ctx context.Context, err error, timeoutMessage, fallbackMessage string) error {
