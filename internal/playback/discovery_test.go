@@ -64,7 +64,7 @@ func TestScoreAndClassifyWorkMatches(t *testing.T) {
 		ID: "104", Name: "死神 千年血战篇", En: "Bleach: Thousand-Year Blood War", Year: "2022",
 	}
 	spinOffStatus, spinOffMatch, _ := classifyWorkMatches(rankedWorkMatches([]macCMSVideo{spinOff}, bleach))
-	if spinOffStatus != workPlaybackAmbiguous || spinOffMatch != nil {
+	if spinOffStatus != workPlaybackUnmatched || spinOffMatch != nil {
 		t.Fatalf("different-year spin-off match = %s %+v", spinOffStatus, spinOffMatch)
 	}
 	if _, err := ensureWorkVideoMatches(work, unrelated); !hasCode(err, "PLAYBACK_CMS_MISMATCH") {
@@ -88,6 +88,82 @@ func TestScoreAndClassifyWorkMatches(t *testing.T) {
 	unmatchedStatus, unmatched, empty := classifyWorkMatches(nil)
 	if unmatchedStatus != workPlaybackUnmatched || unmatched != nil || len(empty) != 0 {
 		t.Fatalf("unmatched = %s %+v %+v", unmatchedStatus, unmatched, empty)
+	}
+}
+
+func TestMatchWorkDistinguishesMovieSeriesAndSeasonEditions(t *testing.T) {
+	doraemon := catalogWorkLookup{
+		ID: "doraemon", Type: "anime", Title: "哆啦A梦", OriginalTitle: "ドラえもん",
+		Overview: "水田山葵版电视动画，简称水田版动画。", ReleaseYear: 2008,
+	}
+	series := macCMSVideo{
+		ID: "1", Name: "哆啦A梦第一季中文版", TypeName: "日本动漫", Year: "2005",
+		Remarks: "第142集已完结", PlayFrom: "线路",
+		PlayURL: "第1集$https://cdn.example/1.m3u8#第142集$https://cdn.example/142.m3u8",
+	}
+	movie := macCMSVideo{
+		ID: "2", Name: "哆啦A梦：大雄与绿巨人传", Sub: "哆啦A梦 第27部剧场版 / 映画ドラえもん",
+		TypeName: "动画片", Year: "2008", Remarks: "正片", PlayFrom: "线路",
+		PlayURL: "正片$https://cdn.example/movie.m3u8",
+	}
+	// Some CMS indexes put theatrical films under the anime category.
+	mislabeledMovie := macCMSVideo{
+		ID: "3", Name: "哆啦A梦：大雄与绿巨人传", TypeName: "日韩动漫", Year: "2008",
+		Remarks: "HD国语", PlayFrom: "线路", PlayURL: "HD国语$https://cdn.example/movie-hd.m3u8",
+	}
+	multiVersionMovie := macCMSVideo{
+		ID: "4", Name: "哆啦A梦：大雄的宇宙开拓史", TypeName: "日韩动漫", Year: "1981",
+		Remarks: "HD中字|国语", PlayFrom: "线路",
+		PlayURL: "HD中字$https://cdn.example/movie-cn.m3u8#HD国语$https://cdn.example/movie-dub.m3u8",
+	}
+	if kind := cmsVideoContentKind(series); kind != cmsContentSeries {
+		t.Fatalf("series kind = %v", kind)
+	}
+	if kind := cmsVideoContentKind(movie); kind != cmsContentMovie {
+		t.Fatalf("movie kind = %v", kind)
+	}
+	if kind := cmsVideoContentKind(mislabeledMovie); kind != cmsContentMovie {
+		t.Fatalf("mislabeled movie kind = %v", kind)
+	}
+	if kind := cmsVideoContentKind(multiVersionMovie); kind != cmsContentMovie {
+		t.Fatalf("multi-version movie kind = %v", kind)
+	}
+	if kind := catalogWorkContentKind(doraemon); kind != cmsContentSeries {
+		t.Fatalf("work kind = %v", kind)
+	}
+	ranked := rankedWorkMatches([]macCMSVideo{movie, mislabeledMovie, series}, doraemon)
+	if len(ranked) != 1 || ranked[0].VodID != "1" || ranked[0].Title != "哆啦A梦第一季中文版" {
+		t.Fatalf("ranked matches = %+v", ranked)
+	}
+	if ranked[0].Score < workMatchStrongScore {
+		t.Fatalf("season edition score = %.4f", ranked[0].Score)
+	}
+	status, matched, _ := classifyWorkMatches(ranked)
+	if status != workPlaybackMatched || matched == nil || matched.VodID != "1" {
+		t.Fatalf("classified = %s %+v", status, matched)
+	}
+	if _, err := ensureWorkVideoMatches(doraemon, movie); !hasCode(err, "PLAYBACK_CMS_MISMATCH") {
+		t.Fatalf("movie confirmation error = %v", err)
+	}
+	if _, err := ensureWorkVideoMatches(doraemon, mislabeledMovie); !hasCode(err, "PLAYBACK_CMS_MISMATCH") {
+		t.Fatalf("mislabeled movie confirmation error = %v", err)
+	}
+
+	older := doraemon
+	older.ReleaseYear = 1979
+	if matches := rankedWorkMatches([]macCMSVideo{series, multiVersionMovie}, older); len(matches) != 0 {
+		t.Fatalf("far-year series should not match: %+v", matches)
+	}
+
+	movieWork := catalogWorkLookup{
+		ID: "doraemon-movie", Type: "movie", Title: "哆啦A梦：大雄与绿巨人传",
+		OriginalTitle: "映画ドラえもん のび太と緑の巨人伝", ReleaseYear: 2008,
+	}
+	if matches := rankedWorkMatches([]macCMSVideo{series}, movieWork); len(matches) != 0 {
+		t.Fatalf("series should not match movie work: %+v", matches)
+	}
+	if match, err := ensureWorkVideoMatches(movieWork, movie); err != nil || match.VodID != "2" {
+		t.Fatalf("movie work match = %+v, err=%v", match, err)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,6 +40,7 @@ const (
 type WorkPlaybackMatch struct {
 	VodID    string  `json:"vod_id"`
 	Title    string  `json:"title"`
+	TypeName string  `json:"type_name,omitempty"`
 	Year     string  `json:"year,omitempty"`
 	CoverURL string  `json:"cover_url,omitempty"`
 	Remarks  string  `json:"remarks,omitempty"`
@@ -94,12 +96,30 @@ type cmsCacheEntry struct {
 
 type catalogWorkLookup struct {
 	ID            string
+	Type          string
 	Title         string
 	OriginalTitle string
+	Overview      string
 	Aliases       string
 	ReleaseYear   int
 	EpisodeCount  int
 }
+
+type cmsContentKind uint8
+
+const (
+	cmsContentUnknown cmsContentKind = iota
+	cmsContentMovie
+	cmsContentSeries
+)
+
+var (
+	seasonChinesePattern     = regexp.MustCompile(`第\s*([0-9]{1,2}|[一二三四五六七八九十百两]{1,4})\s*季`)
+	seasonEnglishPattern     = regexp.MustCompile(`(?i)season\s*0*([0-9]{1,2})|(?:^|[^a-z])s0*([0-9]{1,2})(?:[^a-z]|$)`)
+	normalizedSeasonPattern  = regexp.MustCompile(`第[0-9一二三四五六七八九十百两]+季|season[0-9]{1,2}`)
+	normalizedEditionPattern = regexp.MustCompile(`(?:中文版|国语版|普通话版|日语版|原声版|粤语版|中文字幕版|中字版|中英双字|双语字幕|高清版|超清版|蓝光版|完整版|全集|已完结|hd|bd|1080p|720p|4k)+$`)
+	cmsEpisodeRemarksPattern = regexp.MustCompile(`(?:全|更新至|更新到|更至|连载至)?\s*第?\s*[0-9]{1,4}\s*集(?:全|完结|已完结)?|(?i)\bep\s*[0-9]{1,4}\b`)
+)
 
 func (s *Service) currentTime() time.Time {
 	if s.now == nil {
@@ -177,9 +197,9 @@ func (s *Service) loadCatalogWork(ctx context.Context, workID string) (catalogWo
 	var work catalogWorkLookup
 	var releaseYear sql.NullInt64
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id,title,original_title,alias_names,release_year,episode_count
+		SELECT id,work_type,title,original_title,overview,alias_names,release_year,episode_count
 		FROM catalog_works WHERE id=?`, workID,
-	).Scan(&work.ID, &work.Title, &work.OriginalTitle, &work.Aliases, &releaseYear, &work.EpisodeCount)
+	).Scan(&work.ID, &work.Type, &work.Title, &work.OriginalTitle, &work.Overview, &work.Aliases, &releaseYear, &work.EpisodeCount)
 	if errors.Is(err, sql.ErrNoRows) {
 		return catalogWorkLookup{}, errNotFound
 	}
@@ -321,6 +341,245 @@ func titleSimilarity(left, right string) float64 {
 	return math.Max(lcsRatio, bigramDice(leftRunes, rightRunes))
 }
 
+func canonicalTitleVariant(normalized string) string {
+	if normalized == "" {
+		return ""
+	}
+	variant := normalizedSeasonPattern.ReplaceAllString(normalized, "")
+	for {
+		next := normalizedEditionPattern.ReplaceAllString(variant, "")
+		if next == variant {
+			break
+		}
+		variant = next
+	}
+	return variant
+}
+
+func parseSeasonToken(token string) int {
+	if value, err := strconv.Atoi(token); err == nil && value > 0 {
+		return value
+	}
+	digits := map[rune]int{
+		'一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5,
+		'六': 6, '七': 7, '八': 8, '九': 9, '十': 10, '百': 100,
+	}
+	total, current := 0, 0
+	for _, r := range token {
+		value, ok := digits[r]
+		if !ok {
+			return 0
+		}
+		switch r {
+		case '百':
+			if current == 0 {
+				current = 1
+			}
+			total += current * value
+			current = 0
+		case '十':
+			if current == 0 {
+				current = 1
+			}
+			total += current * value
+			current = 0
+		default:
+			current = value
+		}
+	}
+	return total + current
+}
+
+func titleSeasonNumber(raw string) int {
+	text := strings.ToLower(strings.TrimSpace(raw))
+	if match := seasonChinesePattern.FindStringSubmatch(text); len(match) > 1 {
+		return parseSeasonToken(match[1])
+	}
+	if match := seasonEnglishPattern.FindStringSubmatch(text); len(match) > 1 {
+		token := match[1]
+		if token == "" && len(match) > 2 {
+			token = match[2]
+		}
+		if value, err := strconv.Atoi(token); err == nil && value > 0 {
+			return value
+		}
+	}
+	return 0
+}
+
+func workSeasonNumber(work catalogWorkLookup) int {
+	for _, raw := range append([]string{work.Title, work.OriginalTitle}, splitWorkAliases(work.Aliases)...) {
+		if season := titleSeasonNumber(raw); season > 0 {
+			return season
+		}
+	}
+	return 0
+}
+
+func cmsVideoSeasonNumber(video macCMSVideo) int {
+	for _, raw := range []string{video.Name.String(), video.En.String(), video.Sub.String()} {
+		if season := titleSeasonNumber(raw); season > 0 {
+			return season
+		}
+	}
+	return 0
+}
+
+func cmsTypeContentKind(raw string) cmsContentKind {
+	name := strings.ToLower(strings.Join(strings.Fields(raw), ""))
+	if name == "" {
+		return cmsContentUnknown
+	}
+	if strings.Contains(name, "动漫") || strings.Contains(name, "番剧") || strings.Contains(name, "综艺") ||
+		(strings.Contains(name, "剧") && !strings.Contains(name, "片")) {
+		return cmsContentSeries
+	}
+	if strings.Contains(name, "电影") || strings.HasSuffix(name, "片") || strings.Contains(name, "纪录") {
+		return cmsContentMovie
+	}
+	return cmsContentUnknown
+}
+
+func cmsTypeLooksLikeAnime(raw string) bool {
+	name := strings.ToLower(strings.Join(strings.Fields(raw), ""))
+	return strings.Contains(name, "动漫") || strings.Contains(name, "番剧") || strings.Contains(name, "动画")
+}
+
+func cmsRemarksLookLikeMovie(raw string) bool {
+	text := strings.ToLower(strings.TrimSpace(raw))
+	if text == "" || cmsEpisodeRemarksPattern.MatchString(text) {
+		return false
+	}
+	for _, marker := range []string{
+		"正片", "hd", "bd", "1080", "720", "高清", "超清", "蓝光",
+		"国语", "粤语", "日语", "普通话", "原声", "中字", "双字", "抢先", "tc", "ts",
+	} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func cmsEpisodeLooksLikeMovieVersion(name string) bool {
+	text := strings.ToLower(strings.TrimSpace(name))
+	if text == "" || cmsEpisodeRemarksPattern.MatchString(text) {
+		return false
+	}
+	return cmsRemarksLookLikeMovie(text)
+}
+
+func cmsAllEpisodesLookLikeMovieVersions(lines []macCMSLine) bool {
+	count := 0
+	for _, line := range lines {
+		for _, episode := range line.Episodes {
+			if !cmsEpisodeLooksLikeMovieVersion(episode.Name) {
+				return false
+			}
+			count++
+		}
+	}
+	return count > 0
+}
+
+func cmsVideoContentKind(video macCMSVideo) cmsContentKind {
+	rawType := video.TypeName.String()
+	typeKind := cmsTypeContentKind(rawType)
+	if typeKind == cmsContentMovie {
+		return cmsContentMovie
+	}
+	for _, raw := range []string{video.Name.String(), video.En.String(), video.Sub.String()} {
+		normalized := normalizeTitle(raw)
+		if normalized == "" {
+			continue
+		}
+		for _, marker := range []string{"电视剧", "连续剧", "电视版", "剧集版", "动画剧集"} {
+			if strings.Contains(normalized, marker) {
+				return cmsContentSeries
+			}
+		}
+		if titleSeasonNumber(raw) > 0 {
+			return cmsContentSeries
+		}
+		for _, marker := range []string{"剧场版", "电影版", "大电影", "映画", "themovie", "movie", "film", "gekijouban"} {
+			if strings.Contains(normalized, marker) {
+				return cmsContentMovie
+			}
+		}
+	}
+	if typeKind == cmsContentSeries && !cmsTypeLooksLikeAnime(rawType) {
+		return cmsContentSeries
+	}
+	if cmsEpisodeRemarksPattern.MatchString(video.Remarks.String()) {
+		return cmsContentSeries
+	}
+	lines := parseMacCMSLines(video)
+	maxEpisodes := 0
+	for _, line := range lines {
+		if len(line.Episodes) > maxEpisodes {
+			maxEpisodes = len(line.Episodes)
+		}
+	}
+	if cmsAllEpisodesLookLikeMovieVersions(lines) && cmsRemarksLookLikeMovie(video.Remarks.String()) {
+		return cmsContentMovie
+	}
+	if maxEpisodes > 1 {
+		return cmsContentSeries
+	}
+	if typeKind == cmsContentSeries {
+		if cmsRemarksLookLikeMovie(video.Remarks.String()) {
+			return cmsContentMovie
+		}
+		return cmsContentSeries
+	}
+	if cmsRemarksLookLikeMovie(video.Remarks.String()) &&
+		strings.ContainsAny(video.Name.String(), ":：") {
+		return cmsContentMovie
+	}
+	return cmsContentUnknown
+}
+
+func catalogWorkContentKind(work catalogWorkLookup) cmsContentKind {
+	switch strings.ToLower(strings.TrimSpace(work.Type)) {
+	case "movie":
+		return cmsContentMovie
+	case "tv":
+		return cmsContentSeries
+	}
+	titles := append([]string{work.Title, work.OriginalTitle}, splitWorkAliases(work.Aliases)...)
+	for _, raw := range titles {
+		normalized := normalizeTitle(raw)
+		for _, marker := range []string{"剧场版", "电影版", "大电影", "映画", "themovie", "movie", "film", "gekijouban"} {
+			if normalized != "" && strings.Contains(normalized, marker) {
+				return cmsContentMovie
+			}
+		}
+	}
+	for _, raw := range titles {
+		if titleSeasonNumber(raw) > 0 {
+			return cmsContentSeries
+		}
+	}
+	if work.EpisodeCount > 1 {
+		return cmsContentSeries
+	}
+	if work.EpisodeCount == 1 {
+		return cmsContentMovie
+	}
+	overview := normalizeTitle(work.Overview)
+	for _, marker := range []string{"电视动画", "电视版", "tv动画", "动画剧集", "连续剧", "每集", "连载", "番剧"} {
+		if strings.Contains(overview, marker) {
+			return cmsContentSeries
+		}
+	}
+	for _, marker := range []string{"剧场版", "电影版", "大电影", "映画", "themovie", "movie", "gekijouban"} {
+		if strings.Contains(overview, marker) {
+			return cmsContentMovie
+		}
+	}
+	return cmsContentUnknown
+}
+
 func leadingYear(raw string) int {
 	digits := make([]rune, 0, 4)
 	for _, r := range raw {
@@ -348,11 +607,16 @@ func cmsVideoNames(video macCMSVideo) []string {
 		if normalized == "" {
 			return
 		}
-		if _, ok := seen[normalized]; ok {
-			return
+		for _, candidate := range []string{normalized, canonicalTitleVariant(normalized)} {
+			if candidate == "" {
+				continue
+			}
+			if _, ok := seen[candidate]; ok {
+				continue
+			}
+			seen[candidate] = struct{}{}
+			names = append(names, candidate)
 		}
-		seen[normalized] = struct{}{}
-		names = append(names, normalized)
 	}
 	add(video.Name.String())
 	add(video.En.String())
@@ -370,11 +634,16 @@ func catalogWorkNames(work catalogWorkLookup) []string {
 		if normalized == "" {
 			return
 		}
-		if _, ok := seen[normalized]; ok {
-			return
+		for _, candidate := range []string{normalized, canonicalTitleVariant(normalized)} {
+			if candidate == "" {
+				continue
+			}
+			if _, ok := seen[candidate]; ok {
+				continue
+			}
+			seen[candidate] = struct{}{}
+			names = append(names, candidate)
 		}
-		seen[normalized] = struct{}{}
-		names = append(names, normalized)
 	}
 	add(work.Title)
 	add(work.OriginalTitle)
@@ -397,15 +666,28 @@ func scoreCMSVideo(video macCMSVideo, work catalogWorkLookup, workNames []string
 	if score == 0 {
 		return 0
 	}
+	workKind := catalogWorkContentKind(work)
+	videoKind := cmsVideoContentKind(video)
+	if workKind != cmsContentUnknown && videoKind != cmsContentUnknown && workKind != videoKind {
+		return 0
+	}
+	if workSeason := workSeasonNumber(work); workSeason > 0 {
+		if videoSeason := cmsVideoSeasonNumber(video); videoSeason > 0 && videoSeason != workSeason {
+			return 0
+		}
+	}
 	videoYear := leadingYear(video.Year.String())
 	if work.ReleaseYear > 0 && videoYear > 0 {
+		yearDiff := absInt(work.ReleaseYear - videoYear)
 		switch {
-		case work.ReleaseYear == videoYear:
+		case yearDiff == 0:
 			score += 0.08
-		case absInt(work.ReleaseYear-videoYear) == 1:
-			score += 0.03
+		case yearDiff == 1:
+			score += 0.02
+		case yearDiff <= 3 && videoKind == cmsContentSeries && workKind != cmsContentMovie:
+			score -= 0.04
 		default:
-			score -= 0.12
+			return 0
 		}
 	}
 	return math.Max(0, math.Min(1, math.Round(score*10000)/10000))
@@ -435,7 +717,9 @@ func rankedWorkMatches(videos []macCMSVideo, work catalogWorkLookup) []WorkPlayb
 			continue
 		}
 		bestByID[vodID] = WorkPlaybackMatch{
-			VodID: vodID, Title: truncateRunes(title, 200), Year: strings.TrimSpace(video.Year.String()),
+			VodID: vodID, Title: truncateRunes(title, 200),
+			TypeName: truncateRunes(strings.TrimSpace(video.TypeName.String()), 100),
+			Year:     strings.TrimSpace(video.Year.String()),
 			CoverURL: normalizeCMSCover(video.Pic.String()),
 			Remarks:  truncateRunes(strings.TrimSpace(video.Remarks.String()), 100), Score: score,
 		}
