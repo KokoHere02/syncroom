@@ -258,6 +258,36 @@ func (q *Queries) DeleteExternalResource(ctx context.Context, id string) error {
 	return err
 }
 
+const getPlaybackOriginByResource = `-- name: GetPlaybackOriginByResource :one
+SELECT provider,collection_id,item_key,line_key,collection_title,item_title,line_title
+FROM playback_resource_origins WHERE resource_id=?
+`
+
+type GetPlaybackOriginByResourceRow struct {
+	Provider        string
+	CollectionID    string
+	ItemKey         string
+	LineKey         string
+	CollectionTitle string
+	ItemTitle       string
+	LineTitle       string
+}
+
+func (q *Queries) GetPlaybackOriginByResource(ctx context.Context, resourceID string) (GetPlaybackOriginByResourceRow, error) {
+	row := q.db.QueryRowContext(ctx, getPlaybackOriginByResource, resourceID)
+	var i GetPlaybackOriginByResourceRow
+	err := row.Scan(
+		&i.Provider,
+		&i.CollectionID,
+		&i.ItemKey,
+		&i.LineKey,
+		&i.CollectionTitle,
+		&i.ItemTitle,
+		&i.LineTitle,
+	)
+	return i, err
+}
+
 const deleteOldSourceReports = `-- name: DeleteOldSourceReports :exec
 DELETE FROM playback_source_reports WHERE created_at_ms<?
 `
@@ -1719,6 +1749,51 @@ func (q *Queries) UpsertCMSConfirmation(ctx context.Context, arg UpsertCMSConfir
 		arg.WorkID,
 		arg.CmsSourceID,
 		arg.VodID,
+		arg.CreatedAtMs,
+		arg.UpdatedAtMs,
+	)
+	return err
+}
+
+const upsertPlaybackOrigin = `-- name: UpsertPlaybackOrigin :exec
+INSERT INTO playback_resource_origins(
+  resource_id,provider,collection_id,item_key,line_key,
+  collection_title,item_title,line_title,created_at_ms,updated_at_ms
+) VALUES (?,?,?,?,?,?,?,?,?,?)
+ON DUPLICATE KEY UPDATE
+  provider=VALUES(provider),
+  collection_id=VALUES(collection_id),
+  item_key=VALUES(item_key),
+  line_key=VALUES(line_key),
+  collection_title=VALUES(collection_title),
+  item_title=VALUES(item_title),
+  line_title=VALUES(line_title),
+  updated_at_ms=VALUES(updated_at_ms)
+`
+
+type UpsertPlaybackOriginParams struct {
+	ResourceID      string
+	Provider        string
+	CollectionID    string
+	ItemKey         string
+	LineKey         string
+	CollectionTitle string
+	ItemTitle       string
+	LineTitle       string
+	CreatedAtMs     int64
+	UpdatedAtMs     int64
+}
+
+func (q *Queries) UpsertPlaybackOrigin(ctx context.Context, arg UpsertPlaybackOriginParams) error {
+	_, err := q.db.ExecContext(ctx, upsertPlaybackOrigin,
+		arg.ResourceID,
+		arg.Provider,
+		arg.CollectionID,
+		arg.ItemKey,
+		arg.LineKey,
+		arg.CollectionTitle,
+		arg.ItemTitle,
+		arg.LineTitle,
 		arg.CreatedAtMs,
 		arg.UpdatedAtMs,
 	)

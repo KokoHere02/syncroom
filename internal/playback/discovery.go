@@ -1112,6 +1112,10 @@ func (s *Service) PrepareWorkPlayback(ctx context.Context, actor, workID string,
 		return DynamicPlaybackResult{}, sourceFault("PLAYBACK_CMS_EPISODE_UNAVAILABLE", "该集没有可播放的候选线路", 422)
 	}
 	episodeName := cmsEpisodeName(lines, lineName, episodeIndex)
+	originLineName := lineName
+	if originLineName == "" {
+		originLineName = lines[0].Name
+	}
 	entryKey := cmsDynamicEntryKey(workID, source.ID, in.VodID, episodeIndex, lineName)
 	lock := s.cmsDynamicLock(entryKey)
 	lock.Lock()
@@ -1122,6 +1126,9 @@ func (s *Service) PrepareWorkPlayback(ctx context.Context, actor, workID string,
 		detail, ensureErr := s.ensureDynamicResource(ctx, source, existingID, candidates)
 		if ensureErr != nil {
 			return DynamicPlaybackResult{}, ensureErr
+		}
+		if err := s.recordCMSOrigin(ctx, work, source, detail.ID, in.VodID, episodeIndex, episodeName, originLineName); err != nil {
+			return DynamicPlaybackResult{}, err
 		}
 		return dynamicPlaybackResult(detail, source, lineName, episodeIndex, episodeName), nil
 	}
@@ -1172,10 +1179,16 @@ func (s *Service) PrepareWorkPlayback(ctx context.Context, actor, workID string,
 		if ensureErr != nil {
 			return DynamicPlaybackResult{}, ensureErr
 		}
+		if err := s.recordCMSOrigin(ctx, work, source, detail.ID, in.VodID, episodeIndex, episodeName, originLineName); err != nil {
+			return DynamicPlaybackResult{}, err
+		}
 		return dynamicPlaybackResult(detail, source, lineName, episodeIndex, episodeName), nil
 	}
 	detail, err := s.ensureDynamicResource(ctx, source, resourceID, candidates)
 	if err != nil {
+		return DynamicPlaybackResult{}, err
+	}
+	if err := s.recordCMSOrigin(ctx, work, source, detail.ID, in.VodID, episodeIndex, episodeName, originLineName); err != nil {
 		return DynamicPlaybackResult{}, err
 	}
 	return dynamicPlaybackResult(detail, source, lineName, episodeIndex, episodeName), nil

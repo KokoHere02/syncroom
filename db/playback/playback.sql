@@ -276,3 +276,22 @@ DELETE FROM playback_source_reports WHERE created_at_ms<?;
 
 -- name: DeleteExternalResource :exec
 DELETE FROM playback_resources WHERE id=? AND kind='external';
+
+-- name: UpsertPlaybackOrigin :exec
+INSERT INTO playback_resource_origins(
+  resource_id,provider,collection_id,item_key,line_key,
+  collection_title,item_title,line_title,created_at_ms,updated_at_ms
+) VALUES (?,?,?,?,?,?,?,?,?,?)
+ON DUPLICATE KEY UPDATE
+  provider=VALUES(provider),
+  collection_id=VALUES(collection_id),
+  item_key=VALUES(item_key),
+  line_key=VALUES(line_key),
+  collection_title=VALUES(collection_title),
+  item_title=VALUES(item_title),
+  line_title=VALUES(line_title),
+  updated_at_ms=VALUES(updated_at_ms);
+
+-- name: GetPlaybackOriginByResource :one
+SELECT provider,collection_id,item_key,line_key,collection_title,item_title,line_title
+FROM playback_resource_origins WHERE resource_id=?;

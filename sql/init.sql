@@ -355,6 +355,23 @@ CREATE TABLE IF NOT EXISTS playback_cms_dynamic (
     CONSTRAINT fk_playback_cms_dynamic_resource FOREIGN KEY (resource_id) REFERENCES playback_resources(id) ON DELETE CASCADE
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
+CREATE TABLE IF NOT EXISTS playback_resource_origins (
+    resource_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
+    provider VARCHAR(24) NOT NULL,
+    collection_id VARCHAR(64) NOT NULL,
+    item_key VARCHAR(191) NOT NULL,
+    line_key VARCHAR(64) NOT NULL,
+    collection_title VARCHAR(200) NOT NULL DEFAULT '',
+    item_title VARCHAR(200) NOT NULL DEFAULT '',
+    line_title VARCHAR(64) NOT NULL DEFAULT '',
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
+    INDEX idx_playback_origin_collection (provider,collection_id,updated_at_ms),
+    INDEX idx_playback_origin_item (provider,collection_id,item_key),
+    CONSTRAINT chk_playback_origin_time CHECK (created_at_ms >= 0 AND updated_at_ms >= created_at_ms),
+    CONSTRAINT fk_playback_origin_resource FOREIGN KEY (resource_id) REFERENCES playback_resources(id) ON DELETE CASCADE
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
+
 CREATE TABLE IF NOT EXISTS playback_cms_confirmations (
     user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
     work_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,

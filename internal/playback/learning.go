@@ -211,5 +211,8 @@ func (s *Service) PrepareLearningPlayback(ctx context.Context, actor string, in 
 	if detail.DurationMS <= 0 {
 		return ResourceDetail{}, sourceFault("PLAYBACK_DURATION_MISSING", "未能读取课程视频时长，请稍后重试", 422)
 	}
+	if err := s.recordLearningOrigin(ctx, detail.ID, in.LearningResourceID, title); err != nil {
+		return ResourceDetail{}, err
+	}
 	return detail, nil
 }
