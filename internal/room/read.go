@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"syncroom/internal/mediacatalog"
 	"syncroom/internal/room/roomdb"
 )
 
@@ -169,17 +170,18 @@ type InviteRules struct {
 	MaxUses    int32 `json:"max_uses"`
 }
 type Snapshot struct {
-	Voice       *voiceSnapshot      `json:"voice,omitempty"`
-	Requests    []capabilityRequest `json:"capability_requests,omitempty"`
-	Undo        *historyStep        `json:"undo,omitempty"`
-	Redo        *historyStep        `json:"redo,omitempty"`
-	AssetID     string              `json:"asset_id,omitempty"`
-	Peer        *PeerSource         `json:"peer_source,omitempty"`
-	MediaEpoch  int64               `json:"media_epoch"`
-	Playback    *Playback           `json:"playback,omitempty"`
-	InviteRules *InviteRules        `json:"invite_rules,omitempty"`
-	Access      string              `json:"media_access"`
-	Share       *ShareTarget        `json:"share_target,omitempty"`
+	Voice             *voiceSnapshot         `json:"voice,omitempty"`
+	Requests          []capabilityRequest    `json:"capability_requests,omitempty"`
+	Undo              *historyStep           `json:"undo,omitempty"`
+	Redo              *historyStep           `json:"redo,omitempty"`
+	AssetID           string                 `json:"asset_id,omitempty"`
+	Peer              *PeerSource            `json:"peer_source,omitempty"`
+	MediaEpoch        int64                  `json:"media_epoch"`
+	Playback          *Playback              `json:"playback,omitempty"`
+	PlaybackSelection *mediacatalog.Metadata `json:"playback_selection,omitempty"`
+	InviteRules       *InviteRules           `json:"invite_rules,omitempty"`
+	Access            string                 `json:"media_access"`
+	Share             *ShareTarget           `json:"share_target,omitempty"`
 	Settings
 	ID                 string   `json:"id"`
 	OwnerID            string   `json:"owner_id"`
@@ -237,6 +239,19 @@ func (s *Service) Snapshot(ctx context.Context, id, actor string) (Snapshot, err
 	out.ServerTime = time.Now().UnixMilli()
 	out.Self.Watch = err == nil
 	out.Access = "unavailable"
+	if origin, originErr := q.GetPlaybackOrigin(ctx, r.PlaybackResourceID); originErr == nil {
+		out.PlaybackSelection = &mediacatalog.Metadata{
+			Provider:        origin.Provider,
+			CollectionID:    origin.CollectionID,
+			CollectionTitle: origin.CollectionTitle,
+			ItemKey:         origin.ItemKey,
+			ItemTitle:       origin.ItemTitle,
+			LineKey:         origin.LineKey,
+			LineTitle:       origin.LineTitle,
+		}
+	} else if !errors.Is(originErr, sql.ErrNoRows) {
+		return out, originErr
+	}
 	if out.Self.Watch {
 		p := timeline(r, video.DurationMs)
 		p.finish(out.ServerTime)

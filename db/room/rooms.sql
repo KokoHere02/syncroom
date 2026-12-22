@@ -113,6 +113,9 @@ UPDATE rooms SET invite_valid_hours=?, invite_max_uses=? WHERE id=?;
 UPDATE rooms SET playback_resource_id=?,media_epoch=?,playing=?,position_ms=?,anchor_server_ms=?,playback_rate=?,playback_version=playback_version+1 WHERE id=?;
 -- name: MediaDuration :one
 SELECT COALESCE(NULLIF(r.duration_ms,0),v.duration_ms,0) FROM playback_resources r LEFT JOIN media_versions v ON v.playback_resource_id=r.id WHERE r.id=?;
+-- name: GetPlaybackOrigin :one
+SELECT provider,collection_id,item_key,line_key,collection_title,item_title,line_title
+FROM playback_resource_origins WHERE resource_id=?;
 -- name: MissingViewers :one
 SELECT COUNT(*) FROM room_members m WHERE m.room_id=sqlc.arg(room_id) AND m.status='active' AND m.user_id<>sqlc.arg(owner_id)
 AND NOT EXISTS(SELECT 1 FROM media_user_grants g WHERE g.user_id=m.user_id AND g.asset_id=sqlc.arg(asset_id));

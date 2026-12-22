@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+
+	"syncroom/internal/mediacatalog"
 	"syncroom/internal/room/roomdb"
 )
 
@@ -182,5 +184,99 @@ func changeMedia(ctx context.Context, q *roomdb.Queries, r roomdb.Room, actor st
 func switchTimeline(ctx context.Context, q *roomdb.Queries, r roomdb.Room, resource string, duration, now int64) (string, any, error) {
 	p := Playback{PlaybackResourceID: resource, Epoch: r.MediaEpoch + 1, Version: r.PlaybackVersion, DurationMS: duration, Rate: 1}
 	err := p.save(ctx, q, r.ID, now)
+	return "room.media.changed", p, err
+}
+
+func switchCatalogLine(r roomdb.Room, currentDuration int64, resourceID string, nextDuration, now int64) Playback {
+	position := r.PositionMs
+	playing := r.Playing
+	rate := r.PlaybackRate
+	if rate <= 0 {
+		rate = 1
+	}
+	if playing {
+		position += int64(float64(max(0, now-r.AnchorServerMs)) * rate)
+	}
+	if currentDuration > 0 && position > currentDuration {
+		position = currentDuration
+		playing = false
+	}
+	if nextDuration <= 0 {
+		nextDuration = 0
+		position = 0
+		playing = false
+	} else if position > nextDuration {
+		position = nextDuration
+		playing = false
+	}
+	return Playback{
+		PlaybackResourceID: resourceID,
+		Epoch:              r.MediaEpoch + 1,
+		Version:            r.PlaybackVersion,
+		PositionMS:         position,
+		DurationMS:         nextDuration,
+		AnchorMS:           now,
+		Rate:               rate,
+		Playing:            playing && position < nextDuration,
+	}
+}
+
+func changeMediaSelection(
+	ctx context.Context,
+	q *roomdb.Queries,
+	r roomdb.Room,
+	actor string,
+	c Command,
+	resolved *mediacatalog.Resolution,
+	now int64,
+) (string, any, error) {
+	if actor != r.OwnerID {
+		return "", nil, ErrDenied
+	}
+	if c.MediaEpoch != r.MediaEpoch {
+		return "", nil, errMediaChanged
+	}
+	if c.CatalogSelection == nil || resolved == nil {
+		return "", nil, ErrInput
+	}
+	selection := c.CatalogSelection.Normalized()
+	if err := selection.Validate(); err != nil {
+		return "", nil, ErrInput
+	}
+	if resolved.Selection.Selection() != selection {
+		return "", nil, &Fault{"MEDIA_CATALOG_STALE", "片源目录已变化，请重新选择后再切换", 409}
+	}
+	if resolved.PlaybackResourceID == r.PlaybackResourceID {
+		return "", nil, nil
+	}
+	target, err := lockedVideo(ctx, q, actor, r.ID, resolved.PlaybackResourceID)
+	if err != nil {
+		return "", nil, err
+	}
+	if target.DurationMs <= 0 {
+		return "", nil, errDuration
+	}
+	current, err := q.GetPlaybackOrigin(ctx, r.PlaybackResourceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil, errCatalogUnavailable
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	if current.Provider != resolved.Selection.Provider || current.CollectionID != resolved.Selection.CollectionID {
+		return "", nil, errCatalogMismatch
+	}
+	sameItem := current.Provider == resolved.Selection.Provider &&
+		current.CollectionID == resolved.Selection.CollectionID &&
+		current.ItemKey == resolved.Selection.ItemKey
+	if !sameItem {
+		return switchTimeline(ctx, q, r, resolved.PlaybackResourceID, target.DurationMs, now)
+	}
+	currentDuration, err := q.MediaDuration(ctx, r.PlaybackResourceID)
+	if err != nil {
+		return "", nil, err
+	}
+	p := switchCatalogLine(r, currentDuration, resolved.PlaybackResourceID, target.DurationMs, now)
+	err = p.save(ctx, q, r.ID, now)
 	return "room.media.changed", p, err
 }

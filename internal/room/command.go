@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"syncroom/internal/mediacatalog"
 	"syncroom/internal/room/roomdb"
 )
 
@@ -56,10 +57,15 @@ type Service struct {
 	limit     int
 	live      *presence
 	inviteKey [32]byte
+	catalog   mediacatalog.Resolver
 }
 
 func New(db *sql.DB, limit int, key [32]byte) *Service {
 	return &Service{db: db, q: roomdb.New(db), limit: limit, live: newPresence(), inviteKey: key}
+}
+
+func (s *Service) ConfigureCatalog(resolver mediacatalog.Resolver) {
+	s.catalog = resolver
 }
 
 type Settings struct {
@@ -108,11 +114,12 @@ type Command struct {
 	ID                 string  `json:"command_id"`
 	PlaybackResourceID string  `json:"playback_resource_id,omitempty"`
 	// MediaVersionID is accepted as a legacy command alias and normalized away before hashing.
-	MediaVersionID  string `json:"media_version_id,omitempty"`
-	ExpectedVersion int64  `json:"expected_settings_version,omitempty"`
-	ValidHours      *int32 `json:"valid_hours,omitempty"`
-	MaxUses         *int32 `json:"max_uses,omitempty"`
-	InviteID        string `json:"invite_id,omitempty"`
+	MediaVersionID   string                  `json:"media_version_id,omitempty"`
+	CatalogSelection *mediacatalog.Selection `json:"catalog_selection,omitempty"`
+	ExpectedVersion  int64                   `json:"expected_settings_version,omitempty"`
+	ValidHours       *int32                  `json:"valid_hours,omitempty"`
+	MaxUses          *int32                  `json:"max_uses,omitempty"`
+	InviteID         string                  `json:"invite_id,omitempty"`
 }
 type Ack struct {
 	EndedAt         int64        `json:"ended_at_ms,omitempty"`
@@ -147,13 +154,53 @@ func (c *Command) normalizeResource() error {
 	return nil
 }
 
+func (c *Command) normalizeCatalogSelection() error {
+	if c.CatalogSelection == nil {
+		return nil
+	}
+	selection := c.CatalogSelection.Normalized()
+	if err := selection.Validate(); err != nil {
+		return ErrInput
+	}
+	c.CatalogSelection = &selection
+	return nil
+}
+
 func (s *Service) Create(ctx context.Context, actor string, c Command) (Ack, error) {
 	c.Name = strings.TrimSpace(c.Name)
 	if err := c.normalizeResource(); err != nil {
 		return Ack{}, err
 	}
-	if !uuidPattern.MatchString(c.ID) || !c.Settings.valid() || (c.Peer == nil && !uuidPattern.MatchString(c.PlaybackResourceID)) || (c.Peer != nil && (c.PlaybackResourceID != "" || !c.Peer.valid())) {
+	if err := c.normalizeCatalogSelection(); err != nil {
+		return Ack{}, err
+	}
+	catalogCreate := c.CatalogSelection != nil
+	if !uuidPattern.MatchString(c.ID) || !c.Settings.valid() ||
+		(c.Peer == nil && !catalogCreate && !uuidPattern.MatchString(c.PlaybackResourceID)) ||
+		(c.Peer != nil && (catalogCreate || c.PlaybackResourceID != "" || !c.Peer.valid())) ||
+		(catalogCreate && (c.PlaybackResourceID != "" || c.AssetRevision != 0)) {
 		return Ack{}, ErrInput
+	}
+	hash := digest(c)
+	playbackResourceID := c.PlaybackResourceID
+	if catalogCreate {
+		if s.db != nil {
+			old, err := s.q.CreationReceipt(ctx, roomdb.CreationReceiptParams{ActorID: actor, CommandID: c.ID})
+			if err == nil {
+				if !bytes.Equal(hash, old.RequestHash) {
+					return Ack{}, ErrReused
+				}
+				return Ack{Type: "ack", ID: c.ID, RoomID: old.RoomID, Seq: old.Seq, SettingsVersion: old.SettingsVersion}, nil
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return Ack{}, err
+			}
+		}
+		resolved, err := s.resolveCatalog(ctx, actor, *c.CatalogSelection)
+		if err != nil {
+			return Ack{}, err
+		}
+		playbackResourceID = resolved.PlaybackResourceID
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -164,7 +211,6 @@ func (s *Service) Create(ctx context.Context, actor string, c Command) (Ack, err
 	if _, err = q.LockOwner(ctx, actor); err != nil {
 		return Ack{}, err
 	}
-	hash := digest(c)
 	old, err := q.CreationReceipt(ctx, roomdb.CreationReceiptParams{ActorID: actor, CommandID: c.ID})
 	if err == nil {
 		if !bytes.Equal(hash, old.RequestHash) {
@@ -200,13 +246,16 @@ func (s *Service) Create(ctx context.Context, actor string, c Command) (Ack, err
 		err = c.Peer.create(ctx, q, id, actor, c.PlaybackResourceID, now)
 	} else {
 		var video roomdb.WatchableRow
-		video, err = lockedVideo(ctx, q, actor, "", c.PlaybackResourceID)
-		if err == nil && c.AssetRevision != 0 && c.AssetRevision != video.Revision {
+		video, err = lockedVideo(ctx, q, actor, "", playbackResourceID)
+		if err == nil && !catalogCreate && c.AssetRevision != 0 && c.AssetRevision != video.Revision {
 			return Ack{}, errMediaChanged
 		}
 	}
 	if err != nil {
 		return Ack{}, err
+	}
+	if catalogCreate {
+		c.PlaybackResourceID = playbackResourceID
 	}
 	err = q.NewRoom(ctx, roomdb.NewRoomParams{ID: id, CreatorID: actor, OwnerID: actor, PlaybackResourceID: c.PlaybackResourceID, Name: c.Name, Description: c.Description, Capacity: c.Capacity, JoinPolicy: c.JoinPolicy, CreatedAtMs: now, UpdatedAtMs: now})
 	if err != nil {
@@ -302,22 +351,119 @@ func (s *Service) ForceEnd(ctx context.Context, id, actor, commandID, reason str
 }
 
 var errOwnerChanged = &Fault{"OWNER_CHANGED", "房主刚刚变更，请重试", 409}
+var errCatalogUnavailable = &Fault{"MEDIA_CATALOG_UNAVAILABLE", "当前房间不支持按目录选集，请刷新后重试", 409}
+var errCatalogMismatch = &Fault{"MEDIA_CATALOG_MISMATCH", "所选剧集不属于当前房间的作品目录", 409}
 
 func (s *Service) ArchiveDeletedOwner(ctx context.Context, id, actor string) error {
 	_, err := s.apply(ctx, id, actor, Command{ID: newID(), Type: "room.end", deletedOwner: true}, false)
 	return err
 }
 
+func (s *Service) resolveCatalog(ctx context.Context, actor string, selection mediacatalog.Selection) (mediacatalog.Resolution, error) {
+	if s.catalog == nil {
+		return mediacatalog.Resolution{}, &Fault{"MEDIA_CATALOG_UNAVAILABLE", "播放目录服务暂不可用，请稍后重试", 503}
+	}
+	resolved, err := s.catalog.ResolveCatalogSelection(ctx, actor, selection)
+	if err != nil {
+		var fault mediacatalog.Fault
+		if errors.As(err, &fault) {
+			code, message, status := fault.CatalogFault()
+			return mediacatalog.Resolution{}, &Fault{Code: code, Message: message, Status: status}
+		}
+		return mediacatalog.Resolution{}, err
+	}
+	if !uuidPattern.MatchString(resolved.PlaybackResourceID) {
+		return mediacatalog.Resolution{}, &Fault{"MEDIA_CATALOG_INVALID", "播放目录返回了无效的片源", 502}
+	}
+	return resolved, nil
+}
+
 func (s *Service) Apply(ctx context.Context, id, actor string, c Command) (Ack, error) {
 	if c.Type == "admin.force_end" {
 		return Ack{}, ErrDenied
 	}
-	return s.apply(ctx, id, actor, c, false)
-}
-func (s *Service) apply(ctx context.Context, id, actor string, c Command, forced bool) (Ack, error) {
+	if c.Type != "room.media.select" {
+		return s.apply(ctx, id, actor, c, false)
+	}
 	c.Name = strings.TrimSpace(c.Name)
 	if err := c.normalizeResource(); err != nil {
 		return Ack{}, err
+	}
+	if err := c.normalizeCatalogSelection(); err != nil {
+		return Ack{}, err
+	}
+	if c.CatalogSelection == nil || !uuidPattern.MatchString(id) || !uuidPattern.MatchString(c.ID) {
+		return Ack{}, ErrInput
+	}
+	current, err := s.q.GetRoom(ctx, id)
+	if err != nil {
+		return Ack{}, err
+	}
+	if current.OwnerID != actor {
+		return Ack{}, ErrDenied
+	}
+	if current.Status != "active" {
+		return Ack{}, ErrClosed
+	}
+	membership, err := s.q.Membership(ctx, roomdb.MembershipParams{RoomID: id, UserID: actor})
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && membership.Status != "active") {
+		return Ack{}, ErrDenied
+	}
+	if err != nil {
+		return Ack{}, err
+	}
+	if c.ConnectionVersion != 0 && c.ConnectionVersion != membership.MembershipVersion {
+		return Ack{}, ErrMembership
+	}
+	hash := digest(c)
+	receipt, err := s.q.Receipt(ctx, roomdb.ReceiptParams{RoomID: id, ActorID: actor, CommandID: c.ID})
+	if err == nil {
+		if !bytes.Equal(hash, receipt.RequestHash) {
+			return Ack{}, ErrReused
+		}
+		var ack Ack
+		err = json.Unmarshal(receipt.Result, &ack)
+		return ack, err
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Ack{}, err
+	}
+	if c.MediaEpoch != current.MediaEpoch {
+		return Ack{}, errMediaChanged
+	}
+	origin, err := s.q.GetPlaybackOrigin(ctx, current.PlaybackResourceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Ack{}, errCatalogUnavailable
+	}
+	if err != nil {
+		return Ack{}, err
+	}
+	selection := *c.CatalogSelection
+	if selection.Provider != origin.Provider || selection.CollectionID != origin.CollectionID {
+		return Ack{}, errCatalogMismatch
+	}
+	resolved, err := s.resolveCatalog(ctx, actor, selection)
+	if err != nil {
+		return Ack{}, err
+	}
+	return s.applyResolved(ctx, id, actor, c, false, &resolved)
+}
+
+func (s *Service) apply(ctx context.Context, id, actor string, c Command, forced bool) (Ack, error) {
+	return s.applyResolved(ctx, id, actor, c, forced, nil)
+}
+
+func (s *Service) applyResolved(ctx context.Context, id, actor string, c Command, forced bool, resolved *mediacatalog.Resolution) (Ack, error) {
+	c.Name = strings.TrimSpace(c.Name)
+	if err := c.normalizeResource(); err != nil {
+		return Ack{}, err
+	}
+	if err := c.normalizeCatalogSelection(); err != nil {
+		return Ack{}, err
+	}
+	if (c.Type == "room.media.select" && (resolved == nil || c.CatalogSelection == nil)) ||
+		(c.Type != "room.media.select" && c.CatalogSelection != nil) {
+		return Ack{}, ErrInput
 	}
 	if !uuidPattern.MatchString(id) || !uuidPattern.MatchString(c.ID) {
 		return Ack{}, ErrInput
@@ -412,9 +558,13 @@ func (s *Service) apply(ctx context.Context, id, actor string, c Command, forced
 			return Ack{}, err
 		}
 	}
-	event, payload, err := s.applyChange(ctx, q, r, state, actor, c, now, &ack)
+	event, payload, err := s.applyChange(ctx, q, r, state, actor, c, now, &ack, resolved)
 	if err != nil {
 		return Ack{}, err
+	}
+	mediaResourceID := c.PlaybackResourceID
+	if c.Type == "room.media.select" && resolved != nil {
+		mediaResourceID = resolved.PlaybackResourceID
 	}
 	if event != "" {
 		if c.Type == "admin.force_end" {
@@ -424,7 +574,7 @@ func (s *Service) apply(ctx context.Context, id, actor string, c Command, forced
 		}
 		ack.Seq++
 		if event == "room.media.changed" {
-			err = q.RecordRoomMedia(ctx, roomdb.RecordRoomMediaParams{RoomID: id, PlaybackResourceID: c.PlaybackResourceID, MediaEpoch: r.MediaEpoch + 1, FirstSeq: ack.Seq})
+			err = q.RecordRoomMedia(ctx, roomdb.RecordRoomMediaParams{RoomID: id, PlaybackResourceID: mediaResourceID, MediaEpoch: r.MediaEpoch + 1, FirstSeq: ack.Seq})
 			if err != nil {
 				return Ack{}, err
 			}
@@ -498,7 +648,7 @@ func writeForceEndAudit(ctx context.Context, tx *sql.Tx, r roomdb.Room, actor st
 	return err
 }
 
-func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.Room, state, actor string, c Command, now int64, ack *Ack) (string, any, error) {
+func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.Room, state, actor string, c Command, now int64, ack *Ack, resolved *mediacatalog.Resolution) (string, any, error) {
 	if annotationCommand(c.Type) {
 		return changeAnnotation(ctx, q, r, actor, c, ack, now)
 	}
@@ -510,6 +660,9 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 	}
 	if c.Type == "room.media.change" {
 		return changeMedia(ctx, q, r, actor, c, now)
+	}
+	if c.Type == "room.media.select" {
+		return changeMediaSelection(ctx, q, r, actor, c, resolved, now)
 	}
 	if isMemberCommand(c.Type) {
 		return "", nil, s.changeMember(ctx, q, r, actor, c, now, ack)

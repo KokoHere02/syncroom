@@ -335,6 +335,36 @@ func (q *Queries) MediaDuration(ctx context.Context, id string) (int64, error) {
 	return duration_ms, err
 }
 
+const getPlaybackOrigin = `-- name: GetPlaybackOrigin :one
+SELECT provider,collection_id,item_key,line_key,collection_title,item_title,line_title
+FROM playback_resource_origins WHERE resource_id=?
+`
+
+type GetPlaybackOriginRow struct {
+	Provider        string
+	CollectionID    string
+	ItemKey         string
+	LineKey         string
+	CollectionTitle string
+	ItemTitle       string
+	LineTitle       string
+}
+
+func (q *Queries) GetPlaybackOrigin(ctx context.Context, resourceID string) (GetPlaybackOriginRow, error) {
+	row := q.db.QueryRowContext(ctx, getPlaybackOrigin, resourceID)
+	var i GetPlaybackOriginRow
+	err := row.Scan(
+		&i.Provider,
+		&i.CollectionID,
+		&i.ItemKey,
+		&i.LineKey,
+		&i.CollectionTitle,
+		&i.ItemTitle,
+		&i.LineTitle,
+	)
+	return i, err
+}
+
 const memberCount = `-- name: MemberCount :one
 SELECT COUNT(*) FROM room_members WHERE room_id=? AND status='active'
 `

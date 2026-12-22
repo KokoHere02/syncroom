@@ -193,6 +193,7 @@ func run(ctx context.Context, addr string) error {
 		ops = operations.New(db, fileLimit, limit)
 		playbacks = playback.New(db)
 		rooms = room.New(db, limit, key)
+		rooms.ConfigureCatalog(playbacks)
 		if err = rooms.ConfigureVoice(os.Getenv("LIVEKIT_URL"), os.Getenv("LIVEKIT_INTERNAL_URL"), os.Getenv("LIVEKIT_API_KEY"), os.Getenv("LIVEKIT_API_SECRET")); err != nil {
 			slog.Warn("room voice disabled", "error", err)
 		}

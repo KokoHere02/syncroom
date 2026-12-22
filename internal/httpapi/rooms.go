@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -197,6 +198,7 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	var writeMu sync.Mutex
 	updates, leave := a.rooms.Subscribe(id, actor)
 	defer leave()
 	peer := a.rooms.PeerSocket(id, actor)
@@ -243,6 +245,8 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	write := func(v any) bool {
+		writeMu.Lock()
+		defer writeMu.Unlock()
 		conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		return conn.WriteJSON(v) == nil
 	}
@@ -333,7 +337,10 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case <-ticker.C:
-			if conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)) != nil || !refresh() {
+			writeMu.Lock()
+			pingErr := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
+			writeMu.Unlock()
+			if pingErr != nil || !refresh() {
 				return
 			}
 		case c := <-incoming:
@@ -389,6 +396,29 @@ func (a accountEndpoints) roomSocket(w http.ResponseWriter, r *http.Request) {
 			c.ConnectionVersion = snap.Self.Version
 			if !room.SocketCommand(c.Type) {
 				err = room.ErrInput
+			} else if c.Type == "room.media.select" {
+				command := c.Command
+				token := cookie.Value
+				go func() {
+					user, authErr := a.socketUser(ctx, token)
+					if authErr != nil || user != actor {
+						return
+					}
+					gate := a.security.gate(actor)
+					gate.RLock()
+					selected, applyErr := a.rooms.Apply(ctx, id, actor, command)
+					gate.RUnlock()
+					if ctx.Err() != nil {
+						return
+					}
+					if applyErr != nil {
+						f := roomFault(applyErr)
+						_ = write(map[string]any{"type": "error", "command_id": command.ID, "code": f.Code, "message": f.Message})
+						return
+					}
+					_ = write(selected)
+				}()
+				continue
 			} else {
 				gate := a.security.gate(actor)
 				gate.RLock()
