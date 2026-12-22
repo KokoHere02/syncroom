@@ -3,24 +3,21 @@ package httpapi
 import (
 	"context"
 	"strings"
-	"unicode/utf8"
 
 	"syncroom/internal/playback"
 	"syncroom/internal/room"
 )
 
 func learningRoomName(title string) string {
-	const suffix = " · 共学"
 	title = strings.TrimSpace(title)
 	runes := []rune(title)
-	maxTitleRunes := 100 - utf8.RuneCountInString(suffix)
-	if len(runes) > maxTitleRunes {
-		title = strings.TrimSpace(string(runes[:maxTitleRunes]))
+	if len(runes) > 100 {
+		title = strings.TrimSpace(string(runes[:100]))
 	}
 	if title == "" {
 		title = "学习课程"
 	}
-	return title + suffix
+	return title
 }
 
 func (a accountEndpoints) openLearningRoom(ctx context.Context, actor, resourceID string) (any, error) {
