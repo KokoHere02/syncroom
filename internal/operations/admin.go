@@ -719,6 +719,10 @@ func legacyAuditTargetTypeFilter(targetType string) (string, bool) {
 		return "(o.target_type='room' OR (o.target_type='' AND o.action LIKE 'room.%'))", true
 	case "user":
 		return "(o.target_type='user' OR (o.target_type='' AND o.action LIKE 'user.%'))", true
+	case "learning_resource":
+		return "(o.target_type='learning_resource' OR (o.target_type='' AND o.action LIKE 'learning_resource.%'))", true
+	case "learning_sync":
+		return "(o.target_type='learning_sync' OR (o.target_type='' AND o.action='learning.sync'))", true
 	default:
 		return "", false
 	}

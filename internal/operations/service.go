@@ -18,13 +18,19 @@ var ErrConflict = errors.New("stale operation")
 var ErrRate = errors.New("report rate limit")
 
 type Service struct {
-	db         *sql.DB
-	fileLimit  int64
-	ownerLimit int
+	db                *sql.DB
+	fileLimit         int64
+	ownerLimit        int
+	learningCollector learningCollector
 }
 
 func New(db *sql.DB, fileLimit int64, ownerLimit int) *Service {
-	return &Service{db, fileLimit, ownerLimit}
+	return &Service{
+		db:                db,
+		fileLimit:         fileLimit,
+		ownerLimit:        ownerLimit,
+		learningCollector: defaultLearningCollector{},
+	}
 }
 
 type Record map[string]any
@@ -113,6 +119,10 @@ func inferTargetType(action string) string {
 		return "room"
 	case strings.HasPrefix(action, "user."):
 		return "user"
+	case action == "learning.sync":
+		return "learning_sync"
+	case strings.HasPrefix(action, "learning_resource."):
+		return "learning_resource"
 	default:
 		return ""
 	}

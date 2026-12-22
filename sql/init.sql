@@ -209,7 +209,7 @@ CREATE TABLE IF NOT EXISTS playback_cms_imports (
 CREATE TABLE IF NOT EXISTS playback_sources (
     id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
     resource_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
-    provider VARCHAR(32) NOT NULL CHECK (provider IN ('cos','cs50','mit_ocw','internet_archive','blender','maccms')),
+    provider VARCHAR(32) NOT NULL CHECK (provider IN ('cos','cs50','mit_ocw','internet_archive','blender','maccms','learning')),
     delivery VARCHAR(16) NOT NULL CHECK (delivery IN ('mp4','hls')),
     locator_type VARCHAR(16) NOT NULL CHECK (locator_type IN ('object_key','url','external_id')),
     locator VARCHAR(1024) NOT NULL,
@@ -444,6 +444,84 @@ CREATE TABLE IF NOT EXISTS catalog_sync_jobs (
   finished_at_ms BIGINT NULL,
   INDEX idx_catalog_sync_provider (provider,started_at_ms)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS learning_resources (
+  id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
+  provider VARCHAR(16) NOT NULL,
+  external_id VARCHAR(512) NOT NULL,
+  subject VARCHAR(32) NOT NULL,
+  machine_decision VARCHAR(16) NOT NULL,
+  title VARCHAR(255) NOT NULL,
+  description TEXT NOT NULL,
+  url VARCHAR(1024) NOT NULL,
+  image_url VARCHAR(1024) NOT NULL DEFAULT '',
+  resource_type VARCHAR(255) NOT NULL DEFAULT '',
+  organization VARCHAR(255) NOT NULL DEFAULT '',
+  language VARCHAR(80) NOT NULL DEFAULT '',
+  free_status VARCHAR(16) NOT NULL DEFAULT 'unknown',
+  license_code VARCHAR(64) NOT NULL DEFAULT '',
+  license_url VARCHAR(1024) NOT NULL DEFAULT '',
+  video_status VARCHAR(24) NOT NULL DEFAULT 'unknown',
+  video_sample_count INT NOT NULL DEFAULT 0,
+  video_sample_url VARCHAR(1024) NOT NULL DEFAULT '',
+  video_embed_url VARCHAR(1024) NOT NULL DEFAULT '',
+  video_access VARCHAR(24) NOT NULL DEFAULT 'unknown',
+  topics_json JSON NOT NULL,
+  evidence_json JSON NOT NULL,
+  issues_json JSON NOT NULL,
+  review_notes_json JSON NOT NULL,
+  bundle_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  fetched_at_ms BIGINT NOT NULL,
+  review_status VARCHAR(16) NOT NULL DEFAULT 'pending',
+  review_note VARCHAR(1000) NOT NULL DEFAULT '',
+  reviewed_by CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NULL,
+  reviewed_at_ms BIGINT NULL,
+  created_at_ms BIGINT NOT NULL,
+  updated_at_ms BIGINT NOT NULL,
+  revision BIGINT NOT NULL DEFAULT 1,
+  UNIQUE KEY uq_learning_resource (provider,external_id,subject),
+  INDEX idx_learning_decision (machine_decision,review_status,updated_at_ms,id),
+  INDEX idx_learning_subject (subject,machine_decision,updated_at_ms,id),
+  INDEX idx_learning_provider (provider,updated_at_ms,id),
+  INDEX idx_learning_review (review_status,updated_at_ms,id),
+  CONSTRAINT chk_learning_provider CHECK (provider IN ('mit_learn','oersi')),
+  CONSTRAINT chk_learning_subject CHECK (subject IN ('chinese','english','advanced_math','computer_science')),
+  CONSTRAINT chk_learning_decision CHECK (machine_decision IN ('shortlist','needs_review','rejected')),
+  CONSTRAINT chk_learning_review CHECK (review_status IN ('pending','approved','rejected')),
+  CONSTRAINT chk_learning_video CHECK (video_sample_count >= 0),
+  CONSTRAINT chk_learning_revision CHECK (revision >= 1),
+  CONSTRAINT chk_learning_times CHECK (
+    created_at_ms >= 0 AND updated_at_ms >= created_at_ms AND fetched_at_ms >= 0
+    AND (reviewed_at_ms IS NULL OR reviewed_at_ms >= 0)
+  )
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS learning_sync_jobs (
+  id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
+  provider VARCHAR(16) NOT NULL,
+  status VARCHAR(16) NOT NULL,
+  limit_per_subject INT NOT NULL,
+  evaluated INT NOT NULL DEFAULT 0,
+  shortlisted INT NOT NULL DEFAULT 0,
+  needs_review INT NOT NULL DEFAULT 0,
+  rejected INT NOT NULL DEFAULT 0,
+  upserted INT NOT NULL DEFAULT 0,
+  error_message VARCHAR(2000) NOT NULL DEFAULT '',
+  started_at_ms BIGINT NOT NULL,
+  finished_at_ms BIGINT NULL,
+  INDEX idx_learning_sync_started (started_at_ms,id),
+  CONSTRAINT chk_learning_sync_provider CHECK (provider IN ('all','mit_learn','oersi')),
+  CONSTRAINT chk_learning_sync_status CHECK (status IN ('running','success','partial','failed')),
+  CONSTRAINT chk_learning_sync_limit CHECK (limit_per_subject BETWEEN 1 AND 30),
+  CONSTRAINT chk_learning_sync_counts CHECK (
+    evaluated >= 0 AND shortlisted >= 0 AND needs_review >= 0
+    AND rejected >= 0 AND upserted >= 0
+  ),
+  CONSTRAINT chk_learning_sync_times CHECK (
+    started_at_ms >= 0 AND (finished_at_ms IS NULL OR finished_at_ms >= started_at_ms)
+  )
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
 CREATE TABLE IF NOT EXISTS reports (
  id CHAR(36) CHARACTER SET ascii PRIMARY KEY, reporter CHAR(36) CHARACTER SET ascii NOT NULL,
  operation_id CHAR(36) CHARACTER SET ascii NOT NULL, kind VARCHAR(12) NOT NULL,

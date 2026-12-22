@@ -1,0 +1,961 @@
+package operations
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"syncroom/internal/learningaudit"
+)
+
+const (
+	learningSyncTimeout        = 55 * time.Second
+	learningSyncFinalizeWindow = 5 * time.Second
+	learningHTTPTimeout        = 12 * time.Second
+	learningSyncMaxLimit       = 30
+	learningDefaultPageSize    = 20
+	learningMaxPageSize        = 50
+	learningMaxPage            = 10000
+)
+
+type LearningSyncInput struct {
+	Provider string `json:"provider"`
+	Limit    int    `json:"limit"`
+}
+
+type LearningSyncJob struct {
+	ID              string `json:"id"`
+	Provider        string `json:"provider"`
+	Status          string `json:"status"`
+	LimitPerSubject int    `json:"limit_per_subject"`
+	Evaluated       int64  `json:"evaluated"`
+	Shortlisted     int64  `json:"shortlisted"`
+	NeedsReview     int64  `json:"needs_review"`
+	Rejected        int64  `json:"rejected"`
+	Upserted        int64  `json:"upserted"`
+	ErrorMessage    string `json:"error_message"`
+	StartedAtMS     int64  `json:"started_at_ms"`
+	FinishedAtMS    int64  `json:"finished_at_ms"`
+}
+
+type LearningSyncJobPage struct {
+	Items []LearningSyncJob `json:"items"`
+}
+
+type LearningSyncResult struct {
+	Job      LearningSyncJob               `json:"job"`
+	Sources  []learningaudit.SourceSummary `json:"sources"`
+	Upserted int64                         `json:"upserted"`
+}
+
+type LearningResourceSummary struct {
+	Total          int64 `json:"total"`
+	Shortlisted    int64 `json:"shortlisted"`
+	NeedsReview    int64 `json:"needs_review"`
+	Rejected       int64 `json:"rejected"`
+	PendingReview  int64 `json:"pending_review"`
+	Approved       int64 `json:"approved"`
+	ReviewRejected int64 `json:"review_rejected"`
+	VideoAvailable int64 `json:"video_available"`
+}
+
+type LearningResource struct {
+	ID               string   `json:"id"`
+	Provider         string   `json:"provider"`
+	ExternalID       string   `json:"external_id"`
+	Subject          string   `json:"subject"`
+	Decision         string   `json:"machine_decision"`
+	Title            string   `json:"title"`
+	Description      string   `json:"description"`
+	URL              string   `json:"url"`
+	ImageURL         string   `json:"image_url"`
+	ResourceType     string   `json:"resource_type"`
+	Organization     string   `json:"organization"`
+	Language         string   `json:"language"`
+	FreeStatus       string   `json:"free_status"`
+	LicenseCode      string   `json:"license_code"`
+	LicenseURL       string   `json:"license_url"`
+	VideoStatus      string   `json:"video_status"`
+	VideoSampleCount int      `json:"video_sample_count"`
+	VideoSampleURL   string   `json:"video_sample_url"`
+	VideoEmbedURL    string   `json:"video_embed_url"`
+	VideoAccess      string   `json:"video_access"`
+	Topics           []string `json:"topics"`
+	Evidence         []string `json:"evidence"`
+	Issues           []string `json:"issues"`
+	ReviewNotes      []string `json:"review_notes"`
+	BundleHash       string   `json:"bundle_hash"`
+	FetchedAtMS      int64    `json:"fetched_at_ms"`
+	ReviewStatus     string   `json:"review_status"`
+	ReviewNote       string   `json:"review_note"`
+	ReviewedBy       string   `json:"reviewed_by"`
+	ReviewedAtMS     int64    `json:"reviewed_at_ms"`
+	CreatedAtMS      int64    `json:"created_at_ms"`
+	UpdatedAtMS      int64    `json:"updated_at_ms"`
+	Revision         int64    `json:"revision"`
+}
+
+type LearningResourcePage struct {
+	Items        []LearningResource          `json:"items"`
+	Total        int64                       `json:"total"`
+	Page         int                         `json:"page"`
+	PageSize     int                         `json:"page_size"`
+	Summary      LearningResourceSummary     `json:"summary"`
+	SubjectSpecs []learningaudit.SubjectSpec `json:"subject_specs"`
+}
+
+type LearningResourceUpdate struct {
+	ReviewStatus string `json:"review_status"`
+	ReviewNote   string `json:"review_note"`
+	Revision     int64  `json:"revision"`
+}
+
+type LearningResourceReviewResult struct {
+	ID           string `json:"id"`
+	ReviewStatus string `json:"review_status"`
+	ReviewNote   string `json:"review_note"`
+	ReviewedBy   string `json:"reviewed_by"`
+	ReviewedAtMS int64  `json:"reviewed_at_ms"`
+	Revision     int64  `json:"revision"`
+}
+
+type LearningCatalogResource struct {
+	ID               string   `json:"id"`
+	Provider         string   `json:"provider"`
+	Subject          string   `json:"subject"`
+	Title            string   `json:"title"`
+	Description      string   `json:"description"`
+	URL              string   `json:"url"`
+	ImageURL         string   `json:"image_url"`
+	ResourceType     string   `json:"resource_type"`
+	Organization     string   `json:"organization"`
+	Language         string   `json:"language"`
+	FreeStatus       string   `json:"free_status"`
+	LicenseCode      string   `json:"license_code"`
+	LicenseURL       string   `json:"license_url"`
+	VideoStatus      string   `json:"video_status"`
+	VideoSampleCount int      `json:"video_sample_count"`
+	VideoSampleURL   string   `json:"video_sample_url"`
+	VideoEmbedURL    string   `json:"video_embed_url"`
+	VideoAccess      string   `json:"video_access"`
+	Topics           []string `json:"topics"`
+	FetchedAtMS      int64    `json:"fetched_at_ms"`
+}
+
+type LearningCatalogPage struct {
+	Items        []LearningCatalogResource   `json:"items"`
+	Total        int64                       `json:"total"`
+	Page         int                         `json:"page"`
+	PageSize     int                         `json:"page_size"`
+	SubjectSpecs []learningaudit.SubjectSpec `json:"subject_specs"`
+}
+
+type LearningPlayback struct {
+	ResourceID string `json:"resource_id"`
+	URL        string `json:"url"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+type LearningRoomSource struct {
+	ResourceID    string
+	Provider      string
+	Title         string
+	Description   string
+	ImageURL      string
+	SourcePageURL string
+	Organization  string
+	LicenseCode   string
+	LicenseURL    string
+	MP4URL        string
+}
+
+type LearningPlaybackUnavailableError struct {
+	Reason string
+}
+
+func (e *LearningPlaybackUnavailableError) Error() string {
+	return e.Reason
+}
+
+type learningCollector interface {
+	Run(ctx context.Context, provider string, limit int) (learningaudit.Report, error)
+}
+
+type defaultLearningCollector struct{}
+
+func (defaultLearningCollector) Run(ctx context.Context, provider string, limit int) (learningaudit.Report, error) {
+	client := learningaudit.NewHTTPClient(learningHTTPTimeout)
+	mitURL := strings.TrimSpace(os.Getenv("LEARNING_MIT_URL"))
+	oersiURL := strings.TrimSpace(os.Getenv("LEARNING_OERSI_URL"))
+	userAgent := strings.TrimSpace(os.Getenv("LEARNING_OERSI_USER_AGENT"))
+	sources := make([]learningaudit.Source, 0, 2)
+	if provider == "all" || provider == "mit_learn" {
+		sources = append(sources, learningaudit.NewMITProvider(mitURL, client))
+	}
+	if provider == "all" || provider == "oersi" {
+		sources = append(sources, learningaudit.NewOERSIProvider(oersiURL, userAgent, client))
+	}
+	if len(sources) == 0 {
+		return learningaudit.Report{}, errors.New("unsupported learning provider")
+	}
+	runCtx, cancel := context.WithTimeout(ctx, learningSyncTimeout)
+	defer cancel()
+	return learningaudit.NewService(sources...).Run(runCtx, limit), nil
+}
+
+func normalizeLearningProvider(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "all":
+		return "all", true
+	case "mit", "mit_learn":
+		return "mit_learn", true
+	case "oersi":
+		return "oersi", true
+	default:
+		return "", false
+	}
+}
+
+func learningProviderLabel(provider string) string {
+	switch provider {
+	case "mit_learn":
+		return "MIT Learn"
+	case "oersi":
+		return "OERSI"
+	case "all":
+		return "全部来源"
+	default:
+		return provider
+	}
+}
+
+func learningSyncStatus(report learningaudit.Report) string {
+	if len(report.Sources) == 0 {
+		return "failed"
+	}
+	failedSources := 0
+	for _, source := range report.Sources {
+		if strings.TrimSpace(source.Error) != "" {
+			failedSources++
+		}
+	}
+	if failedSources == len(report.Sources) && len(report.Candidates) == 0 {
+		return "failed"
+	}
+	if failedSources > 0 {
+		return "partial"
+	}
+	return "success"
+}
+
+func learningReportCounts(report learningaudit.Report) (evaluated, shortlisted, needsReview, rejected int64) {
+	for _, source := range report.Sources {
+		evaluated += int64(source.Evaluated)
+		shortlisted += int64(source.Shortlisted)
+		needsReview += int64(source.NeedsReview)
+		rejected += int64(source.Rejected)
+	}
+	return
+}
+
+func learningReportError(report learningaudit.Report) string {
+	messages := make([]string, 0, len(report.Sources))
+	for _, source := range report.Sources {
+		message := strings.TrimSpace(source.Error)
+		if message == "" {
+			continue
+		}
+		entry := learningProviderLabel(source.Provider) + "：" + message
+		duplicate := false
+		for _, existing := range messages {
+			if existing == entry {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			messages = append(messages, entry)
+		}
+	}
+	return limitRunes(strings.Join(messages, "；"), 2000)
+}
+
+func limitRunes(value string, maximum int) string {
+	value = strings.TrimSpace(value)
+	if maximum <= 0 || utf8.RuneCountInString(value) <= maximum {
+		return value
+	}
+	runes := []rune(value)
+	return string(runes[:maximum])
+}
+
+func learningJSONList(items []string) string {
+	if len(items) == 0 {
+		return "[]"
+	}
+	encoded, err := json.Marshal(items)
+	if err != nil {
+		return "[]"
+	}
+	return string(encoded)
+}
+
+func parseLearningJSONList(raw []byte) []string {
+	items := []string{}
+	if len(raw) == 0 {
+		return items
+	}
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return []string{}
+	}
+	return items
+}
+
+func (s *Service) SyncLearningResources(ctx context.Context, actorID string, in LearningSyncInput) (LearningSyncResult, error) {
+	provider, valid := normalizeLearningProvider(in.Provider)
+	if !identifier.MatchString(actorID) || !valid || in.Limit < 1 || in.Limit > learningSyncMaxLimit {
+		return LearningSyncResult{}, ErrInput
+	}
+	jobID := uuid()
+	startedAt := time.Now().UnixMilli()
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO learning_sync_jobs
+ (id,provider,status,limit_per_subject,started_at_ms) VALUES(?,?,'running',?,?)`,
+		jobID, provider, in.Limit, startedAt); err != nil {
+		return LearningSyncResult{}, err
+	}
+	collector := s.learningCollector
+	if collector == nil {
+		collector = defaultLearningCollector{}
+	}
+	report, err := collector.Run(ctx, provider, in.Limit)
+	if err != nil {
+		_, _ = s.finishLearningSyncJob(context.WithoutCancel(ctx), jobID, "failed", 0, 0, 0, 0, 0, err.Error())
+		return LearningSyncResult{}, err
+	}
+	status := learningSyncStatus(report)
+	evaluated, shortlisted, needsReview, rejected := learningReportCounts(report)
+	upserted, err := s.persistLearningReport(ctx, actorID, jobID, provider, in.Limit, status, report)
+	if err != nil {
+		_, _ = s.finishLearningSyncJob(context.WithoutCancel(ctx), jobID, "failed", evaluated, shortlisted, needsReview, rejected, upserted, err.Error())
+		return LearningSyncResult{}, err
+	}
+	message := learningReportError(report)
+	job, err := s.finishLearningSyncJob(context.WithoutCancel(ctx), jobID, status, evaluated, shortlisted, needsReview, rejected, upserted, message)
+	if err != nil {
+		return LearningSyncResult{}, err
+	}
+	sources := append([]learningaudit.SourceSummary(nil), report.Sources...)
+	return LearningSyncResult{Job: job, Sources: sources, Upserted: upserted}, nil
+}
+
+func (s *Service) finishLearningSyncJob(ctx context.Context, jobID, status string, evaluated, shortlisted, needsReview, rejected, upserted int64, message string) (LearningSyncJob, error) {
+	finishCtx, cancel := context.WithTimeout(ctx, learningSyncFinalizeWindow)
+	defer cancel()
+	finishedAt := time.Now().UnixMilli()
+	message = limitRunes(message, 2000)
+	result, err := s.db.ExecContext(finishCtx, `UPDATE learning_sync_jobs
+ SET status=?,evaluated=?,shortlisted=?,needs_review=?,rejected=?,upserted=?,error_message=?,finished_at_ms=?
+ WHERE id=?`,
+		status, evaluated, shortlisted, needsReview, rejected, upserted, message, finishedAt, jobID)
+	if err != nil {
+		return LearningSyncJob{}, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return LearningSyncJob{}, err
+	}
+	if affected != 1 {
+		return LearningSyncJob{}, sql.ErrNoRows
+	}
+	var job LearningSyncJob
+	err = s.db.QueryRowContext(finishCtx, `SELECT id,provider,status,limit_per_subject,evaluated,shortlisted,needs_review,rejected,upserted,error_message,started_at_ms,COALESCE(finished_at_ms,0)
+ FROM learning_sync_jobs WHERE id=?`, jobID).Scan(
+		&job.ID, &job.Provider, &job.Status, &job.LimitPerSubject, &job.Evaluated,
+		&job.Shortlisted, &job.NeedsReview, &job.Rejected, &job.Upserted,
+		&job.ErrorMessage, &job.StartedAtMS, &job.FinishedAtMS,
+	)
+	return job, err
+}
+
+func normalizeLearningCandidate(candidate learningaudit.Candidate, now int64) ([]any, bool) {
+	provider := strings.TrimSpace(candidate.Provider)
+	externalID := limitRunes(candidate.ExternalID, 512)
+	subject := string(candidate.Subject)
+	decision := string(candidate.Decision)
+	title := limitRunes(candidate.Title, 255)
+	resourceURL := limitRunes(candidate.URL, 1024)
+	if provider != "mit_learn" && provider != "oersi" || externalID == "" || title == "" || resourceURL == "" {
+		return nil, false
+	}
+	switch candidate.Subject {
+	case learningaudit.SubjectChinese, learningaudit.SubjectEnglish, learningaudit.SubjectAdvancedMath, learningaudit.SubjectComputerScience:
+	default:
+		return nil, false
+	}
+	switch candidate.Decision {
+	case learningaudit.DecisionShortlist, learningaudit.DecisionNeedsReview, learningaudit.DecisionRejected:
+	default:
+		return nil, false
+	}
+	hash := strings.TrimSpace(candidate.BundleHash)
+	if len(hash) != 64 {
+		return nil, false
+	}
+	fetchedAt := now
+	if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(candidate.FetchedAt)); err == nil {
+		fetchedAt = parsed.UnixMilli()
+	}
+	freeStatus := strings.TrimSpace(candidate.FreeStatus)
+	if freeStatus == "" {
+		freeStatus = "unknown"
+	}
+	videoStatus := strings.TrimSpace(candidate.VideoStatus)
+	if videoStatus == "" {
+		videoStatus = "unknown"
+	}
+	videoAccess := strings.TrimSpace(candidate.VideoAccess)
+	if videoAccess == "" {
+		videoAccess = "unknown"
+	}
+	sampleCount := candidate.VideoSampleCount
+	if sampleCount < 0 {
+		sampleCount = 0
+	}
+	return []any{
+		uuid(),
+		provider,
+		externalID,
+		subject,
+		decision,
+		title,
+		limitRunes(candidate.Description, 1200),
+		resourceURL,
+		limitRunes(candidate.ImageURL, 1024),
+		limitRunes(candidate.ResourceType, 255),
+		limitRunes(candidate.Organization, 255),
+		limitRunes(candidate.Language, 80),
+		limitRunes(freeStatus, 16),
+		limitRunes(candidate.LicenseCode, 64),
+		limitRunes(candidate.LicenseURL, 1024),
+		limitRunes(videoStatus, 24),
+		sampleCount,
+		limitRunes(candidate.VideoSampleURL, 1024),
+		limitRunes(candidate.VideoEmbedURL, 1024),
+		limitRunes(videoAccess, 24),
+		learningJSONList(candidate.Topics),
+		learningJSONList(candidate.Evidence),
+		learningJSONList(candidate.Issues),
+		learningJSONList(candidate.ReviewNotes),
+		hash,
+		fetchedAt,
+		now,
+		now,
+	}, true
+}
+
+const upsertLearningResourceSQL = `INSERT INTO learning_resources(
+ id,provider,external_id,subject,machine_decision,title,description,url,image_url,resource_type,
+ organization,language,free_status,license_code,license_url,video_status,video_sample_count,
+ video_sample_url,video_embed_url,video_access,topics_json,evidence_json,issues_json,review_notes_json,
+ bundle_hash,fetched_at_ms,review_status,review_note,created_at_ms,updated_at_ms,revision
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending','',?,?,1)
+ON DUPLICATE KEY UPDATE
+ revision=revision+IF(
+   bundle_hash<>VALUES(bundle_hash) OR machine_decision<>VALUES(machine_decision)
+   OR organization<>VALUES(organization) OR license_url<>VALUES(license_url)
+   OR video_status<>VALUES(video_status) OR video_sample_count<>VALUES(video_sample_count)
+   OR video_sample_url<>VALUES(video_sample_url) OR video_embed_url<>VALUES(video_embed_url)
+   OR topics_json<>VALUES(topics_json) OR evidence_json<>VALUES(evidence_json)
+   OR issues_json<>VALUES(issues_json) OR review_notes_json<>VALUES(review_notes_json),
+   1,0
+ ),
+ machine_decision=VALUES(machine_decision),
+ title=VALUES(title),
+ description=VALUES(description),
+ url=VALUES(url),
+ image_url=VALUES(image_url),
+ resource_type=VALUES(resource_type),
+ organization=VALUES(organization),
+ language=VALUES(language),
+ free_status=VALUES(free_status),
+ license_code=VALUES(license_code),
+ license_url=VALUES(license_url),
+ video_status=VALUES(video_status),
+ video_sample_count=VALUES(video_sample_count),
+ video_sample_url=VALUES(video_sample_url),
+ video_embed_url=VALUES(video_embed_url),
+ video_access=VALUES(video_access),
+ topics_json=VALUES(topics_json),
+ evidence_json=VALUES(evidence_json),
+ issues_json=VALUES(issues_json),
+ review_notes_json=VALUES(review_notes_json),
+ bundle_hash=VALUES(bundle_hash),
+ fetched_at_ms=VALUES(fetched_at_ms),
+ updated_at_ms=VALUES(updated_at_ms)`
+
+func (s *Service) persistLearningReport(ctx context.Context, actorID, jobID, provider string, limit int, status string, report learningaudit.Report) (int64, error) {
+	var upserted int64
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		statement, err := tx.PrepareContext(ctx, upsertLearningResourceSQL)
+		if err != nil {
+			return err
+		}
+		defer statement.Close()
+		now := time.Now().UnixMilli()
+		for _, candidate := range report.Candidates {
+			args, ok := normalizeLearningCandidate(candidate, now)
+			if !ok {
+				continue
+			}
+			if _, err = statement.ExecContext(ctx, args...); err != nil {
+				return err
+			}
+			upserted++
+		}
+		evaluated, shortlisted, needsReview, rejected := learningReportCounts(report)
+		return writeAudit(ctx, tx, actorID, "learning.sync", jobID, map[string]any{
+			"provider":     provider,
+			"limit":        limit,
+			"status":       status,
+			"evaluated":    evaluated,
+			"shortlisted":  shortlisted,
+			"needs_review": needsReview,
+			"rejected":     rejected,
+			"upserted":     upserted,
+			"sources":      report.Sources,
+			"generated_at": report.GeneratedAt,
+		}, auditMeta{
+			TargetType: "learning_sync",
+			TargetID:   jobID,
+			Reason:     "同步 " + learningProviderLabel(provider),
+			RequestID:  jobID,
+			Result:     status,
+		})
+	})
+	return upserted, err
+}
+
+type learningResourceQuery struct {
+	Keyword      string
+	Subject      string
+	Decision     string
+	ReviewStatus string
+	Provider     string
+	Page         int
+	PageSize     int
+}
+
+func parseLearningResourceQuery(values url.Values) (learningResourceQuery, error) {
+	query := learningResourceQuery{
+		Keyword:      strings.TrimSpace(values.Get("q")),
+		Subject:      strings.TrimSpace(values.Get("subject")),
+		Decision:     strings.TrimSpace(values.Get("decision")),
+		ReviewStatus: strings.TrimSpace(values.Get("review_status")),
+		Page:         1,
+		PageSize:     learningDefaultPageSize,
+	}
+	if utf8.RuneCountInString(query.Keyword) > 100 {
+		return learningResourceQuery{}, ErrInput
+	}
+	switch learningaudit.SubjectCode(query.Subject) {
+	case "", learningaudit.SubjectChinese, learningaudit.SubjectEnglish, learningaudit.SubjectAdvancedMath, learningaudit.SubjectComputerScience:
+	default:
+		return learningResourceQuery{}, ErrInput
+	}
+	switch learningaudit.Decision(query.Decision) {
+	case "", learningaudit.DecisionShortlist, learningaudit.DecisionNeedsReview, learningaudit.DecisionRejected:
+	default:
+		return learningResourceQuery{}, ErrInput
+	}
+	switch query.ReviewStatus {
+	case "", "pending", "approved", "rejected":
+	default:
+		return learningResourceQuery{}, ErrInput
+	}
+	if raw := strings.TrimSpace(values.Get("provider")); raw != "" {
+		normalized, ok := normalizeLearningProvider(raw)
+		if !ok || normalized == "all" {
+			return learningResourceQuery{}, ErrInput
+		}
+		query.Provider = normalized
+	}
+	if raw := strings.TrimSpace(values.Get("page")); raw != "" {
+		page, err := strconv.Atoi(raw)
+		if err != nil || page < 1 || page > learningMaxPage {
+			return learningResourceQuery{}, ErrInput
+		}
+		query.Page = page
+	}
+	if raw := strings.TrimSpace(values.Get("page_size")); raw != "" {
+		size, err := strconv.Atoi(raw)
+		if err != nil || size < 1 || size > learningMaxPageSize {
+			return learningResourceQuery{}, ErrInput
+		}
+		query.PageSize = size
+	}
+	return query, nil
+}
+
+const learningResourceColumns = `id,provider,external_id,subject,machine_decision,title,description,url,image_url,
+ resource_type,organization,language,free_status,license_code,license_url,video_status,video_sample_count,
+ video_sample_url,video_embed_url,video_access,topics_json,evidence_json,issues_json,review_notes_json,
+ bundle_hash,fetched_at_ms,review_status,review_note,reviewed_by,reviewed_at_ms,created_at_ms,updated_at_ms,revision`
+
+func scanLearningResource(scanner rowScanner) (LearningResource, error) {
+	var item LearningResource
+	var topics, evidence, issues, notes []byte
+	var reviewedBy sql.NullString
+	var reviewedAt sql.NullInt64
+	err := scanner.Scan(
+		&item.ID, &item.Provider, &item.ExternalID, &item.Subject, &item.Decision,
+		&item.Title, &item.Description, &item.URL, &item.ImageURL, &item.ResourceType,
+		&item.Organization, &item.Language, &item.FreeStatus, &item.LicenseCode, &item.LicenseURL,
+		&item.VideoStatus, &item.VideoSampleCount, &item.VideoSampleURL, &item.VideoEmbedURL,
+		&item.VideoAccess, &topics, &evidence, &issues, &notes, &item.BundleHash,
+		&item.FetchedAtMS, &item.ReviewStatus, &item.ReviewNote, &reviewedBy, &reviewedAt,
+		&item.CreatedAtMS, &item.UpdatedAtMS, &item.Revision,
+	)
+	if err != nil {
+		return LearningResource{}, err
+	}
+	item.ReviewedBy = reviewedBy.String
+	item.ReviewedAtMS = reviewedAt.Int64
+	item.Topics = parseLearningJSONList(topics)
+	item.Evidence = parseLearningJSONList(evidence)
+	item.Issues = parseLearningJSONList(issues)
+	item.ReviewNotes = parseLearningJSONList(notes)
+	return item, nil
+}
+
+func (s *Service) LearningResources(ctx context.Context, values url.Values) (LearningResourcePage, error) {
+	query, err := parseLearningResourceQuery(values)
+	if err != nil {
+		return LearningResourcePage{}, err
+	}
+	clauses := []string{"1=1"}
+	args := make([]any, 0, 8)
+	if query.Keyword != "" {
+		clauses = append(clauses, "LOCATE(LOWER(?),LOWER(CONCAT_WS(' ',title,organization,external_id,description)))>0")
+		args = append(args, query.Keyword)
+	}
+	if query.Subject != "" {
+		clauses = append(clauses, "subject=?")
+		args = append(args, query.Subject)
+	}
+	if query.Decision != "" {
+		clauses = append(clauses, "machine_decision=?")
+		args = append(args, query.Decision)
+	}
+	if query.ReviewStatus != "" {
+		clauses = append(clauses, "review_status=?")
+		args = append(args, query.ReviewStatus)
+	}
+	if query.Provider != "" {
+		clauses = append(clauses, "provider=?")
+		args = append(args, query.Provider)
+	}
+	where := strings.Join(clauses, " AND ")
+	var total int64
+	if err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM learning_resources WHERE "+where, args...).Scan(&total); err != nil {
+		return LearningResourcePage{}, err
+	}
+	pageArgs := append(append([]any{}, args...), query.PageSize, (query.Page-1)*query.PageSize)
+	rows, err := s.db.QueryContext(ctx, "SELECT "+learningResourceColumns+" FROM learning_resources WHERE "+where+
+		` ORDER BY FIELD(machine_decision,'shortlist','needs_review','rejected'),
+ FIELD(review_status,'pending','approved','rejected'),updated_at_ms DESC,id LIMIT ? OFFSET ?`, pageArgs...)
+	if err != nil {
+		return LearningResourcePage{}, err
+	}
+	defer rows.Close()
+	page := LearningResourcePage{
+		Items:        []LearningResource{},
+		Total:        total,
+		Page:         query.Page,
+		PageSize:     query.PageSize,
+		SubjectSpecs: append([]learningaudit.SubjectSpec(nil), learningaudit.SubjectSpecs...),
+	}
+	for rows.Next() {
+		item, scanErr := scanLearningResource(rows)
+		if scanErr != nil {
+			return LearningResourcePage{}, scanErr
+		}
+		page.Items = append(page.Items, item)
+	}
+	if err = rows.Err(); err != nil {
+		return LearningResourcePage{}, err
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*),
+ COALESCE(SUM(machine_decision='shortlist'),0),
+ COALESCE(SUM(machine_decision='needs_review'),0),
+ COALESCE(SUM(machine_decision='rejected'),0),
+ COALESCE(SUM(review_status='pending'),0),
+ COALESCE(SUM(review_status='approved'),0),
+ COALESCE(SUM(review_status='rejected'),0),
+ COALESCE(SUM(video_status='available'),0)
+ FROM learning_resources`).Scan(
+		&page.Summary.Total, &page.Summary.Shortlisted, &page.Summary.NeedsReview,
+		&page.Summary.Rejected, &page.Summary.PendingReview, &page.Summary.Approved,
+		&page.Summary.ReviewRejected, &page.Summary.VideoAvailable,
+	)
+	if err != nil {
+		return LearningResourcePage{}, err
+	}
+	return page, nil
+}
+
+func (s *Service) PublicLearningResources(ctx context.Context, values url.Values) (LearningCatalogPage, error) {
+	query, err := parseLearningResourceQuery(values)
+	if err != nil {
+		return LearningCatalogPage{}, err
+	}
+	clauses := []string{"review_status='approved'"}
+	args := make([]any, 0, 4)
+	if query.Keyword != "" {
+		clauses = append(clauses, "LOCATE(LOWER(?),LOWER(CONCAT_WS(' ',title,organization,external_id,description)))>0")
+		args = append(args, query.Keyword)
+	}
+	if query.Subject != "" {
+		clauses = append(clauses, "subject=?")
+		args = append(args, query.Subject)
+	}
+	where := strings.Join(clauses, " AND ")
+	var total int64
+	if err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM learning_resources WHERE "+where, args...).Scan(&total); err != nil {
+		return LearningCatalogPage{}, err
+	}
+	pageArgs := append(append([]any{}, args...), query.PageSize, (query.Page-1)*query.PageSize)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,provider,subject,title,description,url,image_url,
+ resource_type,organization,language,free_status,license_code,license_url,video_status,video_sample_count,
+ video_sample_url,video_embed_url,video_access,topics_json,fetched_at_ms
+ FROM learning_resources WHERE `+where+`
+ ORDER BY FIELD(subject,'advanced_math','computer_science','english','chinese'),title,id LIMIT ? OFFSET ?`, pageArgs...)
+	if err != nil {
+		return LearningCatalogPage{}, err
+	}
+	defer rows.Close()
+	page := LearningCatalogPage{
+		Items:        []LearningCatalogResource{},
+		Total:        total,
+		Page:         query.Page,
+		PageSize:     query.PageSize,
+		SubjectSpecs: append([]learningaudit.SubjectSpec(nil), learningaudit.SubjectSpecs...),
+	}
+	for rows.Next() {
+		var item LearningCatalogResource
+		var topics []byte
+		if err = rows.Scan(
+			&item.ID, &item.Provider, &item.Subject, &item.Title, &item.Description,
+			&item.URL, &item.ImageURL, &item.ResourceType, &item.Organization, &item.Language,
+			&item.FreeStatus, &item.LicenseCode, &item.LicenseURL, &item.VideoStatus,
+			&item.VideoSampleCount, &item.VideoSampleURL, &item.VideoEmbedURL, &item.VideoAccess,
+			&topics, &item.FetchedAtMS,
+		); err != nil {
+			return LearningCatalogPage{}, err
+		}
+		item.Topics = parseLearningJSONList(topics)
+		page.Items = append(page.Items, item)
+	}
+	if err = rows.Err(); err != nil {
+		return LearningCatalogPage{}, err
+	}
+	return page, nil
+}
+
+func (s *Service) PublicLearningPlayback(ctx context.Context, resourceID string) (LearningPlayback, error) {
+	if !identifier.MatchString(resourceID) {
+		return LearningPlayback{}, ErrInput
+	}
+	var provider, sampleURL, embedURL string
+	if err := s.db.QueryRowContext(ctx, `SELECT provider,video_sample_url,video_embed_url
+ FROM learning_resources WHERE id=? AND review_status='approved'`, resourceID).Scan(
+		&provider, &sampleURL, &embedURL,
+	); err != nil {
+		return LearningPlayback{}, err
+	}
+	if mp4URL := learningaudit.NormalizeMP4URL(sampleURL); mp4URL != "" {
+		return LearningPlayback{ResourceID: resourceID, URL: mp4URL}, nil
+	}
+	if provider == "mit_learn" {
+		client := learningaudit.NewHTTPClient(learningHTTPTimeout)
+		var resolveErr error
+		for _, candidate := range []string{sampleURL, embedURL} {
+			if !learningaudit.CanResolveMITOCWPage(candidate) {
+				continue
+			}
+			mp4URL, err := learningaudit.ResolveMITOCWMP4(ctx, client, candidate)
+			if err != nil {
+				resolveErr = err
+				slog.Warn("learning playback resolve failed", "resource_id", resourceID, "provider", provider, "error", err)
+				continue
+			}
+			if mp4URL != "" {
+				if _, updateErr := s.db.ExecContext(ctx,
+					`UPDATE learning_resources SET video_sample_url=?,video_access='direct'
+ WHERE id=? AND review_status='approved'`, mp4URL, resourceID,
+				); updateErr != nil {
+					slog.Warn("cache learning playback url failed", "resource_id", resourceID, "error", updateErr)
+				}
+				return LearningPlayback{ResourceID: resourceID, URL: mp4URL}, nil
+			}
+		}
+		if resolveErr != nil {
+			return LearningPlayback{
+				ResourceID: resourceID,
+				Reason:     "暂时无法解析此课程的 MP4 视频，请稍后重试",
+			}, nil
+		}
+	}
+	return LearningPlayback{
+		ResourceID: resourceID,
+		Reason:     "该课程暂未提供可直接播放的 MP4 文件",
+	}, nil
+}
+
+func (s *Service) LearningRoomSource(ctx context.Context, resourceID string) (LearningRoomSource, error) {
+	if !identifier.MatchString(resourceID) {
+		return LearningRoomSource{}, ErrInput
+	}
+	var source LearningRoomSource
+	if err := s.db.QueryRowContext(ctx, `SELECT provider,title,description,url,image_url,organization,license_code,license_url
+ FROM learning_resources WHERE id=? AND review_status='approved'`, resourceID).Scan(
+		&source.Provider, &source.Title, &source.Description, &source.SourcePageURL, &source.ImageURL,
+		&source.Organization, &source.LicenseCode, &source.LicenseURL,
+	); err != nil {
+		return LearningRoomSource{}, err
+	}
+	playback, err := s.PublicLearningPlayback(ctx, resourceID)
+	if err != nil {
+		return LearningRoomSource{}, err
+	}
+	if playback.URL == "" {
+		reason := strings.TrimSpace(playback.Reason)
+		if reason == "" {
+			reason = "该课程暂未提供可直接播放的 MP4 文件"
+		}
+		return LearningRoomSource{}, &LearningPlaybackUnavailableError{Reason: reason}
+	}
+	source.ResourceID = resourceID
+	source.MP4URL = playback.URL
+	return source, nil
+}
+
+func (s *Service) LearningSyncJobs(ctx context.Context) (LearningSyncJobPage, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,provider,status,limit_per_subject,evaluated,shortlisted,
+ needs_review,rejected,upserted,error_message,started_at_ms,COALESCE(finished_at_ms,0)
+ FROM learning_sync_jobs ORDER BY started_at_ms DESC,id DESC LIMIT 20`)
+	if err != nil {
+		return LearningSyncJobPage{}, err
+	}
+	defer rows.Close()
+	page := LearningSyncJobPage{Items: []LearningSyncJob{}}
+	for rows.Next() {
+		var job LearningSyncJob
+		if err = rows.Scan(
+			&job.ID, &job.Provider, &job.Status, &job.LimitPerSubject, &job.Evaluated,
+			&job.Shortlisted, &job.NeedsReview, &job.Rejected, &job.Upserted,
+			&job.ErrorMessage, &job.StartedAtMS, &job.FinishedAtMS,
+		); err != nil {
+			return LearningSyncJobPage{}, err
+		}
+		page.Items = append(page.Items, job)
+	}
+	return page, rows.Err()
+}
+
+func (s *Service) UpdateLearningResource(ctx context.Context, actorID, resourceID string, in LearningResourceUpdate) (LearningResourceReviewResult, error) {
+	in.ReviewStatus = strings.TrimSpace(in.ReviewStatus)
+	in.ReviewNote = strings.TrimSpace(in.ReviewNote)
+	if !identifier.MatchString(actorID) || !identifier.MatchString(resourceID) || in.Revision < 1 ||
+		utf8.RuneCountInString(in.ReviewNote) > 1000 {
+		return LearningResourceReviewResult{}, ErrInput
+	}
+	switch in.ReviewStatus {
+	case "pending", "approved", "rejected":
+	default:
+		return LearningResourceReviewResult{}, ErrInput
+	}
+	var result LearningResourceReviewResult
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		var title, previousStatus, previousNote string
+		var previousRevision int64
+		if err := tx.QueryRowContext(ctx, `SELECT title,review_status,review_note,revision
+ FROM learning_resources WHERE id=? FOR UPDATE`, resourceID).Scan(
+			&title, &previousStatus, &previousNote, &previousRevision,
+		); err != nil {
+			return err
+		}
+		if previousRevision != in.Revision {
+			return ErrConflict
+		}
+		now := time.Now().UnixMilli()
+		var reviewedBy any = actorID
+		var reviewedAt any = now
+		reviewedByText := actorID
+		reviewedAtValue := now
+		if in.ReviewStatus == "pending" {
+			reviewedBy = nil
+			reviewedAt = nil
+			reviewedByText = ""
+			reviewedAtValue = 0
+		}
+		updated, err := tx.ExecContext(ctx, `UPDATE learning_resources
+ SET review_status=?,review_note=?,reviewed_by=?,reviewed_at_ms=?,updated_at_ms=?,revision=revision+1
+ WHERE id=? AND revision=?`, in.ReviewStatus, in.ReviewNote, reviewedBy, reviewedAt, now, resourceID, in.Revision)
+		if err != nil {
+			return err
+		}
+		affected, err := updated.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected != 1 {
+			return ErrConflict
+		}
+		nextRevision := previousRevision + 1
+		requestID := uuid()
+		if err = writeAudit(ctx, tx, actorID, "learning_resource.review", resourceID, map[string]any{
+			"title":         title,
+			"review_status": in.ReviewStatus,
+			"review_note":   in.ReviewNote,
+			"revision":      nextRevision,
+		}, auditMeta{
+			TargetType: "learning_resource",
+			TargetID:   resourceID,
+			Reason:     in.ReviewNote,
+			RequestID:  requestID,
+			Before: map[string]any{
+				"review_status": previousStatus,
+				"review_note":   previousNote,
+				"revision":      previousRevision,
+			},
+			After: map[string]any{
+				"review_status": in.ReviewStatus,
+				"review_note":   in.ReviewNote,
+				"revision":      nextRevision,
+			},
+		}); err != nil {
+			return err
+		}
+		result = LearningResourceReviewResult{
+			ID:           resourceID,
+			ReviewStatus: in.ReviewStatus,
+			ReviewNote:   in.ReviewNote,
+			ReviewedBy:   reviewedByText,
+			ReviewedAtMS: reviewedAtValue,
+			Revision:     nextRevision,
+		}
+		return nil
+	})
+	if err != nil {
+		return LearningResourceReviewResult{}, err
+	}
+	return result, nil
+}
