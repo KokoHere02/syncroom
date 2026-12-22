@@ -38,6 +38,7 @@ var providers = map[string]providerSpec{
 	"internet_archive": {Label: "Internet Archive", Hosts: []string{"archive.org"}},
 	"blender":          {Label: "Blender Open Movies", Hosts: []string{"blender.org"}},
 	"maccms":           {Label: "CMS 采集源", Hosts: nil},
+	"learning":         {Label: "学习资源", Hosts: nil},
 }
 
 func providerLabel(provider string) string {
@@ -48,6 +49,9 @@ func providerLabel(provider string) string {
 }
 
 func hostAllowed(provider, host string) bool {
+	if provider == "learning" {
+		return strings.TrimSpace(host) != ""
+	}
 	spec, ok := providers[provider]
 	if !ok {
 		return false

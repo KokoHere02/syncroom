@@ -67,6 +67,7 @@ type Service struct {
 	cmsCacheMu           sync.Mutex
 	cmsCache             map[string]cmsCacheEntry
 	cmsDynamicLocks      sync.Map
+	learningLocks        sync.Map
 }
 
 // New creates the playback service using environment configuration for ffprobe.

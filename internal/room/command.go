@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -36,6 +37,7 @@ var (
 	ErrPaused = &Fault{"JOIN_PAUSED", "房主已暂停新成员加入", 409}
 )
 var uuidPattern = regexp.MustCompile("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+var learningRoomMu sync.Mutex
 
 func newID() string {
 	var b [16]byte
@@ -229,6 +231,35 @@ func (s *Service) Create(ctx context.Context, actor string, c Command) (Ack, err
 	}
 	return Ack{Type: "ack", ID: c.ID, RoomID: id, Seq: 1, SettingsVersion: 1}, tx.Commit()
 }
+
+func (s *Service) EnsureLearningRoom(ctx context.Context, actor, playbackResourceID, name string, capacity int32) (string, error) {
+	name = strings.TrimSpace(name)
+	if !uuidPattern.MatchString(actor) || !uuidPattern.MatchString(playbackResourceID) ||
+		name == "" || utf8.RuneCountInString(name) > 100 || capacity < 1 {
+		return "", ErrInput
+	}
+	learningRoomMu.Lock()
+	defer learningRoomMu.Unlock()
+	var existing string
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM rooms
+ WHERE owner_id=? AND playback_resource_id=? AND status='active'
+ ORDER BY created_at_ms,id LIMIT 1`, actor, playbackResourceID).Scan(&existing)
+	if err == nil {
+		return existing, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	ack, err := s.Create(ctx, actor, Command{
+		ID: newID(), Type: "room.create", PlaybackResourceID: playbackResourceID,
+		Settings: Settings{Name: name, Capacity: capacity, JoinPolicy: "invite_only"},
+	})
+	if err != nil {
+		return "", err
+	}
+	return ack.RoomID, nil
+}
+
 func checkWatch(ctx context.Context, q *roomdb.Queries, actor, id, resource string) error {
 	_, err := lockedVideo(ctx, q, actor, id, resource)
 	return err

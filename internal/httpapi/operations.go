@@ -14,6 +14,7 @@ import (
 	"syncroom/internal/auth"
 	"syncroom/internal/catalog"
 	"syncroom/internal/operations"
+	"syncroom/internal/playback"
 	"syncroom/internal/room"
 )
 
@@ -44,6 +45,8 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 			data, e := fn(r, u)
 			var dbErr *mysql.MySQLError
 			var roomErr *room.Fault
+			var playbackErr *playback.Fault
+			var learningErr *operations.LearningPlaybackUnavailableError
 			switch {
 			case e == nil:
 				if data == nil {
@@ -67,6 +70,10 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 				sendCodedError(w, 400, "VALIDATION_FAILED", "请检查填写的内容")
 			case errors.Is(e, sql.ErrNoRows):
 				sendCodedError(w, 404, "NOT_FOUND", "记录不存在或无权访问")
+			case errors.As(e, &learningErr):
+				sendCodedError(w, 422, "LEARNING_VIDEO_UNAVAILABLE", learningErr.Reason)
+			case errors.As(e, &playbackErr):
+				sendCodedError(w, playbackErr.Status, playbackErr.Code, playbackErr.Message)
 			case errors.Is(e, operations.ErrConflict), errors.As(e, &dbErr) && dbErr.Number == 1062:
 				sendCodedError(w, 409, "REVISION_CONFLICT", "记录已变更或名称重复，请刷新后重试")
 			case errors.Is(e, operations.ErrRate):
@@ -116,6 +123,35 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 			return map[string]string{"status": "accepted"}, a.media.SyncTMDB(r.Context(), catalog.WorkType(in.Type), in.Pages)
 		}
 		return nil, errBody
+	})
+	route("GET", "/admin/learning-resources", "staff", func(r *http.Request, u auth.Identity) (any, error) {
+		return a.ops.LearningResources(r.Context(), r.URL.Query())
+	})
+	route("GET", "/learning-resources", "public", func(r *http.Request, u auth.Identity) (any, error) {
+		return a.ops.PublicLearningResources(r.Context(), r.URL.Query())
+	})
+	route("GET", "/learning-resources/{id}/playback", "public", func(r *http.Request, u auth.Identity) (any, error) {
+		return a.ops.PublicLearningPlayback(r.Context(), chi.URLParam(r, "id"))
+	})
+	route("POST", "/learning-resources/{id}/room", "user", func(r *http.Request, u auth.Identity) (any, error) {
+		return a.openLearningRoom(r.Context(), u.ID, chi.URLParam(r, "id"))
+	})
+	route("GET", "/admin/learning-sync-jobs", "staff", func(r *http.Request, u auth.Identity) (any, error) {
+		return a.ops.LearningSyncJobs(r.Context())
+	})
+	route("POST", "/admin/learning-sync", "staff", func(r *http.Request, u auth.Identity) (any, error) {
+		var in operations.LearningSyncInput
+		if decodeOp(r, &in) != nil {
+			return nil, errBody
+		}
+		return a.ops.SyncLearningResources(r.Context(), u.ID, in)
+	})
+	route("PATCH", "/admin/learning-resources/{id}", "staff", func(r *http.Request, u auth.Identity) (any, error) {
+		var in operations.LearningResourceUpdate
+		if decodeOp(r, &in) != nil {
+			return nil, errBody
+		}
+		return a.ops.UpdateLearningResource(r.Context(), u.ID, chi.URLParam(r, "id"), in)
 	})
 	route("POST", "/admin/terms", "staff", func(r *http.Request, u auth.Identity) (any, error) {
 		var in operations.Term
