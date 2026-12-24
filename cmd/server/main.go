@@ -173,7 +173,9 @@ func run(ctx context.Context, addr string) error {
 		workerCtx, cancel := context.WithCancel(ctx)
 		done := make(chan struct{})
 		go func() { defer close(done); media.RecoverChecks(workerCtx) }()
-		defer func() { cancel(); <-done }()
+		syncDone := make(chan struct{})
+		go func() { defer close(syncDone); media.RunCatalogSync(workerCtx) }()
+		defer func() { cancel(); <-done; <-syncDone }()
 	}
 	var ops *operations.Service
 	var playbacks *playback.Service

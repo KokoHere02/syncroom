@@ -128,18 +128,6 @@ type Home struct {
 	Sections []HomeSection `json:"sections"`
 }
 
-type CatalogSyncJob struct {
-	ID            string `json:"id"`
-	Provider      string `json:"provider"`
-	WorkType      string `json:"work_type"`
-	Status        string `json:"status"`
-	PagesDone     int    `json:"pages_done"`
-	WorksUpserted int    `json:"works_upserted"`
-	ErrorMessage  string `json:"error_message"`
-	StartedAtMS   int64  `json:"started_at_ms"`
-	FinishedAtMS  int64  `json:"finished_at_ms"`
-}
-
 func (s *Service) Discover(ctx context.Context, f DiscoverFilter) (WorkPage, error) {
 	if f.Page < 1 || f.Page > 100000 || utf8.RuneCountInString(f.Keyword) > 256 ||
 		utf8.RuneCountInString(f.Genre) > 64 || utf8.RuneCountInString(f.Region) > 32 || utf8.RuneCountInString(f.Sort) > 24 {
@@ -460,104 +448,32 @@ func episodePlaybackSummary(r catalogdb.ListCatalogEpisodePlaybackResourcesRow) 
 	}
 }
 
-func (s *Service) CatalogSyncJobs(ctx context.Context) ([]CatalogSyncJob, error) {
-	rows, err := s.q.ListCatalogSyncJobs(ctx)
-	if err != nil {
-		return nil, err
-	}
-	jobs := make([]CatalogSyncJob, 0, len(rows))
-	for _, row := range rows {
-		finishedAtMS := int64(0)
-		if row.FinishedAtMs.Valid {
-			finishedAtMS = row.FinishedAtMs.Int64
-		}
-		jobs = append(jobs, CatalogSyncJob{
-			ID: row.ID, Provider: row.Provider, WorkType: row.WorkType, Status: row.Status,
-			PagesDone: int(row.PagesDone), WorksUpserted: int(row.WorksUpserted),
-			ErrorMessage: row.ErrorMessage, StartedAtMS: row.StartedAtMs, FinishedAtMS: finishedAtMS,
-		})
-	}
-	return jobs, nil
-}
-
 type importClient struct {
 	http *http.Client
 	tmdb string
+}
+
+type upstreamHTTPError struct {
+	StatusCode int
+}
+
+func (e upstreamHTTPError) Error() string {
+	return fmt.Sprintf("upstream returned status %d", e.StatusCode)
 }
 
 func newImportClient(tmdbToken string) importClient {
 	return importClient{http: &http.Client{Timeout: 15 * time.Second}, tmdb: strings.TrimSpace(tmdbToken)}
 }
 
-func (s *Service) SyncTMDB(ctx context.Context, workType WorkType, maxPages int) error {
-	if workType != WorkMovie && workType != WorkTV && workType != WorkAnime || maxPages < 1 || maxPages > 500 || s.importer.tmdb == "" {
-		return ErrInput
-	}
-	jobID := newImportID()
-	now := time.Now().UnixMilli()
-	if err := s.q.CreateCatalogSyncJob(ctx, catalogdb.CreateCatalogSyncJobParams{
-		ID: jobID, Provider: "tmdb", WorkType: string(workType), StartedAtMs: now,
-	}); err != nil {
-		return err
-	}
-	pageNo, upserted := 0, 0
-	err := func() error {
-		for pageNo < maxPages {
-			pageNo++
-			entries, err := s.importer.fetchTMDBDiscover(ctx, workType, pageNo)
-			if err != nil {
-				return err
-			}
-			for _, entry := range entries {
-				if err := s.importWork(ctx, entry); err != nil {
-					return err
-				}
-				upserted++
-			}
-			if len(entries) == 0 {
-				break
-			}
-		}
-		return nil
-	}()
-	return s.finishSyncJob(ctx, jobID, err, pageNo, upserted)
-}
+type importOutcome int
 
-func (s *Service) SyncAniList(ctx context.Context, maxPages int) error {
-	if maxPages < 1 || maxPages > 500 {
-		return ErrInput
-	}
-	jobID := newImportID()
-	now := time.Now().UnixMilli()
-	if err := s.q.CreateCatalogSyncJob(ctx, catalogdb.CreateCatalogSyncJobParams{
-		ID: jobID, Provider: "anilist", WorkType: "anime", StartedAtMs: now,
-	}); err != nil {
-		return err
-	}
-	pageNo, upserted := 0, 0
-	err := func() error {
-		for pageNo < maxPages {
-			pageNo++
-			entries, err := s.importer.fetchAniListPage(ctx, pageNo)
-			if err != nil {
-				return err
-			}
-			for _, entry := range entries {
-				if err := s.importWork(ctx, entry); err != nil {
-					return err
-				}
-				upserted++
-			}
-			if len(entries) < 50 {
-				break
-			}
-		}
-		return nil
-	}()
-	return s.finishSyncJob(ctx, jobID, err, pageNo, upserted)
-}
+const (
+	importSkipped importOutcome = iota
+	importCreated
+	importUpdated
+)
 
-func (s *Service) importWork(ctx context.Context, entry importedWork) error {
+func (s *Service) importWork(ctx context.Context, entry importedWork) (importOutcome, error) {
 	entry.Title = normalizeTitle(entry.Title)
 	entry.OriginalTitle = normalizeTitle(entry.OriginalTitle)
 	entry.Overview = strings.TrimSpace(entry.Overview)
@@ -566,18 +482,20 @@ func (s *Service) importWork(ctx context.Context, entry importedWork) error {
 	entry.SourceURL = trimURL(entry.SourceURL)
 	entry.GenreNames = normalizeGenreNames(entry.GenreNames)
 	if entry.Provider == "" || entry.ExternalID == "" || entry.Title == "" || utf8.RuneCountInString(entry.Title) > 200 {
-		return nil
+		return importSkipped, nil
 	}
 	now := time.Now().UnixMilli()
 	existing, err := s.q.FindCatalogWorkByExternalID(ctx, catalogdb.FindCatalogWorkByExternalIDParams{
 		Provider: entry.Provider, ExternalID: entry.ExternalID,
 	})
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
+		return importSkipped, err
 	}
 	id := existing.ID
+	outcome := importUpdated
 	if errors.Is(err, sql.ErrNoRows) {
 		id = newImportID()
+		outcome = importCreated
 		if err = s.q.CreateCatalogWork(ctx, catalogdb.CreateCatalogWorkParams{
 			ID: id, WorkType: string(entry.WorkType), Title: entry.Title, OriginalTitle: entry.OriginalTitle,
 			Overview: entry.Overview, ReleaseYear: sqlInt32(entry.ReleaseYear), PosterUrl: entry.PosterURL,
@@ -587,7 +505,7 @@ func (s *Service) importWork(ctx context.Context, entry importedWork) error {
 			EpisodeCount: int32(entry.EpisodeCount), AliasNames: entry.AliasNames,
 			UpdatedAtMs: now, CreatedAtMs: now,
 		}); err != nil {
-			return err
+			return importSkipped, err
 		}
 	} else if err = s.q.UpdateCatalogWork(ctx, catalogdb.UpdateCatalogWorkParams{
 		Title: entry.Title, OriginalTitle: entry.OriginalTitle, Overview: entry.Overview,
@@ -597,25 +515,19 @@ func (s *Service) importWork(ctx context.Context, entry importedWork) error {
 		ReleaseDate: sqlDate(entry.ReleaseDate), EpisodeCount: int32(entry.EpisodeCount),
 		AliasNames: entry.AliasNames, UpdatedAtMs: now, ID: id,
 	}); err != nil {
-		return err
+		return importSkipped, err
 	}
-	return s.q.BindCatalogExternalID(ctx, catalogdb.BindCatalogExternalIDParams{
-		WorkID: id, Provider: entry.Provider, ExternalID: entry.ExternalID, SourceUrl: entry.SourceURL,
-	})
-}
-
-func (s *Service) finishSyncJob(ctx context.Context, jobID string, cause error, pages, works int) error {
-	status, message := "success", ""
-	if cause != nil {
-		status, message = "failed", cause.Error()
-		if len(message) > 500 {
-			message = message[:500]
+	if entry.WorkType == string(WorkAnime) {
+		if err := s.q.PromoteCatalogWorkToAnime(ctx, id); err != nil {
+			return importSkipped, err
 		}
 	}
-	return s.q.FinishCatalogSyncJob(ctx, catalogdb.FinishCatalogSyncJobParams{
-		Status: status, PagesDone: int32(pages), WorksUpserted: int32(works), ErrorMessage: message,
-		FinishedAtMs: sqlInt64(time.Now().UnixMilli()), ID: jobID,
-	})
+	if err := s.q.BindCatalogExternalID(ctx, catalogdb.BindCatalogExternalIDParams{
+		WorkID: id, Provider: entry.Provider, ExternalID: entry.ExternalID, SourceUrl: entry.SourceURL,
+	}); err != nil {
+		return importSkipped, err
+	}
+	return outcome, nil
 }
 
 type importedWork struct {
@@ -628,25 +540,7 @@ type importedWork struct {
 }
 
 type tmdbListResponse struct {
-	Results []struct {
-		ID               int      `json:"id"`
-		Title            string   `json:"title"`
-		Name             string   `json:"name"`
-		Original         string   `json:"original_title"`
-		OriginalName     string   `json:"original_name"`
-		Overview         string   `json:"overview"`
-		Date             string   `json:"release_date"`
-		FirstDate        string   `json:"first_air_date"`
-		Poster           string   `json:"poster_path"`
-		Backdrop         string   `json:"backdrop_path"`
-		Popularity       float64  `json:"popularity"`
-		Rating           float64  `json:"vote_average"`
-		GenreIDs         []int    `json:"genre_ids"`
-		Status           string   `json:"status"`
-		OriginCountry    []string `json:"origin_country"`
-		OriginalLanguage string   `json:"original_language"`
-		EpisodeCount     int      `json:"number_of_episodes"`
-	} `json:"results"`
+	Results []tmdbListItem `json:"results"`
 }
 
 func (c importClient) fetchTMDBDiscover(ctx context.Context, workType WorkType, pageNo int) ([]importedWork, error) {
@@ -669,8 +563,36 @@ func (c importClient) fetchTMDBDiscover(ctx context.Context, workType WorkType, 
 	if err := c.decode(req, &data); err != nil {
 		return nil, err
 	}
-	entries := make([]importedWork, 0, len(data.Results))
-	for _, row := range data.Results {
+	return tmdbEntries(data.Results, workType), nil
+}
+
+type tmdbListItem struct {
+	ID               int      `json:"id"`
+	Title            string   `json:"title"`
+	Name             string   `json:"name"`
+	Original         string   `json:"original_title"`
+	OriginalName     string   `json:"original_name"`
+	Overview         string   `json:"overview"`
+	Date             string   `json:"release_date"`
+	FirstDate        string   `json:"first_air_date"`
+	Poster           string   `json:"poster_path"`
+	Backdrop         string   `json:"backdrop_path"`
+	Popularity       float64  `json:"popularity"`
+	Rating           float64  `json:"vote_average"`
+	GenreIDs         []int    `json:"genre_ids"`
+	Status           string   `json:"status"`
+	OriginCountry    []string `json:"origin_country"`
+	OriginalLanguage string   `json:"original_language"`
+	EpisodeCount     int      `json:"number_of_episodes"`
+}
+
+func tmdbEntries(rows []tmdbListItem, workType WorkType) []importedWork {
+	entries := make([]importedWork, 0, len(rows))
+	sourceType := string(workType)
+	if workType == WorkAnime {
+		sourceType = string(WorkTV)
+	}
+	for _, row := range rows {
 		title, original, date := row.Title, row.Original, row.Date
 		if workType == WorkTV || workType == WorkAnime {
 			title, original, date = row.Name, row.OriginalName, row.FirstDate
@@ -692,7 +614,7 @@ func (c importClient) fetchTMDBDiscover(ctx context.Context, workType WorkType, 
 			ReleaseDate: date, EpisodeCount: row.EpisodeCount,
 		})
 	}
-	return entries, nil
+	return entries
 }
 
 type anilistResponse struct {
@@ -769,7 +691,7 @@ func (c importClient) decode(req *http.Request, dst any) error {
 	}
 	defer response.Body.Close()
 	if response.StatusCode/100 != 2 {
-		return fmt.Errorf("upstream returned status %d", response.StatusCode)
+		return upstreamHTTPError{StatusCode: response.StatusCode}
 	}
 	decoder := json.NewDecoder(io.LimitReader(response.Body, 8<<20))
 	return decoder.Decode(dst)

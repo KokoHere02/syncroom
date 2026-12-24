@@ -453,13 +453,22 @@ CREATE TABLE IF NOT EXISTS catalog_sync_jobs (
   id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
   provider VARCHAR(16) NOT NULL,
   work_type VARCHAR(16) NOT NULL,
-  status VARCHAR(16) NOT NULL CHECK (status IN ('running','success','failed')),
+  mode VARCHAR(16) NOT NULL DEFAULT 'discover' CHECK (mode IN ('discover','search')),
+  search_query VARCHAR(100) NOT NULL DEFAULT '',
+  sort_key VARCHAR(24) NOT NULL DEFAULT 'popularity',
+  filters_json VARCHAR(512) NOT NULL DEFAULT '{}',
+  status VARCHAR(16) NOT NULL CHECK (status IN ('queued','running','success','failed')),
+  pages_requested INT NOT NULL DEFAULT 1,
   pages_done INT NOT NULL DEFAULT 0,
+  items_scanned INT NOT NULL DEFAULT 0,
   works_upserted INT NOT NULL DEFAULT 0,
+  works_created INT NOT NULL DEFAULT 0,
+  works_updated INT NOT NULL DEFAULT 0,
   error_message VARCHAR(500) NOT NULL DEFAULT '',
   started_at_ms BIGINT NOT NULL,
   finished_at_ms BIGINT NULL,
-  INDEX idx_catalog_sync_provider (provider,started_at_ms)
+  INDEX idx_catalog_sync_provider (provider,started_at_ms),
+  INDEX idx_catalog_sync_status (status,started_at_ms)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS learning_resources (

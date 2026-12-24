@@ -63,11 +63,12 @@ type Service struct {
 	sample   string
 	locks    [128]sync.Mutex
 	importer importClient
+	syncJobs chan string
 }
 
 func New(db *sql.DB, store objectStore, maxBytes int64, sample string) *Service {
 	return &Service{db: db, q: catalogdb.New(db), store: store, maxBytes: maxBytes, sample: sample,
-		importer: newImportClient(os.Getenv("TMDB_ACCESS_TOKEN"))}
+		importer: newImportClient(os.Getenv("TMDB_ACCESS_TOKEN")), syncJobs: make(chan string, 64)}
 }
 
 type Metadata struct {

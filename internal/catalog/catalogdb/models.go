@@ -32,15 +32,23 @@ type CatalogSeason struct {
 }
 
 type CatalogSyncJob struct {
-	ID            string
-	Provider      string
-	WorkType      string
-	Status        string
-	PagesDone     int32
-	WorksUpserted int32
-	ErrorMessage  string
-	StartedAtMs   int64
-	FinishedAtMs  sql.NullInt64
+	ID             string
+	Provider       string
+	WorkType       string
+	Mode           string
+	SearchQuery    string
+	SortKey        string
+	FiltersJson    string
+	Status         string
+	PagesRequested int32
+	PagesDone      int32
+	ItemsScanned   int32
+	WorksUpserted  int32
+	WorksCreated   int32
+	WorksUpdated   int32
+	ErrorMessage   string
+	StartedAtMs    int64
+	FinishedAtMs   sql.NullInt64
 }
 
 type CatalogWork struct {

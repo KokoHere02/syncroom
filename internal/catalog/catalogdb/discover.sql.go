@@ -33,16 +33,36 @@ func (q *Queries) BindCatalogExternalID(ctx context.Context, arg BindCatalogExte
 	return err
 }
 
+const claimCatalogSyncJob = `-- name: ClaimCatalogSyncJob :execrows
+UPDATE catalog_sync_jobs
+SET status='running'
+WHERE id=? AND status='queued'
+`
+
+func (q *Queries) ClaimCatalogSyncJob(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, claimCatalogSyncJob, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const createCatalogSyncJob = `-- name: CreateCatalogSyncJob :exec
-INSERT INTO catalog_sync_jobs (id,provider,work_type,status,started_at_ms)
-VALUES (?, ?, ?, 'running', ?)
+INSERT INTO catalog_sync_jobs
+  (id,provider,work_type,mode,search_query,sort_key,filters_json,status,pages_requested,started_at_ms)
+VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
 `
 
 type CreateCatalogSyncJobParams struct {
-	ID          string
-	Provider    string
-	WorkType    string
-	StartedAtMs int64
+	ID             string
+	Provider       string
+	WorkType       string
+	Mode           string
+	SearchQuery    string
+	SortKey        string
+	FiltersJson    string
+	PagesRequested int32
+	StartedAtMs    int64
 }
 
 func (q *Queries) CreateCatalogSyncJob(ctx context.Context, arg CreateCatalogSyncJobParams) error {
@@ -50,6 +70,11 @@ func (q *Queries) CreateCatalogSyncJob(ctx context.Context, arg CreateCatalogSyn
 		arg.ID,
 		arg.Provider,
 		arg.WorkType,
+		arg.Mode,
+		arg.SearchQuery,
+		arg.SortKey,
+		arg.FiltersJson,
+		arg.PagesRequested,
 		arg.StartedAtMs,
 	)
 	return err
@@ -108,6 +133,25 @@ func (q *Queries) CreateCatalogWork(ctx context.Context, arg CreateCatalogWorkPa
 	return err
 }
 
+const failInterruptedCatalogSyncJobs = `-- name: FailInterruptedCatalogSyncJobs :execrows
+UPDATE catalog_sync_jobs
+SET status='failed', error_message=?, finished_at_ms=?
+WHERE status='running'
+`
+
+type FailInterruptedCatalogSyncJobsParams struct {
+	ErrorMessage string
+	FinishedAtMs sql.NullInt64
+}
+
+func (q *Queries) FailInterruptedCatalogSyncJobs(ctx context.Context, arg FailInterruptedCatalogSyncJobsParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, failInterruptedCatalogSyncJobs, arg.ErrorMessage, arg.FinishedAtMs)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const findCatalogWorkByExternalID = `-- name: FindCatalogWorkByExternalID :one
 SELECT w.id, w.work_type, w.title, w.original_title, w.overview, w.release_year, w.poster_url, w.backdrop_url, w.popularity, w.rating, w.genre_names, w.source_url, w.region, w.air_status, w.release_date, w.episode_count, w.alias_names, w.updated_at_ms, w.created_at_ms FROM catalog_works w
 JOIN catalog_external_ids e ON e.work_id=w.id
@@ -148,14 +192,17 @@ func (q *Queries) FindCatalogWorkByExternalID(ctx context.Context, arg FindCatal
 
 const finishCatalogSyncJob = `-- name: FinishCatalogSyncJob :exec
 UPDATE catalog_sync_jobs
-SET status=?, pages_done=?, works_upserted=?, error_message=?, finished_at_ms=?
+SET status=?, pages_done=?, items_scanned=?, works_upserted=?, works_created=?, works_updated=?, error_message=?, finished_at_ms=?
 WHERE id=?
 `
 
 type FinishCatalogSyncJobParams struct {
 	Status        string
 	PagesDone     int32
+	ItemsScanned  int32
 	WorksUpserted int32
+	WorksCreated  int32
+	WorksUpdated  int32
 	ErrorMessage  string
 	FinishedAtMs  sql.NullInt64
 	ID            string
@@ -165,12 +212,44 @@ func (q *Queries) FinishCatalogSyncJob(ctx context.Context, arg FinishCatalogSyn
 	_, err := q.db.ExecContext(ctx, finishCatalogSyncJob,
 		arg.Status,
 		arg.PagesDone,
+		arg.ItemsScanned,
 		arg.WorksUpserted,
+		arg.WorksCreated,
+		arg.WorksUpdated,
 		arg.ErrorMessage,
 		arg.FinishedAtMs,
 		arg.ID,
 	)
 	return err
+}
+
+const getCatalogSyncJob = `-- name: GetCatalogSyncJob :one
+SELECT id, provider, work_type, mode, search_query, sort_key, filters_json, status, pages_requested, pages_done, items_scanned, works_upserted, works_created, works_updated, error_message, started_at_ms, finished_at_ms FROM catalog_sync_jobs WHERE id=?
+`
+
+func (q *Queries) GetCatalogSyncJob(ctx context.Context, id string) (CatalogSyncJob, error) {
+	row := q.db.QueryRowContext(ctx, getCatalogSyncJob, id)
+	var i CatalogSyncJob
+	err := row.Scan(
+		&i.ID,
+		&i.Provider,
+		&i.WorkType,
+		&i.Mode,
+		&i.SearchQuery,
+		&i.SortKey,
+		&i.FiltersJson,
+		&i.Status,
+		&i.PagesRequested,
+		&i.PagesDone,
+		&i.ItemsScanned,
+		&i.WorksUpserted,
+		&i.WorksCreated,
+		&i.WorksUpdated,
+		&i.ErrorMessage,
+		&i.StartedAtMs,
+		&i.FinishedAtMs,
+	)
+	return i, err
 }
 
 const getCatalogWork = `-- name: GetCatalogWork :one
@@ -396,7 +475,7 @@ func (q *Queries) ListCatalogSeasons(ctx context.Context, workID string) ([]Cata
 }
 
 const listCatalogSyncJobs = `-- name: ListCatalogSyncJobs :many
-SELECT id, provider, work_type, status, pages_done, works_upserted, error_message, started_at_ms, finished_at_ms FROM catalog_sync_jobs ORDER BY started_at_ms DESC,id LIMIT 20
+SELECT id, provider, work_type, mode, search_query, sort_key, filters_json, status, pages_requested, pages_done, items_scanned, works_upserted, works_created, works_updated, error_message, started_at_ms, finished_at_ms FROM catalog_sync_jobs ORDER BY started_at_ms DESC,id LIMIT 20
 `
 
 func (q *Queries) ListCatalogSyncJobs(ctx context.Context) ([]CatalogSyncJob, error) {
@@ -412,9 +491,17 @@ func (q *Queries) ListCatalogSyncJobs(ctx context.Context) ([]CatalogSyncJob, er
 			&i.ID,
 			&i.Provider,
 			&i.WorkType,
+			&i.Mode,
+			&i.SearchQuery,
+			&i.SortKey,
+			&i.FiltersJson,
 			&i.Status,
+			&i.PagesRequested,
 			&i.PagesDone,
+			&i.ItemsScanned,
 			&i.WorksUpserted,
+			&i.WorksCreated,
+			&i.WorksUpdated,
 			&i.ErrorMessage,
 			&i.StartedAtMs,
 			&i.FinishedAtMs,
@@ -616,6 +703,36 @@ func (q *Queries) ListCatalogWorks(ctx context.Context, arg ListCatalogWorksPara
 	return items, nil
 }
 
+const listQueuedCatalogSyncJobIDs = `-- name: ListQueuedCatalogSyncJobIDs :many
+SELECT id FROM catalog_sync_jobs
+WHERE status='queued'
+ORDER BY started_at_ms,id
+LIMIT ?
+`
+
+func (q *Queries) ListQueuedCatalogSyncJobIDs(ctx context.Context, limit int32) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listQueuedCatalogSyncJobIDs, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRecommendedCatalogWorks = `-- name: ListRecommendedCatalogWorks :many
 SELECT id, work_type, title, original_title, overview, release_year, poster_url, backdrop_url, popularity, rating, genre_names, source_url, region, air_status, release_date, episode_count, alias_names, updated_at_ms, created_at_ms FROM catalog_works WHERE id<>? AND work_type=? ORDER BY popularity DESC,id LIMIT ?
 `
@@ -667,6 +784,42 @@ func (q *Queries) ListRecommendedCatalogWorks(ctx context.Context, arg ListRecom
 		return nil, err
 	}
 	return items, nil
+}
+
+const promoteCatalogWorkToAnime = `-- name: PromoteCatalogWorkToAnime :exec
+UPDATE catalog_works SET work_type='anime' WHERE id=? AND work_type='tv'
+`
+
+func (q *Queries) PromoteCatalogWorkToAnime(ctx context.Context, id string) error {
+	_, err := q.db.ExecContext(ctx, promoteCatalogWorkToAnime, id)
+	return err
+}
+
+const updateCatalogSyncJobProgress = `-- name: UpdateCatalogSyncJobProgress :exec
+UPDATE catalog_sync_jobs
+SET pages_done=?, items_scanned=?, works_upserted=?, works_created=?, works_updated=?
+WHERE id=?
+`
+
+type UpdateCatalogSyncJobProgressParams struct {
+	PagesDone     int32
+	ItemsScanned  int32
+	WorksUpserted int32
+	WorksCreated  int32
+	WorksUpdated  int32
+	ID            string
+}
+
+func (q *Queries) UpdateCatalogSyncJobProgress(ctx context.Context, arg UpdateCatalogSyncJobProgressParams) error {
+	_, err := q.db.ExecContext(ctx, updateCatalogSyncJobProgress,
+		arg.PagesDone,
+		arg.ItemsScanned,
+		arg.WorksUpserted,
+		arg.WorksCreated,
+		arg.WorksUpdated,
+		arg.ID,
+	)
+	return err
 }
 
 const updateCatalogWork = `-- name: UpdateCatalogWork :exec

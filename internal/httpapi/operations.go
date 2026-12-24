@@ -66,7 +66,7 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 				sendCodedError(w, 409, "SELF_ACTION_FORBIDDEN", "不能对当前登录账号执行此操作")
 			case errors.Is(e, operations.ErrInvalidState):
 				sendCodedError(w, 409, "INVALID_STATE", "当前账号状态不允许执行此操作")
-			case errors.Is(e, errBody), errors.Is(e, operations.ErrInput):
+			case errors.Is(e, errBody), errors.Is(e, operations.ErrInput), errors.Is(e, catalog.ErrInput):
 				sendCodedError(w, 400, "VALIDATION_FAILED", "请检查填写的内容")
 			case errors.Is(e, sql.ErrNoRows):
 				sendCodedError(w, 404, "NOT_FOUND", "记录不存在或无权访问")
@@ -108,21 +108,11 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 		return a.media.CatalogSyncJobs(r.Context())
 	})
 	route("POST", "/admin/catalog-sync", "staff", func(r *http.Request, u auth.Identity) (any, error) {
-		var in struct {
-			Provider string `json:"provider"`
-			Type     string `json:"type"`
-			Pages    int    `json:"pages"`
-		}
+		var in catalog.CatalogSyncInput
 		if decodeOp(r, &in) != nil {
 			return nil, errBody
 		}
-		if in.Provider == "anilist" {
-			return map[string]string{"status": "accepted"}, a.media.SyncAniList(r.Context(), in.Pages)
-		}
-		if in.Provider == "tmdb" {
-			return map[string]string{"status": "accepted"}, a.media.SyncTMDB(r.Context(), catalog.WorkType(in.Type), in.Pages)
-		}
-		return nil, errBody
+		return a.media.SubmitCatalogSync(r.Context(), in)
 	})
 	route("GET", "/admin/learning-resources", "staff", func(r *http.Request, u auth.Identity) (any, error) {
 		return a.ops.LearningResources(r.Context(), r.URL.Query())

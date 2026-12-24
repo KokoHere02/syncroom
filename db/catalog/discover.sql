@@ -9,6 +9,9 @@ SET title=?, original_title=?, overview=?, release_year=?, poster_url=?, backdro
     popularity=?, rating=?, genre_names=?, source_url=?, region=?, air_status=?, release_date=?, episode_count=?, alias_names=?, updated_at_ms=?
 WHERE id=?;
 
+-- name: PromoteCatalogWorkToAnime :exec
+UPDATE catalog_works SET work_type='anime' WHERE id=? AND work_type='tv';
+
 -- name: BindCatalogExternalID :exec
 INSERT INTO catalog_external_ids (work_id, provider, external_id, source_url)
 VALUES (?, ?, ?, ?)
@@ -93,13 +96,38 @@ WHERE e.episode_id=? AND r.kind='external' AND r.visibility='public' AND r.right
 ORDER BY e.is_primary DESC,r.updated_at_ms DESC,r.id DESC;
 
 -- name: CreateCatalogSyncJob :exec
-INSERT INTO catalog_sync_jobs (id,provider,work_type,status,started_at_ms)
-VALUES (?, ?, ?, 'running', ?);
+INSERT INTO catalog_sync_jobs
+  (id,provider,work_type,mode,search_query,sort_key,filters_json,status,pages_requested,started_at_ms)
+VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?);
+
+-- name: ClaimCatalogSyncJob :execrows
+UPDATE catalog_sync_jobs
+SET status='running'
+WHERE id=? AND status='queued';
+
+-- name: FailInterruptedCatalogSyncJobs :execrows
+UPDATE catalog_sync_jobs
+SET status='failed', error_message=?, finished_at_ms=?
+WHERE status='running';
+
+-- name: UpdateCatalogSyncJobProgress :exec
+UPDATE catalog_sync_jobs
+SET pages_done=?, items_scanned=?, works_upserted=?, works_created=?, works_updated=?
+WHERE id=?;
 
 -- name: FinishCatalogSyncJob :exec
 UPDATE catalog_sync_jobs
-SET status=?, pages_done=?, works_upserted=?, error_message=?, finished_at_ms=?
+SET status=?, pages_done=?, items_scanned=?, works_upserted=?, works_created=?, works_updated=?, error_message=?, finished_at_ms=?
 WHERE id=?;
+
+-- name: GetCatalogSyncJob :one
+SELECT * FROM catalog_sync_jobs WHERE id=?;
+
+-- name: ListQueuedCatalogSyncJobIDs :many
+SELECT id FROM catalog_sync_jobs
+WHERE status='queued'
+ORDER BY started_at_ms,id
+LIMIT ?;
 
 -- name: ListCatalogSyncJobs :many
 SELECT * FROM catalog_sync_jobs ORDER BY started_at_ms DESC,id LIMIT 20;

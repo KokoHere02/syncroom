@@ -1,0 +1,511 @@
+package catalog
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"syncroom/internal/catalog/catalogdb"
+)
+
+const (
+	catalogSyncModeDiscover = "discover"
+	catalogSyncModeSearch   = "search"
+	catalogSyncPageSize     = 20
+	catalogSyncMaxPages     = 500
+	catalogSyncMinVotes     = 200
+)
+
+type CatalogSyncFilters struct {
+	Region   string `json:"region,omitempty"`
+	Genre    string `json:"genre,omitempty"`
+	YearFrom int    `json:"year_from,omitempty"`
+	YearTo   int    `json:"year_to,omitempty"`
+}
+
+type CatalogSyncInput struct {
+	Provider string             `json:"provider"`
+	Type     WorkType           `json:"type"`
+	Mode     string             `json:"mode"`
+	Query    string             `json:"query,omitempty"`
+	Sort     string             `json:"sort,omitempty"`
+	Filters  CatalogSyncFilters `json:"filters,omitempty"`
+	Pages    int                `json:"pages"`
+}
+
+type CatalogSyncAccepted struct {
+	JobID  string `json:"job_id"`
+	Status string `json:"status"`
+}
+
+type CatalogSyncJob struct {
+	ID             string             `json:"id"`
+	Provider       string             `json:"provider"`
+	WorkType       string             `json:"work_type"`
+	Mode           string             `json:"mode"`
+	Query          string             `json:"query"`
+	Sort           string             `json:"sort"`
+	Filters        CatalogSyncFilters `json:"filters"`
+	Status         string             `json:"status"`
+	PagesRequested int                `json:"pages_requested"`
+	PagesDone      int                `json:"pages_done"`
+	ItemsScanned   int                `json:"items_scanned"`
+	WorksUpserted  int                `json:"works_upserted"`
+	WorksCreated   int                `json:"works_created"`
+	WorksUpdated   int                `json:"works_updated"`
+	ErrorMessage   string             `json:"error_message"`
+	StartedAtMS    int64              `json:"started_at_ms"`
+	FinishedAtMS   int64              `json:"finished_at_ms"`
+}
+
+type catalogSyncPage struct {
+	Entries  []importedWork
+	RawCount int
+}
+
+type catalogSyncStats struct {
+	PagesDone     int
+	ItemsScanned  int
+	WorksUpserted int
+	WorksCreated  int
+	WorksUpdated  int
+}
+
+func normalizeCatalogSyncInput(input CatalogSyncInput) (CatalogSyncInput, error) {
+	input.Provider = strings.TrimSpace(input.Provider)
+	input.Mode = strings.TrimSpace(input.Mode)
+	input.Query = strings.TrimSpace(input.Query)
+	input.Sort = strings.TrimSpace(input.Sort)
+	input.Filters.Region = strings.ToUpper(strings.TrimSpace(input.Filters.Region))
+	input.Filters.Genre = strings.TrimSpace(input.Filters.Genre)
+	if input.Provider != "tmdb" || input.Pages < 1 || input.Pages > catalogSyncMaxPages {
+		return CatalogSyncInput{}, ErrInput
+	}
+	if input.Type != WorkMovie && input.Type != WorkTV && input.Type != WorkAnime {
+		return CatalogSyncInput{}, ErrInput
+	}
+	if input.Mode == "" {
+		input.Mode = catalogSyncModeDiscover
+	}
+	switch input.Mode {
+	case catalogSyncModeDiscover:
+		if input.Query != "" {
+			return CatalogSyncInput{}, ErrInput
+		}
+		if input.Sort == "" {
+			input.Sort = "popularity"
+		}
+		if input.Sort != "popularity" && input.Sort != "rating" && input.Sort != "latest" {
+			return CatalogSyncInput{}, ErrInput
+		}
+		if input.Filters.Region != "" && !validSyncRegion(input.Filters.Region) {
+			return CatalogSyncInput{}, ErrInput
+		}
+		if input.Type == WorkAnime {
+			if input.Filters.Region != "" && input.Filters.Region != "JP" {
+				return CatalogSyncInput{}, ErrInput
+			}
+			input.Filters.Region = "JP"
+		}
+		if input.Filters.Genre != "" && tmdbGenreID(input.Type, input.Filters.Genre) == "" {
+			return CatalogSyncInput{}, ErrInput
+		}
+		if input.Filters.YearFrom != 0 && (input.Filters.YearFrom < 1800 || input.Filters.YearFrom > 2200) ||
+			input.Filters.YearTo != 0 && (input.Filters.YearTo < 1800 || input.Filters.YearTo > 2200) ||
+			input.Filters.YearFrom != 0 && input.Filters.YearTo != 0 && input.Filters.YearFrom > input.Filters.YearTo {
+			return CatalogSyncInput{}, ErrInput
+		}
+	case catalogSyncModeSearch:
+		if utf8.RuneCountInString(input.Query) == 0 || utf8.RuneCountInString(input.Query) > 100 ||
+			input.Sort != "" || input.Filters.Region != "" || input.Filters.Genre != "" ||
+			input.Filters.YearFrom != 0 || input.Filters.YearTo != 0 {
+			return CatalogSyncInput{}, ErrInput
+		}
+	default:
+		return CatalogSyncInput{}, ErrInput
+	}
+	return input, nil
+}
+
+func validSyncRegion(region string) bool {
+	if len(region) != 2 {
+		return false
+	}
+	for _, char := range region {
+		if char < 'A' || char > 'Z' {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) SubmitCatalogSync(ctx context.Context, input CatalogSyncInput) (CatalogSyncAccepted, error) {
+	normalized, err := normalizeCatalogSyncInput(input)
+	if err != nil {
+		return CatalogSyncAccepted{}, err
+	}
+	filtersJSON, err := json.Marshal(normalized.Filters)
+	if err != nil {
+		return CatalogSyncAccepted{}, err
+	}
+	jobID := newImportID()
+	if err := s.q.CreateCatalogSyncJob(ctx, catalogdb.CreateCatalogSyncJobParams{
+		ID: jobID, Provider: normalized.Provider, WorkType: string(normalized.Type),
+		Mode: normalized.Mode, SearchQuery: normalized.Query, SortKey: normalized.Sort,
+		FiltersJson: string(filtersJSON), PagesRequested: int32(normalized.Pages),
+		StartedAtMs: time.Now().UnixMilli(),
+	}); err != nil {
+		return CatalogSyncAccepted{}, err
+	}
+	select {
+	case s.syncJobs <- jobID:
+	default:
+	}
+	return CatalogSyncAccepted{JobID: jobID, Status: "queued"}, nil
+}
+
+func (s *Service) CatalogSyncJobs(ctx context.Context) ([]CatalogSyncJob, error) {
+	rows, err := s.q.ListCatalogSyncJobs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	jobs := make([]CatalogSyncJob, 0, len(rows))
+	for _, row := range rows {
+		job, err := catalogSyncJobFromRow(row)
+		if err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, job)
+	}
+	return jobs, nil
+}
+
+func catalogSyncJobFromRow(row catalogdb.CatalogSyncJob) (CatalogSyncJob, error) {
+	filters := CatalogSyncFilters{}
+	if strings.TrimSpace(row.FiltersJson) != "" {
+		if err := json.Unmarshal([]byte(row.FiltersJson), &filters); err != nil {
+			return CatalogSyncJob{}, fmt.Errorf("decode catalog sync filters: %w", err)
+		}
+	}
+	finishedAtMS := int64(0)
+	if row.FinishedAtMs.Valid {
+		finishedAtMS = row.FinishedAtMs.Int64
+	}
+	return CatalogSyncJob{
+		ID: row.ID, Provider: row.Provider, WorkType: row.WorkType, Mode: row.Mode,
+		Query: row.SearchQuery, Sort: row.SortKey, Filters: filters, Status: row.Status,
+		PagesRequested: int(row.PagesRequested), PagesDone: int(row.PagesDone),
+		ItemsScanned: int(row.ItemsScanned), WorksUpserted: int(row.WorksUpserted),
+		WorksCreated: int(row.WorksCreated), WorksUpdated: int(row.WorksUpdated),
+		ErrorMessage: row.ErrorMessage, StartedAtMS: row.StartedAtMs, FinishedAtMS: finishedAtMS,
+	}, nil
+}
+
+func (s *Service) RunCatalogSync(ctx context.Context) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	if _, err := s.q.FailInterruptedCatalogSyncJobs(ctx, catalogdb.FailInterruptedCatalogSyncJobsParams{
+		ErrorMessage: "服务重启时同步任务尚未完成", FinishedAtMs: sqlInt64(time.Now().UnixMilli()),
+	}); err != nil {
+		slog.Warn("recover interrupted catalog sync jobs", "error", err)
+	}
+	s.enqueueQueuedCatalogSyncJobs(ctx)
+	for {
+		select {
+		case jobID := <-s.syncJobs:
+			s.runCatalogSyncJob(ctx, jobID)
+		case <-ticker.C:
+			s.enqueueQueuedCatalogSyncJobs(ctx)
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (s *Service) enqueueQueuedCatalogSyncJobs(ctx context.Context) {
+	ids, err := s.q.ListQueuedCatalogSyncJobIDs(ctx, 32)
+	if err != nil {
+		slog.Warn("list queued catalog sync jobs", "error", err)
+		return
+	}
+	for _, id := range ids {
+		select {
+		case s.syncJobs <- id:
+		default:
+			return
+		}
+	}
+}
+
+func (s *Service) runCatalogSyncJob(ctx context.Context, jobID string) {
+	claimed, err := s.q.ClaimCatalogSyncJob(ctx, jobID)
+	if err != nil {
+		slog.Warn("claim catalog sync job", "job_id", jobID, "error", err)
+		return
+	}
+	if claimed == 0 {
+		return
+	}
+	row, err := s.q.GetCatalogSyncJob(ctx, jobID)
+	if err != nil {
+		s.finishCatalogSyncJob(jobID, err, catalogSyncStats{})
+		return
+	}
+	job, err := catalogSyncJobFromRow(row)
+	if err != nil {
+		s.finishCatalogSyncJob(jobID, err, catalogSyncStats{})
+		return
+	}
+	input := CatalogSyncInput{
+		Provider: job.Provider, Type: WorkType(job.WorkType), Mode: job.Mode, Query: job.Query,
+		Sort: job.Sort, Filters: job.Filters, Pages: job.PagesRequested,
+	}
+	stats, err := s.executeCatalogSyncJob(ctx, jobID, input)
+	if finishErr := s.finishCatalogSyncJob(jobID, err, stats); finishErr != nil {
+		slog.Error("finish catalog sync job", "job_id", jobID, "error", finishErr)
+	}
+}
+
+func (s *Service) executeCatalogSyncJob(ctx context.Context, jobID string, input CatalogSyncInput) (catalogSyncStats, error) {
+	stats := catalogSyncStats{}
+	for pageNo := 1; pageNo <= input.Pages; pageNo++ {
+		page, err := s.importer.fetchCatalogSyncPageWithRetry(ctx, input, pageNo)
+		if err != nil {
+			return stats, fmt.Errorf("fetch page %d: %w", pageNo, err)
+		}
+		stats.PagesDone++
+		stats.ItemsScanned += page.RawCount
+		for _, entry := range page.Entries {
+			outcome, err := s.importWork(ctx, entry)
+			if err != nil {
+				return stats, fmt.Errorf("import tmdb %s: %w", entry.ExternalID, err)
+			}
+			switch outcome {
+			case importCreated:
+				stats.WorksCreated++
+				stats.WorksUpserted++
+			case importUpdated:
+				stats.WorksUpdated++
+				stats.WorksUpserted++
+			}
+		}
+		if err := s.q.UpdateCatalogSyncJobProgress(ctx, catalogdb.UpdateCatalogSyncJobProgressParams{
+			PagesDone: int32(stats.PagesDone), ItemsScanned: int32(stats.ItemsScanned),
+			WorksUpserted: int32(stats.WorksUpserted), WorksCreated: int32(stats.WorksCreated),
+			WorksUpdated: int32(stats.WorksUpdated), ID: jobID,
+		}); err != nil {
+			return stats, err
+		}
+		if page.RawCount < catalogSyncPageSize {
+			break
+		}
+	}
+	return stats, nil
+}
+
+func (s *Service) finishCatalogSyncJob(jobID string, cause error, stats catalogSyncStats) error {
+	status, message := "success", ""
+	if cause != nil {
+		status, message = "failed", cause.Error()
+		runes := []rune(message)
+		if len(runes) > 500 {
+			message = string(runes[:500])
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return s.q.FinishCatalogSyncJob(ctx, catalogdb.FinishCatalogSyncJobParams{
+		Status: status, PagesDone: int32(stats.PagesDone), ItemsScanned: int32(stats.ItemsScanned),
+		WorksUpserted: int32(stats.WorksUpserted), WorksCreated: int32(stats.WorksCreated),
+		WorksUpdated: int32(stats.WorksUpdated), ErrorMessage: message,
+		FinishedAtMs: sqlInt64(time.Now().UnixMilli()), ID: jobID,
+	})
+}
+
+func (c importClient) fetchCatalogSyncPageWithRetry(ctx context.Context, input CatalogSyncInput, pageNo int) (catalogSyncPage, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		page, err := c.fetchCatalogSyncPage(ctx, input, pageNo)
+		if err == nil {
+			return page, nil
+		}
+		lastErr = err
+		var statusErr upstreamHTTPError
+		if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusTooManyRequests &&
+			statusErr.StatusCode < http.StatusInternalServerError || attempt == 2 {
+			return catalogSyncPage{}, err
+		}
+		timer := time.NewTimer(time.Duration(attempt+1) * 400 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return catalogSyncPage{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return catalogSyncPage{}, lastErr
+}
+
+func (c importClient) fetchCatalogSyncPage(ctx context.Context, input CatalogSyncInput, pageNo int) (catalogSyncPage, error) {
+	if input.Mode == catalogSyncModeSearch {
+		return c.fetchTMDBSearch(ctx, input, pageNo)
+	}
+	return c.fetchTMDBDiscoverPage(ctx, input, pageNo)
+}
+
+func (c importClient) fetchTMDBDiscoverPage(ctx context.Context, input CatalogSyncInput, pageNo int) (catalogSyncPage, error) {
+	sourceType := string(input.Type)
+	if input.Type == WorkAnime {
+		sourceType = string(WorkTV)
+	}
+	query := url.Values{
+		"page":     {strconv.Itoa(pageNo)},
+		"language": {"zh-CN"},
+		"sort_by":  {tmdbSortValue(input.Type, input.Sort)},
+	}
+	if input.Sort == "rating" {
+		query.Set("vote_count.gte", strconv.Itoa(catalogSyncMinVotes))
+	}
+	if input.Filters.Region != "" {
+		query.Set("with_origin_country", input.Filters.Region)
+	}
+	if input.Filters.YearFrom != 0 || input.Filters.YearTo != 0 {
+		prefix := "first_air_date"
+		if input.Type == WorkMovie {
+			prefix = "primary_release_date"
+		}
+		if input.Filters.YearFrom != 0 {
+			query.Set(prefix+".gte", fmt.Sprintf("%04d-01-01", input.Filters.YearFrom))
+		}
+		if input.Filters.YearTo != 0 {
+			query.Set(prefix+".lte", fmt.Sprintf("%04d-12-31", input.Filters.YearTo))
+		}
+	}
+	genres := make([]string, 0, 2)
+	if input.Type == WorkAnime {
+		genres = append(genres, "16")
+	}
+	if input.Filters.Genre != "" {
+		genreID := tmdbGenreID(input.Type, input.Filters.Genre)
+		if !containsString(genres, genreID) {
+			genres = append(genres, genreID)
+		}
+	}
+	if len(genres) > 0 {
+		query.Set("with_genres", strings.Join(genres, ","))
+	}
+	endpoint := "https://api.themoviedb.org/3/discover/" + sourceType + "?" + query.Encode()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return catalogSyncPage{}, err
+	}
+	request.Header.Set("Authorization", "Bearer "+c.tmdb)
+	var data tmdbListResponse
+	if err := c.decode(request, &data); err != nil {
+		return catalogSyncPage{}, err
+	}
+	return catalogSyncPage{Entries: tmdbEntries(data.Results, input.Type), RawCount: len(data.Results)}, nil
+}
+
+func (c importClient) fetchTMDBSearch(ctx context.Context, input CatalogSyncInput, pageNo int) (catalogSyncPage, error) {
+	sourceType := string(input.Type)
+	if input.Type == WorkAnime {
+		sourceType = string(WorkTV)
+	}
+	query := url.Values{
+		"page":     {strconv.Itoa(pageNo)},
+		"language": {"zh-CN"},
+		"query":    {input.Query},
+	}
+	endpoint := "https://api.themoviedb.org/3/search/" + sourceType + "?" + query.Encode()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return catalogSyncPage{}, err
+	}
+	request.Header.Set("Authorization", "Bearer "+c.tmdb)
+	var data tmdbListResponse
+	if err := c.decode(request, &data); err != nil {
+		return catalogSyncPage{}, err
+	}
+	rows := data.Results
+	if input.Type == WorkAnime {
+		filtered := make([]tmdbListItem, 0, len(rows))
+		for _, row := range rows {
+			if isTMDBAnime(row) {
+				filtered = append(filtered, row)
+			}
+		}
+		rows = filtered
+	}
+	return catalogSyncPage{Entries: tmdbEntries(rows, input.Type), RawCount: len(data.Results)}, nil
+}
+
+func tmdbSortValue(workType WorkType, sort string) string {
+	switch sort {
+	case "rating":
+		return "vote_average.desc"
+	case "latest":
+		if workType == WorkMovie {
+			return "primary_release_date.desc"
+		}
+		return "first_air_date.desc"
+	default:
+		return "popularity.desc"
+	}
+}
+
+func tmdbGenreID(workType WorkType, genre string) string {
+	if workType == WorkAnime {
+		workType = WorkTV
+	}
+	ids := map[string]map[WorkType]string{
+		"action":          {WorkMovie: "28", WorkTV: "10759"},
+		"adventure":       {WorkMovie: "12", WorkTV: "10759"},
+		"animation":       {WorkMovie: "16", WorkTV: "16"},
+		"comedy":          {WorkMovie: "35", WorkTV: "35"},
+		"crime":           {WorkMovie: "80", WorkTV: "80"},
+		"documentary":     {WorkMovie: "99", WorkTV: "99"},
+		"drama":           {WorkMovie: "18", WorkTV: "18"},
+		"family":          {WorkMovie: "10751", WorkTV: "10751"},
+		"fantasy":         {WorkMovie: "14", WorkTV: "10765"},
+		"mystery":         {WorkMovie: "9648", WorkTV: "9648"},
+		"science_fiction": {WorkMovie: "878", WorkTV: "10765"},
+	}
+	return ids[genre][workType]
+}
+
+func isTMDBAnime(row tmdbListItem) bool {
+	if !containsInt(row.GenreIDs, 16) {
+		return false
+	}
+	if row.OriginalLanguage == "ja" {
+		return true
+	}
+	return containsString(row.OriginCountry, "JP")
+}
+
+func containsString(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
+}
+
+func containsInt(values []int, target int) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
+}
