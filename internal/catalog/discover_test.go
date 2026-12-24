@@ -38,7 +38,7 @@ func TestFetchTMDBDiscoverMapsAnimeGenres(t *testing.T) {
 	if !strings.Contains(requestedURL, "/discover/tv") ||
 		!strings.Contains(requestedURL, "page=2") ||
 		!strings.Contains(requestedURL, "with_genres=16") ||
-		!strings.Contains(requestedURL, "with_origin_country=JP") {
+		strings.Contains(requestedURL, "with_origin_country") {
 		t.Fatalf("unexpected request URL: %s", requestedURL)
 	}
 	if authorization != "Bearer test-token" {

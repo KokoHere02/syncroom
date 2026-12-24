@@ -109,12 +109,6 @@ func normalizeCatalogSyncInput(input CatalogSyncInput) (CatalogSyncInput, error)
 		if input.Filters.Region != "" && !validSyncRegion(input.Filters.Region) {
 			return CatalogSyncInput{}, ErrInput
 		}
-		if input.Type == WorkAnime {
-			if input.Filters.Region != "" && input.Filters.Region != "JP" {
-				return CatalogSyncInput{}, ErrInput
-			}
-			input.Filters.Region = "JP"
-		}
 		if input.Filters.Genre != "" && tmdbGenreID(input.Type, input.Filters.Genre) == "" {
 			return CatalogSyncInput{}, ErrInput
 		}
@@ -483,13 +477,7 @@ func tmdbGenreID(workType WorkType, genre string) string {
 }
 
 func isTMDBAnime(row tmdbListItem) bool {
-	if !containsInt(row.GenreIDs, 16) {
-		return false
-	}
-	if row.OriginalLanguage == "ja" {
-		return true
-	}
-	return containsString(row.OriginCountry, "JP")
+	return containsInt(row.GenreIDs, 16)
 }
 
 func containsString(values []string, target string) bool {

@@ -202,7 +202,7 @@ func (s *Service) Home(ctx context.Context) (Home, error) {
 	sections := []struct {
 		key, title, subtitle, workType string
 	}{
-		{key: "popular_anime", title: "人气动漫", subtitle: "高分口碑番剧精选", workType: string(WorkAnime)},
+		{key: "popular_anime", title: "人气动漫", subtitle: "高分口碑动画精选", workType: string(WorkAnime)},
 		{key: "popular_tv", title: "热门剧集", subtitle: "正在讨论的系列作品", workType: string(WorkTV)},
 		{key: "popular_movie", title: "热门电影", subtitle: "近期人气影片", workType: string(WorkMovie)},
 	}
@@ -552,7 +552,6 @@ func (c importClient) fetchTMDBDiscover(ctx context.Context, workType WorkType, 
 	query := url.Values{"page": {strconv.Itoa(pageNo)}, "language": {"zh-CN"}, "sort_by": {"popularity.desc"}}
 	if workType == WorkAnime {
 		query.Set("with_genres", "16")
-		query.Set("with_origin_country", "JP")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"?"+query.Encode(), nil)
 	if err != nil {

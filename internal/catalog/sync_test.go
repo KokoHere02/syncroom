@@ -16,8 +16,18 @@ func TestNormalizeCatalogSyncInput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("normalize discover input: %v", err)
 	}
-	if discover.Mode != catalogSyncModeDiscover || discover.Sort != "popularity" || discover.Filters.Region != "JP" {
+	if discover.Mode != catalogSyncModeDiscover || discover.Sort != "popularity" || discover.Filters.Region != "" {
 		t.Fatalf("unexpected normalized discover input: %#v", discover)
+	}
+	animeByRegion, err := normalizeCatalogSyncInput(CatalogSyncInput{
+		Provider: "tmdb", Type: WorkAnime, Mode: catalogSyncModeDiscover,
+		Filters: CatalogSyncFilters{Region: " us "}, Pages: 1,
+	})
+	if err != nil {
+		t.Fatalf("normalize anime region input: %v", err)
+	}
+	if animeByRegion.Filters.Region != "US" {
+		t.Fatalf("unexpected anime region: %#v", animeByRegion)
 	}
 
 	search, err := normalizeCatalogSyncInput(CatalogSyncInput{
@@ -34,7 +44,7 @@ func TestNormalizeCatalogSyncInput(t *testing.T) {
 		{Provider: "tmdb", Type: WorkMovie, Mode: catalogSyncModeSearch, Query: "", Pages: 1},
 		{Provider: "tmdb", Type: WorkMovie, Mode: catalogSyncModeSearch, Query: "三体", Sort: "rating", Pages: 1},
 		{Provider: "tmdb", Type: WorkMovie, Mode: catalogSyncModeDiscover, Query: "三体", Pages: 1},
-		{Provider: "tmdb", Type: WorkAnime, Mode: catalogSyncModeDiscover, Filters: CatalogSyncFilters{Region: "US"}, Pages: 1},
+		{Provider: "tmdb", Type: WorkAnime, Mode: catalogSyncModeDiscover, Filters: CatalogSyncFilters{Region: "JPN"}, Pages: 1},
 		{Provider: "tmdb", Type: WorkMovie, Mode: catalogSyncModeDiscover, Pages: 501},
 		{Provider: "tmdb", Type: WorkMovie, Mode: catalogSyncModeDiscover, Filters: CatalogSyncFilters{Genre: "unknown"}, Pages: 1},
 		{Provider: "tmdb", Type: WorkMovie, Mode: catalogSyncModeDiscover, Filters: CatalogSyncFilters{YearFrom: 2026, YearTo: 2020}, Pages: 1},
@@ -85,12 +95,49 @@ func TestFetchTMDBDiscoverPageBuildsSortAndFilters(t *testing.T) {
 	}
 }
 
+func TestFetchTMDBDiscoverPageAppliesOptionalAnimeRegion(t *testing.T) {
+	var requested *http.Request
+	client := importClient{
+		http: &http.Client{Transport: discoverRoundTrip(func(request *http.Request) (*http.Response, error) {
+			requested = request
+			return tmdbResponse(`{"results":[{"id":100,"name":"中国动画","original_name":"中国动画","first_air_date":"2024-01-01","genre_ids":[16],"origin_country":["CN"],"original_language":"zh"}]}`), nil
+		})},
+		tmdb: "test-token",
+	}
+	page, err := client.fetchTMDBDiscoverPage(context.Background(), CatalogSyncInput{
+		Provider: "tmdb", Type: WorkAnime, Mode: catalogSyncModeDiscover, Sort: "popularity",
+		Filters: CatalogSyncFilters{Region: "CN"},
+	}, 1)
+	if err != nil {
+		t.Fatalf("fetch anime discover page: %v", err)
+	}
+	if requested.URL.Path != "/3/discover/tv" {
+		t.Fatalf("unexpected endpoint: %s", requested.URL.Path)
+	}
+	query := requested.URL.Query()
+	if query.Get("with_genres") != "16" || query.Get("with_origin_country") != "CN" {
+		t.Fatalf("unexpected anime filters: %s", requested.URL.RawQuery)
+	}
+	if page.RawCount != 1 || len(page.Entries) != 1 || page.Entries[0].Region != "中国大陆" {
+		t.Fatalf("unexpected anime page: %#v", page)
+	}
+
+	if _, err := client.fetchTMDBDiscoverPage(context.Background(), CatalogSyncInput{
+		Provider: "tmdb", Type: WorkAnime, Mode: catalogSyncModeDiscover, Sort: "popularity",
+	}, 1); err != nil {
+		t.Fatalf("fetch anime discover page without region: %v", err)
+	}
+	if requested.URL.Query().Has("with_origin_country") {
+		t.Fatalf("anime discover should omit region when unset: %s", requested.URL.RawQuery)
+	}
+}
+
 func TestFetchTMDBSearchFiltersAnimeAndKeepsRawCount(t *testing.T) {
 	var requestedURL *url.URL
 	client := importClient{
 		http: &http.Client{Transport: discoverRoundTrip(func(request *http.Request) (*http.Response, error) {
 			requestedURL = request.URL
-			return tmdbResponse(`{"results":[{"id":1,"name":"日本动画","original_name":"アニメ","first_air_date":"2024-01-01","genre_ids":[16,18],"origin_country":["JP"],"original_language":"ja"},{"id":2,"name":"普通剧集","original_name":"ドラマ","first_air_date":"2024-01-01","genre_ids":[18],"origin_country":["JP"],"original_language":"ja"}]}`), nil
+			return tmdbResponse(`{"results":[{"id":1,"name":"日本动画","original_name":"アニメ","first_air_date":"2024-01-01","genre_ids":[16,18],"origin_country":["JP"],"original_language":"ja"},{"id":2,"name":"普通剧集","original_name":"ドラマ","first_air_date":"2024-01-01","genre_ids":[18],"origin_country":["JP"],"original_language":"ja"},{"id":3,"name":"中国动画","original_name":"中国动画","first_air_date":"2024-01-01","genre_ids":[16,10759],"origin_country":["CN"],"original_language":"zh"}]}`), nil
 		})},
 		tmdb: "test-token",
 	}
@@ -104,7 +151,8 @@ func TestFetchTMDBSearchFiltersAnimeAndKeepsRawCount(t *testing.T) {
 		requestedURL.Query().Get("page") != "3" || requestedURL.Query().Has("sort_by") {
 		t.Fatalf("unexpected search request URL: %s", requestedURL.String())
 	}
-	if page.RawCount != 2 || len(page.Entries) != 1 || page.Entries[0].WorkType != string(WorkAnime) {
+	if page.RawCount != 3 || len(page.Entries) != 2 || page.Entries[0].WorkType != string(WorkAnime) ||
+		page.Entries[0].ExternalID != "1" || page.Entries[1].ExternalID != "3" || page.Entries[1].Region != "中国大陆" {
 		t.Fatalf("unexpected anime search page: %#v", page)
 	}
 }
