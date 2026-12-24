@@ -1223,7 +1223,11 @@ func (s *Service) ensureDynamicResource(ctx context.Context, source playbackdb.P
 }
 
 func (s *Service) attachDynamicCandidateSources(ctx context.Context, source playbackdb.PlaybackCmsSource, resourceID string, candidates []cmsCandidate) (int, []string, error) {
-	verifyHost := func(host string) bool { return cmsSourceAllowsHost(source, host) }
+	policy, err := s.newCMSHostPolicy(ctx, source)
+	if err != nil {
+		return 0, nil, err
+	}
+	verifyHost := func(host string) bool { return policy.Allows(ctx, host) }
 	usable := 0
 	failures := make([]string, 0, len(candidates))
 	seenFailures := map[string]struct{}{}

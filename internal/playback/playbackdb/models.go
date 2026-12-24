@@ -22,6 +22,7 @@ type PlaybackCmsSource struct {
 	Name                string
 	BaseUrl             string
 	MediaHosts          string
+	AutoLearnHosts      bool
 	Priority            int32
 	Enabled             bool
 	HealthStatus        string

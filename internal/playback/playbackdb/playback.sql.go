@@ -107,20 +107,21 @@ func (q *Queries) CreateCMSImport(ctx context.Context, arg CreateCMSImportParams
 
 const createCMSSource = `-- name: CreateCMSSource :exec
 INSERT INTO playback_cms_sources(
-  id,name,base_url,media_hosts,priority,enabled,health_status,created_at_ms,updated_at_ms
-) VALUES (?,?,?,?,?,?,?,?,?)
+  id,name,base_url,media_hosts,auto_learn_hosts,priority,enabled,health_status,created_at_ms,updated_at_ms
+) VALUES (?,?,?,?,?,?,?,?,?,?)
 `
 
 type CreateCMSSourceParams struct {
-	ID           string
-	Name         string
-	BaseUrl      string
-	MediaHosts   string
-	Priority     int32
-	Enabled      bool
-	HealthStatus string
-	CreatedAtMs  int64
-	UpdatedAtMs  int64
+	ID             string
+	Name           string
+	BaseUrl        string
+	MediaHosts     string
+	AutoLearnHosts bool
+	Priority       int32
+	Enabled        bool
+	HealthStatus   string
+	CreatedAtMs    int64
+	UpdatedAtMs    int64
 }
 
 func (q *Queries) CreateCMSSource(ctx context.Context, arg CreateCMSSourceParams) error {
@@ -129,6 +130,7 @@ func (q *Queries) CreateCMSSource(ctx context.Context, arg CreateCMSSourceParams
 		arg.Name,
 		arg.BaseUrl,
 		arg.MediaHosts,
+		arg.AutoLearnHosts,
 		arg.Priority,
 		arg.Enabled,
 		arg.HealthStatus,
@@ -249,6 +251,23 @@ func (q *Queries) DeleteCMSConfirmation(ctx context.Context, arg DeleteCMSConfir
 	return err
 }
 
+const deleteCMSLearnedHost = `-- name: DeleteCMSLearnedHost :execrows
+DELETE FROM playback_cms_learned_hosts WHERE cms_source_id=? AND host=?
+`
+
+type DeleteCMSLearnedHostParams struct {
+	CmsSourceID string
+	Host        string
+}
+
+func (q *Queries) DeleteCMSLearnedHost(ctx context.Context, arg DeleteCMSLearnedHostParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteCMSLearnedHost, arg.CmsSourceID, arg.Host)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deleteExternalResource = `-- name: DeleteExternalResource :exec
 DELETE FROM playback_resources WHERE id=? AND kind='external'
 `
@@ -256,36 +275,6 @@ DELETE FROM playback_resources WHERE id=? AND kind='external'
 func (q *Queries) DeleteExternalResource(ctx context.Context, id string) error {
 	_, err := q.db.ExecContext(ctx, deleteExternalResource, id)
 	return err
-}
-
-const getPlaybackOriginByResource = `-- name: GetPlaybackOriginByResource :one
-SELECT provider,collection_id,item_key,line_key,collection_title,item_title,line_title
-FROM playback_resource_origins WHERE resource_id=?
-`
-
-type GetPlaybackOriginByResourceRow struct {
-	Provider        string
-	CollectionID    string
-	ItemKey         string
-	LineKey         string
-	CollectionTitle string
-	ItemTitle       string
-	LineTitle       string
-}
-
-func (q *Queries) GetPlaybackOriginByResource(ctx context.Context, resourceID string) (GetPlaybackOriginByResourceRow, error) {
-	row := q.db.QueryRowContext(ctx, getPlaybackOriginByResource, resourceID)
-	var i GetPlaybackOriginByResourceRow
-	err := row.Scan(
-		&i.Provider,
-		&i.CollectionID,
-		&i.ItemKey,
-		&i.LineKey,
-		&i.CollectionTitle,
-		&i.ItemTitle,
-		&i.LineTitle,
-	)
-	return i, err
 }
 
 const deleteOldSourceReports = `-- name: DeleteOldSourceReports :exec
@@ -333,7 +322,7 @@ func (q *Queries) GetCMSDynamicResource(ctx context.Context, entryKey string) (s
 }
 
 const getCMSSource = `-- name: GetCMSSource :one
-SELECT id, name, base_url, media_hosts, priority, enabled, health_status, last_probe_at_ms, last_ok_at_ms, last_error_code, last_error_message, consecutive_failures, created_at_ms, updated_at_ms FROM playback_cms_sources WHERE id=?
+SELECT id, name, base_url, media_hosts, auto_learn_hosts, priority, enabled, health_status, last_probe_at_ms, last_ok_at_ms, last_error_code, last_error_message, consecutive_failures, created_at_ms, updated_at_ms FROM playback_cms_sources WHERE id=?
 `
 
 func (q *Queries) GetCMSSource(ctx context.Context, id string) (PlaybackCmsSource, error) {
@@ -344,6 +333,7 @@ func (q *Queries) GetCMSSource(ctx context.Context, id string) (PlaybackCmsSourc
 		&i.Name,
 		&i.BaseUrl,
 		&i.MediaHosts,
+		&i.AutoLearnHosts,
 		&i.Priority,
 		&i.Enabled,
 		&i.HealthStatus,
@@ -354,6 +344,36 @@ func (q *Queries) GetCMSSource(ctx context.Context, id string) (PlaybackCmsSourc
 		&i.ConsecutiveFailures,
 		&i.CreatedAtMs,
 		&i.UpdatedAtMs,
+	)
+	return i, err
+}
+
+const getPlaybackOriginByResource = `-- name: GetPlaybackOriginByResource :one
+SELECT provider,collection_id,item_key,line_key,collection_title,item_title,line_title
+FROM playback_resource_origins WHERE resource_id=?
+`
+
+type GetPlaybackOriginByResourceRow struct {
+	Provider        string
+	CollectionID    string
+	ItemKey         string
+	LineKey         string
+	CollectionTitle string
+	ItemTitle       string
+	LineTitle       string
+}
+
+func (q *Queries) GetPlaybackOriginByResource(ctx context.Context, resourceID string) (GetPlaybackOriginByResourceRow, error) {
+	row := q.db.QueryRowContext(ctx, getPlaybackOriginByResource, resourceID)
+	var i GetPlaybackOriginByResourceRow
+	err := row.Scan(
+		&i.Provider,
+		&i.CollectionID,
+		&i.ItemKey,
+		&i.LineKey,
+		&i.CollectionTitle,
+		&i.ItemTitle,
+		&i.LineTitle,
 	)
 	return i, err
 }
@@ -802,8 +822,35 @@ func (q *Queries) ListAvailableResources(ctx context.Context, arg ListAvailableR
 	return items, nil
 }
 
+const listCMSLearnedHosts = `-- name: ListCMSLearnedHosts :many
+SELECT host FROM playback_cms_learned_hosts WHERE cms_source_id=? ORDER BY last_seen_at_ms DESC,host
+`
+
+func (q *Queries) ListCMSLearnedHosts(ctx context.Context, cmsSourceID string) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listCMSLearnedHosts, cmsSourceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var host string
+		if err := rows.Scan(&host); err != nil {
+			return nil, err
+		}
+		items = append(items, host)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listCMSSources = `-- name: ListCMSSources :many
-SELECT id, name, base_url, media_hosts, priority, enabled, health_status, last_probe_at_ms, last_ok_at_ms, last_error_code, last_error_message, consecutive_failures, created_at_ms, updated_at_ms FROM playback_cms_sources ORDER BY priority,id
+SELECT id, name, base_url, media_hosts, auto_learn_hosts, priority, enabled, health_status, last_probe_at_ms, last_ok_at_ms, last_error_code, last_error_message, consecutive_failures, created_at_ms, updated_at_ms FROM playback_cms_sources ORDER BY priority,id
 `
 
 func (q *Queries) ListCMSSources(ctx context.Context) ([]PlaybackCmsSource, error) {
@@ -820,6 +867,7 @@ func (q *Queries) ListCMSSources(ctx context.Context) ([]PlaybackCmsSource, erro
 			&i.Name,
 			&i.BaseUrl,
 			&i.MediaHosts,
+			&i.AutoLearnHosts,
 			&i.Priority,
 			&i.Enabled,
 			&i.HealthStatus,
@@ -845,7 +893,7 @@ func (q *Queries) ListCMSSources(ctx context.Context) ([]PlaybackCmsSource, erro
 }
 
 const listDueCMSSources = `-- name: ListDueCMSSources :many
-SELECT id, name, base_url, media_hosts, priority, enabled, health_status, last_probe_at_ms, last_ok_at_ms, last_error_code, last_error_message, consecutive_failures, created_at_ms, updated_at_ms FROM playback_cms_sources
+SELECT id, name, base_url, media_hosts, auto_learn_hosts, priority, enabled, health_status, last_probe_at_ms, last_ok_at_ms, last_error_code, last_error_message, consecutive_failures, created_at_ms, updated_at_ms FROM playback_cms_sources
 WHERE enabled=1 AND (
   (health_status IN ('unknown','healthy') AND last_probe_at_ms<=?)
   OR (health_status='unavailable' AND last_probe_at_ms<=?)
@@ -873,6 +921,7 @@ func (q *Queries) ListDueCMSSources(ctx context.Context, arg ListDueCMSSourcesPa
 			&i.Name,
 			&i.BaseUrl,
 			&i.MediaHosts,
+			&i.AutoLearnHosts,
 			&i.Priority,
 			&i.Enabled,
 			&i.HealthStatus,
@@ -956,7 +1005,7 @@ func (q *Queries) ListDueProbeSources(ctx context.Context, arg ListDueProbeSourc
 }
 
 const listEnabledCMSSources = `-- name: ListEnabledCMSSources :many
-SELECT id, name, base_url, media_hosts, priority, enabled, health_status, last_probe_at_ms, last_ok_at_ms, last_error_code, last_error_message, consecutive_failures, created_at_ms, updated_at_ms FROM playback_cms_sources WHERE enabled=1 ORDER BY priority,id
+SELECT id, name, base_url, media_hosts, auto_learn_hosts, priority, enabled, health_status, last_probe_at_ms, last_ok_at_ms, last_error_code, last_error_message, consecutive_failures, created_at_ms, updated_at_ms FROM playback_cms_sources WHERE enabled=1 ORDER BY priority,id
 `
 
 func (q *Queries) ListEnabledCMSSources(ctx context.Context) ([]PlaybackCmsSource, error) {
@@ -973,6 +1022,7 @@ func (q *Queries) ListEnabledCMSSources(ctx context.Context) ([]PlaybackCmsSourc
 			&i.Name,
 			&i.BaseUrl,
 			&i.MediaHosts,
+			&i.AutoLearnHosts,
 			&i.Priority,
 			&i.Enabled,
 			&i.HealthStatus,
@@ -1539,17 +1589,18 @@ func (q *Queries) UpdateBlockedSourceProbe(ctx context.Context, arg UpdateBlocke
 
 const updateCMSSource = `-- name: UpdateCMSSource :execrows
 UPDATE playback_cms_sources
-SET name=?,base_url=?,media_hosts=?,priority=?,updated_at_ms=?
+SET name=?,base_url=?,media_hosts=?,auto_learn_hosts=?,priority=?,updated_at_ms=?
 WHERE id=?
 `
 
 type UpdateCMSSourceParams struct {
-	Name        string
-	BaseUrl     string
-	MediaHosts  string
-	Priority    int32
-	UpdatedAtMs int64
-	ID          string
+	Name           string
+	BaseUrl        string
+	MediaHosts     string
+	AutoLearnHosts bool
+	Priority       int32
+	UpdatedAtMs    int64
+	ID             string
 }
 
 func (q *Queries) UpdateCMSSource(ctx context.Context, arg UpdateCMSSourceParams) (int64, error) {
@@ -1557,6 +1608,7 @@ func (q *Queries) UpdateCMSSource(ctx context.Context, arg UpdateCMSSourceParams
 		arg.Name,
 		arg.BaseUrl,
 		arg.MediaHosts,
+		arg.AutoLearnHosts,
 		arg.Priority,
 		arg.UpdatedAtMs,
 		arg.ID,
@@ -1751,6 +1803,29 @@ func (q *Queries) UpsertCMSConfirmation(ctx context.Context, arg UpsertCMSConfir
 		arg.VodID,
 		arg.CreatedAtMs,
 		arg.UpdatedAtMs,
+	)
+	return err
+}
+
+const upsertCMSLearnedHost = `-- name: UpsertCMSLearnedHost :exec
+INSERT INTO playback_cms_learned_hosts(cms_source_id,host,first_seen_at_ms,last_seen_at_ms)
+VALUES (?,?,?,?)
+ON DUPLICATE KEY UPDATE last_seen_at_ms=VALUES(last_seen_at_ms)
+`
+
+type UpsertCMSLearnedHostParams struct {
+	CmsSourceID   string
+	Host          string
+	FirstSeenAtMs int64
+	LastSeenAtMs  int64
+}
+
+func (q *Queries) UpsertCMSLearnedHost(ctx context.Context, arg UpsertCMSLearnedHostParams) error {
+	_, err := q.db.ExecContext(ctx, upsertCMSLearnedHost,
+		arg.CmsSourceID,
+		arg.Host,
+		arg.FirstSeenAtMs,
+		arg.LastSeenAtMs,
 	)
 	return err
 }

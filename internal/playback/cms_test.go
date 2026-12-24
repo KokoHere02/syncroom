@@ -276,6 +276,60 @@ func TestCMSSourceValidationAndHosts(t *testing.T) {
 	}
 }
 
+func TestNormalizeLearnedCMSHost(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want string
+		ok   bool
+	}{
+		{raw: "vip.ffzy-play9.com", want: "vip.ffzy-play9.com", ok: true},
+		{raw: " CDN.Example.COM. ", want: "cdn.example.com", ok: true},
+		{raw: "xn--bcher-kva.example", want: "xn--bcher-kva.example", ok: true},
+		{raw: "127.0.0.1", ok: false},
+		{raw: "localhost", ok: false},
+		{raw: "*.example.com", ok: false},
+		{raw: "bad_host.example.com", ok: false},
+		{raw: "-bad.example.com", ok: false},
+		{raw: "bad-.example.com", ok: false},
+		{raw: "bad..example.com", ok: false},
+		{raw: "https://example.com", ok: false},
+	} {
+		got, ok := normalizeLearnedCMSHost(tc.raw)
+		if got != tc.want || ok != tc.ok {
+			t.Fatalf("normalizeLearnedCMSHost(%q) = %q, %v; want %q, %v", tc.raw, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestCMSHostPolicyStrictAndAutoLearnWithoutDatabase(t *testing.T) {
+	service := &Service{}
+	source := playbackdb.PlaybackCmsSource{
+		ID:         "11111111-1111-4111-8111-111111111111",
+		BaseUrl:    "https://cms.example.com/api.php/provide/vod/",
+		MediaHosts: "cdn.example.com", AutoLearnHosts: false,
+	}
+	policy, err := service.newCMSHostPolicy(context.Background(), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"cms.example.com", "api.cms.example.com", "a.cdn.example.com"} {
+		if !policy.Allows(context.Background(), host) {
+			t.Fatalf("expected host %q to be allowed by base policy", host)
+		}
+	}
+	if policy.Allows(context.Background(), "vip.ffzy-play9.example.com") {
+		t.Fatal("strict policy unexpectedly allowed an unlisted media host")
+	}
+	source.AutoLearnHosts = true
+	policy, err = service.newCMSHostPolicy(context.Background(), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if policy.Allows(context.Background(), "vip.ffzy-play9.example.com") {
+		t.Fatal("policy without database unexpectedly learned a media host")
+	}
+}
+
 func TestDurationsWithinTolerance(t *testing.T) {
 	if !durationsWithinTolerance(120000, 121500) || !durationsWithinTolerance(120000, 118000) {
 		t.Fatal("expected durations within 2 seconds to match")

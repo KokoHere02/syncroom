@@ -177,9 +177,17 @@ func (s *Service) probeSource(ctx context.Context, resourceID, sourceID string) 
 	resolved, probeErr := s.resolveLocator(ctx, src.Provider, src.LocatorType, src.Locator)
 	var facts mediaFacts
 	if probeErr == nil {
-		facts, probeErr = s.probeMediaURL(ctx, resolved, src.Delivery, func(host string) bool {
-			return s.hostAllowed(src.Provider, host)
-		})
+		checkHost := func(host string) bool { return s.hostAllowed(src.Provider, host) }
+		if src.Provider == "maccms" && s.q != nil {
+			if row, rowErr := s.q.GetResourceCMSSource(ctx, resourceID); rowErr == nil {
+				if source, sourceErr := s.q.GetCMSSource(ctx, row.CmsSourceID); sourceErr == nil {
+					if policy, policyErr := s.newCMSHostPolicy(ctx, source); policyErr == nil {
+						checkHost = func(host string) bool { return policy.Allows(ctx, host) }
+					}
+				}
+			}
+		}
+		facts, probeErr = s.probeMediaURL(ctx, resolved, src.Delivery, checkHost)
 	}
 	segmentProbeTimedOut := errors.Is(probeErr, errHLSSegmentProbeTimeout)
 	if segmentProbeTimedOut {

@@ -543,6 +543,10 @@ func (s *Service) ImportCMS(ctx context.Context, actor string, in CMSImportInput
 	if err != nil {
 		return result, err
 	}
+	policy, err := s.newCMSHostPolicy(ctx, source)
+	if err != nil {
+		return result, err
+	}
 	indices := uniqueSortedIndices(in.EpisodeIndices)
 	response, err := s.fetchCMS(ctx, source, url.Values{"ac": {"videolist"}, "ids": {in.VodID}})
 	if err != nil {
@@ -591,7 +595,7 @@ func (s *Service) ImportCMS(ctx context.Context, actor string, in CMSImportInput
 		detail, importErr := s.importCMSEpisode(ctx, cmsEpisodeImport{
 			actor: actor, source: source, video: video, vodID: in.VodID, workTitle: workTitle,
 			episodeName: episodeName, episodeIndex: episodeIndex, candidates: candidates,
-			singleEpisode: maxEpisodes <= 1,
+			singleEpisode: maxEpisodes <= 1, policy: policy,
 		})
 		if importErr != nil {
 			if ctx.Err() != nil {
@@ -651,6 +655,7 @@ type cmsEpisodeImport struct {
 	episodeIndex  int
 	candidates    []cmsCandidate
 	singleEpisode bool
+	policy        *cmsHostPolicy
 }
 
 func (s *Service) importCMSEpisode(ctx context.Context, in cmsEpisodeImport) (ResourceDetail, error) {
@@ -677,6 +682,15 @@ func (s *Service) importCMSEpisode(ctx context.Context, in cmsEpisodeImport) (Re
 		cleanup()
 		return ResourceDetail{}, err
 	}
+	policy := in.policy
+	if policy == nil {
+		var err error
+		policy, err = s.newCMSHostPolicy(ctx, in.source)
+		if err != nil {
+			cleanup()
+			return ResourceDetail{}, err
+		}
+	}
 	seen := map[string]struct{}{}
 	usable := 0
 	firstError := ""
@@ -686,7 +700,7 @@ func (s *Service) importCMSEpisode(ctx context.Context, in cmsEpisodeImport) (Re
 			return ResourceDetail{}, ctx.Err()
 		}
 		locator, delivery, err := s.resolveCMSCandidate(ctx, candidate.rawURL, func(host string) bool {
-			return cmsSourceAllowsHost(in.source, host)
+			return policy.Allows(ctx, host)
 		})
 		if err != nil {
 			if firstError == "" {

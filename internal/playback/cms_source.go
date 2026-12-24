@@ -6,10 +6,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -17,14 +20,16 @@ import (
 )
 
 const (
-	maxCMSMediaHosts = 32
+	maxCMSMediaHosts   = 32
+	maxCMSLearnedHosts = 256
 )
 
 type CMSSourceInput struct {
-	Name       string   `json:"name"`
-	BaseURL    string   `json:"base_url"`
-	MediaHosts []string `json:"media_hosts"`
-	Priority   int32    `json:"priority"`
+	Name           string   `json:"name"`
+	BaseURL        string   `json:"base_url"`
+	MediaHosts     []string `json:"media_hosts"`
+	AutoLearnHosts bool     `json:"auto_learn_hosts"`
+	Priority       int32    `json:"priority"`
 }
 
 type CMSSourceInfo struct {
@@ -32,6 +37,8 @@ type CMSSourceInfo struct {
 	Name                string   `json:"name"`
 	BaseURL             string   `json:"base_url"`
 	MediaHosts          []string `json:"media_hosts"`
+	AutoLearnHosts      bool     `json:"auto_learn_hosts"`
+	LearnedHosts        []string `json:"learned_hosts"`
 	Priority            int32    `json:"priority"`
 	Enabled             bool     `json:"enabled"`
 	HealthStatus        string   `json:"health_status"`
@@ -203,9 +210,13 @@ func storedCMSMediaHosts(raw string) []string {
 	return uniqueStrings(hosts)
 }
 
-func presentCMSSource(src playbackdb.PlaybackCmsSource) CMSSourceInfo {
+func presentCMSSource(src playbackdb.PlaybackCmsSource, learnedHosts []string) CMSSourceInfo {
+	if learnedHosts == nil {
+		learnedHosts = []string{}
+	}
 	return CMSSourceInfo{
 		ID: src.ID, Name: src.Name, BaseURL: src.BaseUrl, MediaHosts: storedCMSMediaHosts(src.MediaHosts),
+		AutoLearnHosts: src.AutoLearnHosts, LearnedHosts: learnedHosts,
 		Priority: src.Priority, Enabled: src.Enabled, HealthStatus: src.HealthStatus,
 		LastProbeAtMS: src.LastProbeAtMs, LastOkAtMS: src.LastOkAtMs,
 		LastErrorCode: src.LastErrorCode, LastErrorMessage: src.LastErrorMessage,
@@ -223,6 +234,133 @@ func cmsSourceAllowedHosts(src playbackdb.PlaybackCmsSource) []string {
 	}
 	hosts = append(hosts, storedCMSMediaHosts(src.MediaHosts)...)
 	return uniqueStrings(hosts)
+}
+
+func normalizeLearnedCMSHost(raw string) (string, bool) {
+	if strings.Contains(raw, "*") {
+		return "", false
+	}
+	host := strings.TrimSuffix(normalizeAllowedHost(raw), ".")
+	if host == "" || len(host) > 253 || !strings.Contains(host, ".") || net.ParseIP(host) != nil {
+		return "", false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return "", false
+		}
+		for _, r := range label {
+			if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
+				return "", false
+			}
+		}
+	}
+	return host, true
+}
+
+type cmsHostPolicy struct {
+	s          *Service
+	sourceID   string
+	autoLearn  bool
+	mu         sync.Mutex
+	allowed    []string
+	learnedSet map[string]struct{}
+}
+
+func (s *Service) newCMSHostPolicy(ctx context.Context, src playbackdb.PlaybackCmsSource) (*cmsHostPolicy, error) {
+	policy := &cmsHostPolicy{
+		s: s, sourceID: src.ID, autoLearn: src.AutoLearnHosts,
+		allowed: cmsSourceAllowedHosts(src), learnedSet: map[string]struct{}{},
+	}
+	if src.AutoLearnHosts && s != nil && s.q != nil {
+		learned, err := s.q.ListCMSLearnedHosts(ctx, src.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, raw := range learned {
+			host, ok := normalizeLearnedCMSHost(raw)
+			if !ok {
+				continue
+			}
+			policy.learnedSet[host] = struct{}{}
+			policy.allowed = append(policy.allowed, host)
+		}
+	}
+	policy.allowed = uniqueStrings(policy.allowed)
+	return policy, nil
+}
+
+func (p *cmsHostPolicy) Allows(ctx context.Context, host string) bool {
+	if p == nil {
+		return false
+	}
+	host = normalizeAllowedHost(host)
+	if host == "" {
+		return false
+	}
+	p.mu.Lock()
+	allowed := hostMatchesAny(host, p.allowed)
+	p.mu.Unlock()
+	if allowed {
+		return true
+	}
+	if !p.autoLearn || p.s == nil || p.s.q == nil {
+		return false
+	}
+	normalized, ok := normalizeLearnedCMSHost(host)
+	if !ok {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if hostMatchesAny(normalized, p.allowed) {
+		return true
+	}
+	if len(p.learnedSet) >= maxCMSLearnedHosts {
+		slog.Warn("playback CMS learned host limit reached", "source_id", p.sourceID, "limit", maxCMSLearnedHosts)
+		return false
+	}
+	if err := p.s.learnCMSHost(ctx, p.sourceID, normalized); err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("playback CMS media host auto-learn failed", "source_id", p.sourceID, "error_type", fmt.Sprintf("%T", err))
+		}
+		return false
+	}
+	p.allowed = append(p.allowed, normalized)
+	p.learnedSet[normalized] = struct{}{}
+	return true
+}
+
+func (s *Service) learnCMSHost(ctx context.Context, sourceID, host string) error {
+	now := s.nowMS()
+	if err := s.q.UpsertCMSLearnedHost(ctx, playbackdb.UpsertCMSLearnedHostParams{
+		CmsSourceID: sourceID, Host: host, FirstSeenAtMs: now, LastSeenAtMs: now,
+	}); err != nil {
+		return err
+	}
+	s.addCMSHostCache(host)
+	slog.Info("playback CMS media host auto-learned", "source_id", sourceID, "host", host)
+	return nil
+}
+
+func (s *Service) addCMSHostCache(host string) {
+	s.cmsHostsMu.Lock()
+	defer s.cmsHostsMu.Unlock()
+	if hostMatchesAny(host, s.cmsHosts) {
+		return
+	}
+	s.cmsHosts = append(s.cmsHosts, host)
+}
+
+func (s *Service) presentCMSSourceInfo(ctx context.Context, src playbackdb.PlaybackCmsSource) (CMSSourceInfo, error) {
+	learned := make([]string, 0)
+	if s != nil && s.q != nil {
+		rows, err := s.q.ListCMSLearnedHosts(ctx, src.ID)
+		if err != nil {
+			return CMSSourceInfo{}, err
+		}
+		learned = rows
+	}
+	return presentCMSSource(src, learned), nil
 }
 
 func cmsSourceAPIHosts(src playbackdb.PlaybackCmsSource) []string {
@@ -252,6 +390,13 @@ func (s *Service) refreshCMSHostCache(ctx context.Context) error {
 	hosts := s.legacyAllowedHosts()
 	for _, row := range rows {
 		hosts = append(hosts, cmsSourceAllowedHosts(row)...)
+		if row.AutoLearnHosts {
+			learned, err := s.q.ListCMSLearnedHosts(ctx, row.ID)
+			if err != nil {
+				return err
+			}
+			hosts = append(hosts, learned...)
+		}
 	}
 	s.setCMSHosts(hosts)
 	return nil
@@ -283,9 +428,39 @@ func (s *Service) ListCMSSources(ctx context.Context) (CMSSourceList, error) {
 	}
 	result := CMSSourceList{Items: make([]CMSSourceInfo, 0, len(rows))}
 	for _, row := range rows {
-		result.Items = append(result.Items, presentCMSSource(row))
+		info, err := s.presentCMSSourceInfo(ctx, row)
+		if err != nil {
+			return CMSSourceList{}, err
+		}
+		result.Items = append(result.Items, info)
 	}
 	return result, nil
+}
+
+func (s *Service) RemoveCMSLearnedHost(ctx context.Context, sourceID, host string) (CMSSourceInfo, error) {
+	if !validUUID(sourceID) {
+		return CMSSourceInfo{}, errNotFound
+	}
+	source, err := s.q.GetCMSSource(ctx, sourceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CMSSourceInfo{}, errNotFound
+	}
+	if err != nil {
+		return CMSSourceInfo{}, err
+	}
+	normalized, ok := normalizeLearnedCMSHost(host)
+	if !ok {
+		return CMSSourceInfo{}, sourceFault("PLAYBACK_CMS_SOURCE_INVALID", "自动学习域名格式无效", 400)
+	}
+	if _, err := s.q.DeleteCMSLearnedHost(ctx, playbackdb.DeleteCMSLearnedHostParams{
+		CmsSourceID: source.ID, Host: normalized,
+	}); err != nil {
+		return CMSSourceInfo{}, err
+	}
+	if err := s.refreshCMSHostCache(ctx); err != nil {
+		return CMSSourceInfo{}, err
+	}
+	return s.presentCMSSourceInfo(ctx, source)
 }
 
 func (s *Service) CreateCMSSource(ctx context.Context, in CMSSourceInput) (CMSSourceInfo, error) {
@@ -309,7 +484,8 @@ func (s *Service) CreateCMSSource(ctx context.Context, in CMSSourceInput) (CMSSo
 	id := newID()
 	if err := s.q.CreateCMSSource(ctx, playbackdb.CreateCMSSourceParams{
 		ID: id, Name: in.Name, BaseUrl: in.BaseURL, MediaHosts: strings.Join(in.MediaHosts, ","),
-		Priority: in.Priority, Enabled: true, HealthStatus: "unknown", CreatedAtMs: now, UpdatedAtMs: now,
+		AutoLearnHosts: in.AutoLearnHosts, Priority: in.Priority, Enabled: true,
+		HealthStatus: "unknown", CreatedAtMs: now, UpdatedAtMs: now,
 	}); err != nil {
 		return CMSSourceInfo{}, err
 	}
@@ -357,7 +533,7 @@ func (s *Service) UpdateCMSSource(ctx context.Context, id string, in CMSSourceIn
 	}
 	if _, err := s.q.UpdateCMSSource(ctx, playbackdb.UpdateCMSSourceParams{
 		Name: in.Name, BaseUrl: in.BaseURL, MediaHosts: strings.Join(in.MediaHosts, ","),
-		Priority: in.Priority, UpdatedAtMs: s.nowMS(), ID: id,
+		AutoLearnHosts: in.AutoLearnHosts, Priority: in.Priority, UpdatedAtMs: s.nowMS(), ID: id,
 	}); err != nil {
 		return CMSSourceInfo{}, err
 	}
@@ -404,7 +580,7 @@ func (s *Service) SetCMSSourceState(ctx context.Context, id, action string) (CMS
 		if err != nil {
 			return CMSSourceInfo{}, err
 		}
-		return presentCMSSource(updated), nil
+		return s.presentCMSSourceInfo(ctx, updated)
 	case "enable":
 		if _, err := s.q.SetCMSSourceEnabled(ctx, playbackdb.SetCMSSourceEnabledParams{
 			Enabled: true, UpdatedAtMs: s.nowMS(), ID: id,
@@ -450,7 +626,11 @@ func (s *Service) probeCMSSource(ctx context.Context, row playbackdb.PlaybackCms
 	now := s.nowMS()
 	_, probeErr := s.fetchCMS(ctx, row, url.Values{"ac": {"videolist"}, "pg": {"1"}})
 	if probeErr != nil && (errors.Is(probeErr, context.Canceled) || ctx.Err() != nil) {
-		return presentCMSSource(row), probeErr
+		info, infoErr := s.presentCMSSourceInfo(ctx, row)
+		if infoErr != nil {
+			return presentCMSSource(row, nil), probeErr
+		}
+		return info, probeErr
 	}
 	if probeErr == nil {
 		if err := s.q.UpdateCMSSourceHealth(ctx, playbackdb.UpdateCMSSourceHealthParams{
@@ -481,7 +661,11 @@ func (s *Service) probeCMSSource(ctx context.Context, row playbackdb.PlaybackCms
 	if err != nil {
 		return CMSSourceInfo{}, err
 	}
-	return presentCMSSource(updated), probeErr
+	info, infoErr := s.presentCMSSourceInfo(ctx, updated)
+	if infoErr != nil {
+		return CMSSourceInfo{}, infoErr
+	}
+	return info, probeErr
 }
 
 func (s *Service) ProbeDueCMSSources(ctx context.Context) (int, error) {

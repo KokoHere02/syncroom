@@ -13,14 +13,25 @@ SELECT * FROM playback_cms_sources WHERE enabled=1 ORDER BY priority,id;
 -- name: GetCMSSource :one
 SELECT * FROM playback_cms_sources WHERE id=?;
 
+-- name: ListCMSLearnedHosts :many
+SELECT host FROM playback_cms_learned_hosts WHERE cms_source_id=? ORDER BY last_seen_at_ms DESC,host;
+
+-- name: UpsertCMSLearnedHost :exec
+INSERT INTO playback_cms_learned_hosts(cms_source_id,host,first_seen_at_ms,last_seen_at_ms)
+VALUES (?,?,?,?)
+ON DUPLICATE KEY UPDATE last_seen_at_ms=VALUES(last_seen_at_ms);
+
+-- name: DeleteCMSLearnedHost :execrows
+DELETE FROM playback_cms_learned_hosts WHERE cms_source_id=? AND host=?;
+
 -- name: CreateCMSSource :exec
 INSERT INTO playback_cms_sources(
-  id,name,base_url,media_hosts,priority,enabled,health_status,created_at_ms,updated_at_ms
-) VALUES (?,?,?,?,?,?,?,?,?);
+  id,name,base_url,media_hosts,auto_learn_hosts,priority,enabled,health_status,created_at_ms,updated_at_ms
+) VALUES (?,?,?,?,?,?,?,?,?,?);
 
 -- name: UpdateCMSSource :execrows
 UPDATE playback_cms_sources
-SET name=?,base_url=?,media_hosts=?,priority=?,updated_at_ms=?
+SET name=?,base_url=?,media_hosts=?,auto_learn_hosts=?,priority=?,updated_at_ms=?
 WHERE id=?;
 
 -- name: SetCMSSourceEnabled :execrows

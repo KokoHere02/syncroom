@@ -148,6 +148,7 @@ CREATE TABLE IF NOT EXISTS playback_cms_sources (
     name VARCHAR(80) NOT NULL,
     base_url VARCHAR(1024) NOT NULL,
     media_hosts VARCHAR(1024) NOT NULL DEFAULT '',
+    auto_learn_hosts BOOLEAN NOT NULL DEFAULT FALSE,
     priority INT NOT NULL DEFAULT 100,
     enabled BOOLEAN NOT NULL DEFAULT TRUE,
     health_status VARCHAR(16) NOT NULL DEFAULT 'unknown',
@@ -168,6 +169,20 @@ CREATE TABLE IF NOT EXISTS playback_cms_sources (
         created_at_ms >= 0 AND updated_at_ms >= created_at_ms
         AND last_probe_at_ms >= 0 AND last_ok_at_ms >= 0
     )
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS playback_cms_learned_hosts (
+    cms_source_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+    host VARCHAR(255) NOT NULL,
+    first_seen_at_ms BIGINT NOT NULL,
+    last_seen_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (cms_source_id, host),
+    INDEX idx_playback_cms_learned_hosts_seen (cms_source_id, last_seen_at_ms),
+    CONSTRAINT chk_playback_cms_learned_hosts_host CHECK (CHAR_LENGTH(TRIM(host)) > 0),
+    CONSTRAINT chk_playback_cms_learned_hosts_time CHECK (
+        first_seen_at_ms >= 0 AND last_seen_at_ms >= first_seen_at_ms
+    ),
+    CONSTRAINT fk_playback_cms_learned_hosts_source FOREIGN KEY (cms_source_id) REFERENCES playback_cms_sources(id) ON DELETE CASCADE
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS playback_resources (

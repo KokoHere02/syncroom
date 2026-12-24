@@ -190,6 +190,175 @@ func TestMySQLDynamicWorkPlayback(t *testing.T) {
 	}
 }
 
+type cmsPlaybackTestTransport struct {
+	base   http.RoundTripper
+	target string
+}
+
+func (t cmsPlaybackTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.URL.Scheme = "http"
+	clone.URL.Host = t.target
+	clone.Host = t.target
+	return t.base.RoundTrip(clone)
+}
+
+func TestMySQLCMSSourceAutoLearnsAndRemovesMediaHosts(t *testing.T) {
+	dsn := os.Getenv("SYNCROOM_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("requires disposable MySQL schema")
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	t.Setenv("PLAYBACK_CMS_BASE_URL", "")
+	t.Setenv("PLAYBACK_CMS_MEDIA_HOSTS", "")
+
+	const learnedHost = "vip.ffzy-play9.example"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api.php/provide/vod/":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"code":1,"msg":"ok","page":1,"pagecount":1,"total":1,"list":[{
+				"vod_id":"9200","vod_name":"自动学习测试","vod_year":"2026",
+				"vod_play_from":"feifan$$$ffm3u8",
+				"vod_play_url":"正片$https://%s/feifan.m3u8$$$正片$https://%s/ffm3u8.m3u8"
+			}]}`, learnedHost, learnedHost)
+		case "/feifan.m3u8", "/ffm3u8.m3u8":
+			writeVODPlaylist(w, 120)
+		case "/seg.ts":
+			w.Header().Set("Content-Type", "video/mp2t")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("0123456789abcdef"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	service := New(db)
+	service.allowInsecure = true
+	service.client = &http.Client{Transport: cmsPlaybackTestTransport{
+		base: server.Client().Transport, target: strings.TrimPrefix(server.URL, "http://"),
+	}}
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	service.now = func() time.Time { return now }
+
+	actor, workID := newID(), newID()
+	suffix := strings.ReplaceAll(newID(), "-", "")[:10]
+	if _, err := db.ExecContext(ctx,
+		"INSERT INTO users(id,username_normalized,nickname,password_hash,created_at_ms,updated_at_ms) VALUES(?,?,'测试用户','$argon2id$test',1,1)",
+		actor, "autolearn-"+suffix,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO catalog_works(
+			id,work_type,title,original_title,overview,release_year,episode_count,updated_at_ms,created_at_ms
+		) VALUES(?, 'anime', '自动学习测试', 'Auto Learn Test', '', 2026, 1, 1, 1)`, workID); err != nil {
+		t.Fatal(err)
+	}
+	source, err := service.CreateCMSSource(ctx, CMSSourceInput{
+		Name: "自动学习源-" + suffix, BaseURL: server.URL + "/api.php/provide/vod/",
+		AutoLearnHosts: true, Priority: 100,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = db.Exec("DELETE FROM playback_resources WHERE created_by_user_id=?", actor)
+		_, _ = db.Exec("DELETE FROM playback_cms_sources WHERE id=?", source.ID)
+		_, _ = db.Exec("DELETE FROM catalog_works WHERE id=?", workID)
+		_, _ = db.Exec("DELETE FROM users WHERE id=?", actor)
+	})
+	if !source.AutoLearnHosts || len(source.LearnedHosts) != 0 {
+		t.Fatalf("created source = %+v", source)
+	}
+	if service.hostAllowed("maccms", learnedHost) {
+		t.Fatal("new host should not be allowed before playback probing")
+	}
+
+	episodeIndex := 0
+	prepared, err := service.PrepareWorkPlayback(ctx, actor, workID, DynamicPlaybackInput{
+		SourceID: source.ID, VodID: "9200", EpisodeIndex: &episodeIndex, LineName: "feifan",
+	})
+	if err != nil {
+		t.Fatalf("auto-learn playback preparation failed: %v", err)
+	}
+	if prepared.Resource.Status != "ready" {
+		t.Fatalf("prepared resource = %+v", prepared.Resource)
+	}
+	listed, err := service.ListCMSSources(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, item := range listed.Items {
+		if item.ID != source.ID {
+			continue
+		}
+		found = true
+		if !item.AutoLearnHosts || len(item.LearnedHosts) != 1 || item.LearnedHosts[0] != learnedHost {
+			t.Fatalf("learned source = %+v", item)
+		}
+	}
+	if !found {
+		t.Fatal("created source missing from CMS source list")
+	}
+	var learnedCount int
+	if err := db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM playback_cms_learned_hosts WHERE cms_source_id=? AND host=?",
+		source.ID, learnedHost,
+	).Scan(&learnedCount); err != nil {
+		t.Fatal(err)
+	}
+	if learnedCount != 1 || !service.hostAllowed("maccms", learnedHost) {
+		t.Fatalf("learned host not persisted or cached: count=%d allowed=%v", learnedCount, service.hostAllowed("maccms", learnedHost))
+	}
+
+	updated, err := service.UpdateCMSSource(ctx, source.ID, CMSSourceInput{
+		Name: source.Name, BaseURL: source.BaseURL, MediaHosts: source.MediaHosts,
+		AutoLearnHosts: false, Priority: source.Priority,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.AutoLearnHosts || len(updated.LearnedHosts) != 1 || service.hostAllowed("maccms", learnedHost) {
+		t.Fatalf("strict mode should exclude learned hosts: %+v allowed=%v", updated, service.hostAllowed("maccms", learnedHost))
+	}
+	updated, err = service.UpdateCMSSource(ctx, source.ID, CMSSourceInput{
+		Name: source.Name, BaseURL: source.BaseURL, MediaHosts: source.MediaHosts,
+		AutoLearnHosts: true, Priority: source.Priority,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !updated.AutoLearnHosts || !service.hostAllowed("maccms", learnedHost) {
+		t.Fatalf("re-enabled auto-learn should restore learned hosts: %+v allowed=%v", updated, service.hostAllowed("maccms", learnedHost))
+	}
+
+	removed, err := service.RemoveCMSLearnedHost(ctx, source.ID, learnedHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(removed.LearnedHosts) != 0 || service.hostAllowed("maccms", learnedHost) {
+		t.Fatalf("removed host still present: %+v allowed=%v", removed, service.hostAllowed("maccms", learnedHost))
+	}
+	if err := db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM playback_cms_learned_hosts WHERE cms_source_id=? AND host=?",
+		source.ID, learnedHost,
+	).Scan(&learnedCount); err != nil {
+		t.Fatal(err)
+	}
+	if learnedCount != 0 {
+		t.Fatalf("removed learned host still persisted: %d", learnedCount)
+	}
+}
+
 func TestMySQLPlayerPageDeduplicatesAndToleratesSlowSegment(t *testing.T) {
 	dsn := os.Getenv("SYNCROOM_TEST_MYSQL_DSN")
 	if dsn == "" {

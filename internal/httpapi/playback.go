@@ -165,6 +165,10 @@ func (a accountEndpoints) playbackRoutes(r chi.Router) {
 		source, err := a.playback.UpdateCMSSource(r.Context(), chi.URLParam(r, "source"), in)
 		return http.StatusOK, source, err
 	}))
+	r.With(a.checkCSRF).Method(http.MethodDelete, "/admin/playback-cms/sources/{source}/learned-hosts/{host}", handle("staff", func(_ http.ResponseWriter, r *http.Request, _ auth.Identity) (int, any, error) {
+		source, err := a.playback.RemoveCMSLearnedHost(r.Context(), chi.URLParam(r, "source"), chi.URLParam(r, "host"))
+		return http.StatusOK, source, err
+	}))
 	r.With(a.checkCSRF).Method(http.MethodPost, "/admin/playback-cms/sources/{source}/state", handle("staff", func(w http.ResponseWriter, r *http.Request, _ auth.Identity) (int, any, error) {
 		var in struct {
 			Action string `json:"action"`
