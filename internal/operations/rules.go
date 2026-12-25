@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"log/slog"
 	"time"
+
+	"syncroom/internal/platformconfig"
 )
 
 type Rules struct {
@@ -17,15 +19,30 @@ type Rules struct {
 }
 
 func (s *Service) Rules(ctx context.Context) (Rules, error) {
-	var r Rules
-	e := s.db.QueryRowContext(ctx, "SELECT revision,room_capacity,owner_rooms,invite_hours,file_bytes,storage_bytes FROM platform_rules WHERE id=1").Scan(&r.Revision, &r.Capacity, &r.Rooms, &r.Hours, &r.File, &r.Storage)
+	var revision int64
+	var raw []byte
+	if e := s.db.QueryRowContext(ctx, "SELECT revision,value FROM configs WHERE name=?", platformconfig.RulesName).Scan(&revision, &raw); e != nil {
+		return Rules{}, e
+	}
+	config, e := platformconfig.DecodeRules(raw)
+	if e != nil {
+		return Rules{}, e
+	}
+	r := Rules{
+		Revision: revision,
+		Capacity: int(config.RoomCapacity),
+		Rooms:    int(config.OwnerRooms),
+		Hours:    int(config.InviteHours),
+		File:     config.FileBytes,
+		Storage:  config.StorageBytes,
+	}
 	if r.File == 0 {
 		r.File = s.fileLimit
 	}
 	if r.Rooms == 0 {
 		r.Rooms = s.ownerLimit
 	}
-	return r, e
+	return r, nil
 }
 
 const usage = " FROM media_versions v JOIN media_assets a ON a.id=v.asset_id WHERE v.expected_size_bytes>0 AND v.storage_state<>'released'"
@@ -48,10 +65,20 @@ func (s *Service) ChangeRules(ctx context.Context, actor string, r Rules, previe
 	if r.Capacity < 0 || r.Capacity > 100000 || r.Rooms < 1 || r.Rooms > 100000 || r.Hours < 1 || r.Hours > 720 || r.File < 1 || r.File > 10000*(8<<20) || r.Storage < 0 || r.Storage > 1<<53-1 {
 		return nil, ErrInput
 	}
+	encoded, e := platformconfig.EncodeRules(platformconfig.Rules{
+		RoomCapacity: int32(r.Capacity),
+		OwnerRooms:   int32(r.Rooms),
+		InviteHours:  int32(r.Hours),
+		FileBytes:    r.File,
+		StorageBytes: r.Storage,
+	})
+	if e != nil {
+		return nil, e
+	}
 	var impact Record
 	err := s.write(ctx, func(tx *sql.Tx) error {
 		var rev int64
-		if e := tx.QueryRowContext(ctx, "SELECT revision FROM platform_rules WHERE id=1 FOR UPDATE").Scan(&rev); e != nil {
+		if e := tx.QueryRowContext(ctx, "SELECT revision FROM configs WHERE name=? FOR UPDATE", platformconfig.RulesName).Scan(&rev); e != nil {
 			return e
 		}
 		if rev != r.Revision {
@@ -65,8 +92,16 @@ func (s *Service) ChangeRules(ctx context.Context, actor string, r Rules, previe
 		if preview {
 			return nil
 		}
-		if _, e = tx.ExecContext(ctx, "UPDATE platform_rules SET revision=revision+1,room_capacity=?,owner_rooms=?,invite_hours=?,file_bytes=?,storage_bytes=? WHERE id=1", r.Capacity, r.Rooms, r.Hours, r.File, r.Storage); e != nil {
+		result, e := tx.ExecContext(ctx, "UPDATE configs SET value=?,revision=revision+1,updated_at_ms=? WHERE name=? AND revision=?", encoded, time.Now().UnixMilli(), platformconfig.RulesName, rev)
+		if e != nil {
 			return e
+		}
+		affected, e := result.RowsAffected()
+		if e != nil {
+			return e
+		}
+		if affected != 1 {
+			return ErrConflict
 		}
 		return audit(ctx, tx, actor, "rules.update", "platform", r)
 	})

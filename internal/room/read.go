@@ -23,7 +23,7 @@ func tokenFor(key []byte, id string) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 func (s *Service) createInvite(ctx context.Context, q *roomdb.Queries, id, actor, inviteID string, c Command, now int64) error {
-	limits, limitErr := q.PlatformLimits(ctx)
+	limits, limitErr := loadPlatformLimits(ctx, q)
 	if limitErr != nil {
 		return limitErr
 	}
@@ -394,7 +394,7 @@ type Page struct {
 
 func (s *Service) List(ctx context.Context, actor, scope, cursor, asset string) (Page, error) {
 	p := Page{Items: []Summary{}, Limit: s.limit}
-	limits, limitErr := s.q.PlatformLimits(ctx)
+	limits, limitErr := loadPlatformLimits(ctx, s.q)
 	if limitErr != nil {
 		return p, limitErr
 	}

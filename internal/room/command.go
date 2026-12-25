@@ -225,7 +225,7 @@ func (s *Service) Create(ctx context.Context, actor string, c Command) (Ack, err
 	if err != nil {
 		return Ack{}, err
 	}
-	limits, err := q.PlatformLimits(ctx)
+	limits, err := loadPlatformLimits(ctx, q)
 	if err != nil {
 		return Ack{}, err
 	}
@@ -687,7 +687,7 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 		if err != nil {
 			return "", nil, err
 		}
-		limits, err := q.PlatformLimits(ctx)
+		limits, err := loadPlatformLimits(ctx, q)
 		if err != nil {
 			return "", nil, err
 		}
@@ -752,7 +752,7 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 		if c.MaxUses != nil {
 			uses = *c.MaxUses
 		}
-		limits, err := q.PlatformLimits(ctx)
+		limits, err := loadPlatformLimits(ctx, q)
 		if err != nil {
 			return "", nil, err
 		}
@@ -788,7 +788,7 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 			now = max(now, current.CreatedAtMs+1)
 		}
 		if c.ValidHours == nil {
-			limits, err := q.PlatformLimits(ctx)
+			limits, err := loadPlatformLimits(ctx, q)
 			if err != nil {
 				return "", nil, err
 			}
@@ -827,7 +827,7 @@ func (s *Service) applyChange(ctx context.Context, q *roomdb.Queries, r roomdb.R
 		if err != nil {
 			return "", nil, err
 		}
-		limits, err := q.PlatformLimits(ctx)
+		limits, err := loadPlatformLimits(ctx, q)
 		if err != nil {
 			return "", nil, err
 		}

@@ -188,7 +188,7 @@ func (s *Service) changeMember(ctx context.Context, q *roomdb.Queries, r roomdb.
 		if err != nil {
 			return err
 		}
-		limits, err := q.PlatformLimits(ctx)
+		limits, err := loadPlatformLimits(ctx, q)
 		if err != nil {
 			return err
 		}

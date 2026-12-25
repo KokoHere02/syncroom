@@ -296,13 +296,6 @@ CREATE TABLE IF NOT EXISTS media_versions (
     CHECK (status IN ('uploading', 'processing', 'ready', 'failed'))
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
-CREATE TABLE IF NOT EXISTS platform_rules (
- id INT PRIMARY KEY, revision BIGINT NOT NULL DEFAULT 1, room_capacity INT NOT NULL DEFAULT 0,
- owner_rooms INT NOT NULL DEFAULT 0, invite_hours INT NOT NULL DEFAULT 720,
- file_bytes BIGINT NOT NULL DEFAULT 0, storage_bytes BIGINT NOT NULL DEFAULT 0
-) ENGINE=InnoDB;
-INSERT IGNORE INTO platform_rules(id) VALUES(1);
-
 CREATE TABLE IF NOT EXISTS configs (
  id BIGINT AUTO_INCREMENT PRIMARY KEY,
  name VARCHAR(64) NOT NULL,
@@ -313,7 +306,8 @@ CREATE TABLE IF NOT EXISTS configs (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 INSERT IGNORE INTO configs(name,value,revision,updated_at_ms) VALUES
-('homepage','{"heroes":[],"sections":[{"key":"popular_anime","title":"人气动漫","subtitle":"高分口碑动画精选","items":[]},{"key":"popular_tv","title":"热门剧集","subtitle":"正在讨论的系列作品","items":[]},{"key":"popular_movie","title":"热门电影","subtitle":"近期人气影片","items":[]}]}',1,0);
+('homepage','{"heroes":[],"sections":[{"key":"popular_anime","title":"人气动漫","subtitle":"高分口碑动画精选","items":[]},{"key":"popular_tv","title":"热门剧集","subtitle":"正在讨论的系列作品","items":[]},{"key":"popular_movie","title":"热门电影","subtitle":"近期人气影片","items":[]}]}',1,0),
+('platform_rules','{"room_capacity":0,"owner_rooms":0,"invite_hours":720,"file_bytes":0,"storage_bytes":0}',1,0);
 
 CREATE TABLE IF NOT EXISTS catalog_terms (
  id BIGINT AUTO_INCREMENT PRIMARY KEY, kind VARCHAR(12) NOT NULL, name VARCHAR(64) NOT NULL,

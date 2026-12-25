@@ -1,5 +1,5 @@
--- name: PlatformLimits :one
-SELECT room_capacity,owner_rooms,invite_hours FROM platform_rules WHERE id=1 FOR SHARE;
+-- name: PlatformRules :one
+SELECT value FROM configs WHERE name=sqlc.arg(name) FOR SHARE;
 
 -- name: LockOwner :one
 SELECT id FROM users WHERE id=? AND status='active' FOR UPDATE;

@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"syncroom/internal/catalog/catalogdb"
+	"syncroom/internal/platformconfig"
 	"syncroom/internal/storage"
 )
 
@@ -29,10 +30,16 @@ func (s *Service) reserve(ctx context.Context, tx *sql.Tx, owner string, size in
 	if err := tx.QueryRowContext(ctx, "SELECT id FROM users WHERE id=? AND status='active' FOR UPDATE", owner).Scan(&id); err != nil {
 		return err
 	}
-	var file, quota, occupied int64
-	if err := tx.QueryRowContext(ctx, "SELECT file_bytes,storage_bytes FROM platform_rules WHERE id=1 FOR SHARE").Scan(&file, &quota); err != nil {
+	var raw []byte
+	if err := tx.QueryRowContext(ctx, "SELECT value FROM configs WHERE name=? FOR SHARE", platformconfig.RulesName).Scan(&raw); err != nil {
 		return err
 	}
+	config, err := platformconfig.DecodeRules(raw)
+	if err != nil {
+		return err
+	}
+	file, quota := config.FileBytes, config.StorageBytes
+	var occupied int64
 	if file == 0 {
 		file = s.maxBytes
 	}

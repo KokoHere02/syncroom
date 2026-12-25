@@ -162,6 +162,36 @@ func (q *Queries) EventsAfter(ctx context.Context, arg EventsAfterParams) ([]Eve
 	return items, nil
 }
 
+const getPlaybackOrigin = `-- name: GetPlaybackOrigin :one
+SELECT provider,collection_id,item_key,line_key,collection_title,item_title,line_title
+FROM playback_resource_origins WHERE resource_id=?
+`
+
+type GetPlaybackOriginRow struct {
+	Provider        string
+	CollectionID    string
+	ItemKey         string
+	LineKey         string
+	CollectionTitle string
+	ItemTitle       string
+	LineTitle       string
+}
+
+func (q *Queries) GetPlaybackOrigin(ctx context.Context, resourceID string) (GetPlaybackOriginRow, error) {
+	row := q.db.QueryRowContext(ctx, getPlaybackOrigin, resourceID)
+	var i GetPlaybackOriginRow
+	err := row.Scan(
+		&i.Provider,
+		&i.CollectionID,
+		&i.ItemKey,
+		&i.LineKey,
+		&i.CollectionTitle,
+		&i.ItemTitle,
+		&i.LineTitle,
+	)
+	return i, err
+}
+
 const getRoom = `-- name: GetRoom :one
 SELECT id, creator_id, owner_id, playback_resource_id, name, description, capacity, join_policy, status, media_epoch, playback_version, playing, position_ms, anchor_server_ms, playback_rate, invite_valid_hours, invite_max_uses, settings_version, last_seq, created_at_ms, updated_at_ms, ended_at_ms, ended_by_user_id FROM rooms WHERE id=?
 `
@@ -333,36 +363,6 @@ func (q *Queries) MediaDuration(ctx context.Context, id string) (int64, error) {
 	var duration_ms int64
 	err := row.Scan(&duration_ms)
 	return duration_ms, err
-}
-
-const getPlaybackOrigin = `-- name: GetPlaybackOrigin :one
-SELECT provider,collection_id,item_key,line_key,collection_title,item_title,line_title
-FROM playback_resource_origins WHERE resource_id=?
-`
-
-type GetPlaybackOriginRow struct {
-	Provider        string
-	CollectionID    string
-	ItemKey         string
-	LineKey         string
-	CollectionTitle string
-	ItemTitle       string
-	LineTitle       string
-}
-
-func (q *Queries) GetPlaybackOrigin(ctx context.Context, resourceID string) (GetPlaybackOriginRow, error) {
-	row := q.db.QueryRowContext(ctx, getPlaybackOrigin, resourceID)
-	var i GetPlaybackOriginRow
-	err := row.Scan(
-		&i.Provider,
-		&i.CollectionID,
-		&i.ItemKey,
-		&i.LineKey,
-		&i.CollectionTitle,
-		&i.ItemTitle,
-		&i.LineTitle,
-	)
-	return i, err
 }
 
 const memberCount = `-- name: MemberCount :one
@@ -603,21 +603,15 @@ func (q *Queries) NewRoom(ctx context.Context, arg NewRoomParams) error {
 	return err
 }
 
-const platformLimits = `-- name: PlatformLimits :one
-SELECT room_capacity,owner_rooms,invite_hours FROM platform_rules WHERE id=1 FOR SHARE
+const platformRules = `-- name: PlatformRules :one
+SELECT value FROM configs WHERE name=? FOR SHARE
 `
 
-type PlatformLimitsRow struct {
-	RoomCapacity int32
-	OwnerRooms   int32
-	InviteHours  int32
-}
-
-func (q *Queries) PlatformLimits(ctx context.Context) (PlatformLimitsRow, error) {
-	row := q.db.QueryRowContext(ctx, platformLimits)
-	var i PlatformLimitsRow
-	err := row.Scan(&i.RoomCapacity, &i.OwnerRooms, &i.InviteHours)
-	return i, err
+func (q *Queries) PlatformRules(ctx context.Context, name string) (json.RawMessage, error) {
+	row := q.db.QueryRowContext(ctx, platformRules, name)
+	var value json.RawMessage
+	err := row.Scan(&value)
+	return value, err
 }
 
 const receipt = `-- name: Receipt :one
