@@ -713,6 +713,8 @@ func legacyAuditTargetTypeFilter(targetType string) (string, bool) {
 		return "(o.target_type='media_asset' OR (o.target_type='' AND (o.action='asset.terms' OR o.action='migration.public_version' OR o.action LIKE 'content.%' OR o.action LIKE 'version.%')))", true
 	case "collection":
 		return "(o.target_type='collection' OR (o.target_type='' AND o.action LIKE 'collection.%'))", true
+	case "config":
+		return "(o.target_type='config' OR (o.target_type='' AND o.action LIKE 'config.%'))", true
 	case "platform_rule":
 		return "(o.target_type='platform_rule' OR (o.target_type='' AND o.action LIKE 'rules.%'))", true
 	case "room":

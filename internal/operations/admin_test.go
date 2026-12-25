@@ -184,6 +184,7 @@ func TestAuditCompatibilityHelpers(t *testing.T) {
 		"version.block":      "media_asset",
 		"asset.terms":        "media_asset",
 		"collection.publish": "collection",
+		"config.update":      "config",
 		"rules.update":       "platform_rule",
 		"room.force_end":     "room",
 		"user.role":          "user",
@@ -194,7 +195,7 @@ func TestAuditCompatibilityHelpers(t *testing.T) {
 			t.Fatalf("%s target type = %q want %q", action, got, want)
 		}
 	}
-	for _, targetType := range []string{"report", "term", "media_asset", "collection", "platform_rule"} {
+	for _, targetType := range []string{"report", "term", "media_asset", "collection", "config", "platform_rule"} {
 		condition, ok := legacyAuditTargetTypeFilter(targetType)
 		if !ok || condition == "" || !strings.Contains(condition, "o.target_type") {
 			t.Fatalf("legacy filter %s: %q %v", targetType, condition, ok)

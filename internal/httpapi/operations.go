@@ -103,6 +103,19 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 			return a.ops.Collection(r.Context(), chi.URLParam(r, "id"), staff)
 		})
 	}
+	route("GET", "/admin/homepage-config", "staff", func(r *http.Request, _ auth.Identity) (any, error) {
+		if a.media == nil {
+			return nil, errors.New("catalog service unavailable")
+		}
+		return a.media.HomepageAdmin(r.Context())
+	})
+	route("PUT", "/admin/homepage-config", "staff", func(r *http.Request, u auth.Identity) (any, error) {
+		var in catalog.HomepageConfigUpdate
+		if decodeOp(r, &in) != nil {
+			return nil, errBody
+		}
+		return a.ops.SaveHomepageConfig(r.Context(), u.ID, in)
+	})
 	route("GET", "/admin/terms", "staff", func(r *http.Request, u auth.Identity) (any, error) { return a.ops.Terms(r.Context()) })
 	route("GET", "/admin/catalog-sync", "staff", func(r *http.Request, u auth.Identity) (any, error) {
 		return a.media.CatalogSyncJobs(r.Context())

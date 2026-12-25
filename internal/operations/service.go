@@ -123,6 +123,8 @@ func inferTargetType(action string) string {
 		return "learning_sync"
 	case strings.HasPrefix(action, "learning_resource."):
 		return "learning_resource"
+	case strings.HasPrefix(action, "config."):
+		return "config"
 	default:
 		return ""
 	}

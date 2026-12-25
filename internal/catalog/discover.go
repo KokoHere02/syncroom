@@ -125,6 +125,7 @@ type HomeSection struct {
 
 type Home struct {
 	Hero     Work          `json:"hero"`
+	Heroes   []Work        `json:"heroes"`
 	Sections []HomeSection `json:"sections"`
 }
 
@@ -187,42 +188,7 @@ func (s *Service) Discover(ctx context.Context, f DiscoverFilter) (WorkPage, err
 }
 
 func (s *Service) Home(ctx context.Context) (Home, error) {
-	heroRows, err := s.q.ListCatalogWorks(ctx, catalogdb.ListCatalogWorksParams{
-		Type: "", Keyword: "", LowerKeyword: "", Genre: "", Region: "",
-		Status: "", Sort: "popularity",
-		Limit: 1,
-	})
-	if err != nil {
-		return Home{}, err
-	}
-	result := Home{Sections: make([]HomeSection, 0, 3)}
-	if len(heroRows) > 0 {
-		result.Hero = workFromRow(heroRows[0])
-	}
-	sections := []struct {
-		key, title, subtitle, workType string
-	}{
-		{key: "popular_anime", title: "人气动漫", subtitle: "高分口碑动画精选", workType: string(WorkAnime)},
-		{key: "popular_tv", title: "热门剧集", subtitle: "正在讨论的系列作品", workType: string(WorkTV)},
-		{key: "popular_movie", title: "热门电影", subtitle: "近期人气影片", workType: string(WorkMovie)},
-	}
-	for _, section := range sections {
-		rows, err := s.q.ListCatalogWorks(ctx, catalogdb.ListCatalogWorksParams{
-			Type: section.workType, Keyword: "", LowerKeyword: "", Genre: "", Region: "",
-			Status: "", Sort: "popularity", Limit: 12,
-		})
-		if err != nil {
-			return Home{}, err
-		}
-		items := make([]Work, 0, len(rows))
-		for _, row := range rows {
-			items = append(items, workFromRow(row))
-		}
-		result.Sections = append(result.Sections, HomeSection{
-			Key: section.key, Title: section.title, Subtitle: section.subtitle, Items: items,
-		})
-	}
-	return result, nil
+	return s.resolveHome(ctx)
 }
 
 type catalogFacetRow struct {
