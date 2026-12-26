@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +24,8 @@ const (
 	catalogSyncMaxPages     = 500
 	catalogSyncMinVotes     = 200
 )
+
+var ErrUpstream = errors.New("catalog upstream unavailable")
 
 type CatalogSyncFilters struct {
 	Region   string `json:"region,omitempty"`
@@ -66,9 +69,50 @@ type CatalogSyncJob struct {
 	FinishedAtMS   int64              `json:"finished_at_ms"`
 }
 
+type CatalogSearchInput struct {
+	Provider string
+	Type     WorkType
+	Query    string
+	Page     int
+}
+
+type CatalogSearchItem struct {
+	ExternalID      string   `json:"external_id"`
+	WorkType        string   `json:"work_type"`
+	Title           string   `json:"title"`
+	OriginalTitle   string   `json:"original_title"`
+	Overview        string   `json:"overview"`
+	ReleaseYear     int      `json:"release_year"`
+	ReleaseDate     string   `json:"release_date"`
+	PosterURL       string   `json:"poster_url"`
+	BackdropURL     string   `json:"backdrop_url"`
+	Popularity      float64  `json:"popularity"`
+	Rating          float64  `json:"rating"`
+	Genres          []string `json:"genres"`
+	Region          string   `json:"region"`
+	AirStatus       string   `json:"air_status"`
+	EpisodeCount    int      `json:"episode_count"`
+	SourceURL       string   `json:"source_url"`
+	AlreadyImported bool     `json:"already_imported"`
+	WorkID          string   `json:"work_id,omitempty"`
+}
+
+type CatalogSearchResult struct {
+	Provider     string              `json:"provider"`
+	WorkType     string              `json:"work_type"`
+	Query        string              `json:"query"`
+	Page         int                 `json:"page"`
+	TotalPages   int                 `json:"total_pages"`
+	TotalResults int                 `json:"total_results"`
+	Items        []CatalogSearchItem `json:"items"`
+}
+
 type catalogSyncPage struct {
-	Entries  []importedWork
-	RawCount int
+	Entries      []importedWork
+	RawCount     int
+	Page         int
+	TotalPages   int
+	TotalResults int
 }
 
 type catalogSyncStats struct {
@@ -127,6 +171,62 @@ func normalizeCatalogSyncInput(input CatalogSyncInput) (CatalogSyncInput, error)
 		return CatalogSyncInput{}, ErrInput
 	}
 	return input, nil
+}
+
+func normalizeCatalogSearchInput(input CatalogSearchInput) (CatalogSyncInput, error) {
+	return normalizeCatalogSyncInput(CatalogSyncInput{
+		Provider: input.Provider, Type: input.Type, Mode: catalogSyncModeSearch,
+		Query: input.Query, Pages: input.Page,
+	})
+}
+
+func (s *Service) SearchCatalogCandidates(ctx context.Context, input CatalogSearchInput) (CatalogSearchResult, error) {
+	normalized, err := normalizeCatalogSearchInput(input)
+	if err != nil {
+		return CatalogSearchResult{}, err
+	}
+	page, err := s.importer.fetchCatalogSyncPageWithRetry(ctx, normalized, normalized.Pages)
+	if err != nil {
+		return CatalogSearchResult{}, fmt.Errorf("%w: %v", ErrUpstream, err)
+	}
+	items := make([]CatalogSearchItem, 0, len(page.Entries))
+	for _, entry := range page.Entries {
+		item, err := s.catalogSearchItem(ctx, entry)
+		if err != nil {
+			return CatalogSearchResult{}, err
+		}
+		items = append(items, item)
+	}
+	pageNumber := page.Page
+	if pageNumber <= 0 {
+		pageNumber = normalized.Pages
+	}
+	return CatalogSearchResult{
+		Provider: normalized.Provider, WorkType: string(normalized.Type), Query: normalized.Query,
+		Page: pageNumber, TotalPages: page.TotalPages, TotalResults: page.TotalResults, Items: items,
+	}, nil
+}
+
+func (s *Service) catalogSearchItem(ctx context.Context, entry importedWork) (CatalogSearchItem, error) {
+	item := CatalogSearchItem{
+		ExternalID: entry.ExternalID, WorkType: entry.WorkType, Title: normalizeTitle(entry.Title),
+		OriginalTitle: normalizeTitle(entry.OriginalTitle), Overview: strings.TrimSpace(entry.Overview),
+		ReleaseYear: entry.ReleaseYear, ReleaseDate: entry.ReleaseDate,
+		PosterURL: tmdbPreviewImage(trimURL(entry.PosterURL)), BackdropURL: trimURL(entry.BackdropURL),
+		Popularity: entry.Popularity, Rating: entry.Rating, Genres: canonicalGenreNames(entry.GenreNames),
+		Region: entry.Region, AirStatus: entry.AirStatus, EpisodeCount: entry.EpisodeCount,
+		SourceURL: trimURL(entry.SourceURL),
+	}
+	existing, err := s.q.FindCatalogWorkByExternalID(ctx, catalogdb.FindCatalogWorkByExternalIDParams{
+		Provider: entry.Provider, ExternalID: entry.ExternalID,
+	})
+	if err == nil {
+		item.AlreadyImported = true
+		item.WorkID = existing.ID
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return CatalogSearchItem{}, err
+	}
+	return item, nil
 }
 
 func validSyncRegion(region string) bool {
@@ -325,27 +425,39 @@ func (s *Service) finishCatalogSyncJob(jobID string, cause error, stats catalogS
 }
 
 func (c importClient) fetchCatalogSyncPageWithRetry(ctx context.Context, input CatalogSyncInput, pageNo int) (catalogSyncPage, error) {
+	var page catalogSyncPage
+	if err := retryUpstream(ctx, func() error {
+		var fetchErr error
+		page, fetchErr = c.fetchCatalogSyncPage(ctx, input, pageNo)
+		return fetchErr
+	}); err != nil {
+		return catalogSyncPage{}, err
+	}
+	return page, nil
+}
+
+func retryUpstream(ctx context.Context, fn func() error) error {
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		page, err := c.fetchCatalogSyncPage(ctx, input, pageNo)
+		err := fn()
 		if err == nil {
-			return page, nil
+			return nil
 		}
 		lastErr = err
 		var statusErr upstreamHTTPError
 		if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusTooManyRequests &&
 			statusErr.StatusCode < http.StatusInternalServerError || attempt == 2 {
-			return catalogSyncPage{}, err
+			return err
 		}
 		timer := time.NewTimer(time.Duration(attempt+1) * 400 * time.Millisecond)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return catalogSyncPage{}, ctx.Err()
+			return ctx.Err()
 		case <-timer.C:
 		}
 	}
-	return catalogSyncPage{}, lastErr
+	return lastErr
 }
 
 func (c importClient) fetchCatalogSyncPage(ctx context.Context, input CatalogSyncInput, pageNo int) (catalogSyncPage, error) {
@@ -406,7 +518,10 @@ func (c importClient) fetchTMDBDiscoverPage(ctx context.Context, input CatalogSy
 	if err := c.decode(request, &data); err != nil {
 		return catalogSyncPage{}, err
 	}
-	return catalogSyncPage{Entries: tmdbEntries(data.Results, input.Type), RawCount: len(data.Results)}, nil
+	return catalogSyncPage{
+		Entries: tmdbEntries(data.Results, input.Type), RawCount: len(data.Results),
+		Page: data.Page, TotalPages: data.TotalPages, TotalResults: data.TotalResults,
+	}, nil
 }
 
 func (c importClient) fetchTMDBSearch(ctx context.Context, input CatalogSyncInput, pageNo int) (catalogSyncPage, error) {
@@ -439,7 +554,10 @@ func (c importClient) fetchTMDBSearch(ctx context.Context, input CatalogSyncInpu
 		}
 		rows = filtered
 	}
-	return catalogSyncPage{Entries: tmdbEntries(rows, input.Type), RawCount: len(data.Results)}, nil
+	return catalogSyncPage{
+		Entries: tmdbEntries(rows, input.Type), RawCount: len(data.Results),
+		Page: data.Page, TotalPages: data.TotalPages, TotalResults: data.TotalResults,
+	}, nil
 }
 
 func tmdbSortValue(workType WorkType, sort string) string {

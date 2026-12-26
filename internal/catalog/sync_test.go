@@ -56,6 +56,32 @@ func TestNormalizeCatalogSyncInput(t *testing.T) {
 	}
 }
 
+func TestNormalizeCatalogSearchInput(t *testing.T) {
+	search, err := normalizeCatalogSearchInput(CatalogSearchInput{
+		Provider: "tmdb", Type: WorkTV, Query: "  三体  ", Page: 2,
+	})
+	if err != nil {
+		t.Fatalf("normalize search input: %v", err)
+	}
+	if search.Mode != catalogSyncModeSearch || search.Query != "三体" || search.Pages != 2 {
+		t.Fatalf("unexpected normalized search input: %#v", search)
+	}
+
+	invalidInputs := []CatalogSearchInput{
+		{Provider: "", Type: WorkMovie, Query: "三体", Page: 1},
+		{Provider: "tmdb", Type: WorkMovie, Query: "   ", Page: 1},
+		{Provider: "tmdb", Type: WorkMovie, Query: strings.Repeat("幕", 101), Page: 1},
+		{Provider: "tmdb", Type: WorkMovie, Query: "三体", Page: 0},
+		{Provider: "tmdb", Type: WorkMovie, Query: "三体", Page: 501},
+		{Provider: "tmdb", Type: WorkType("unknown"), Query: "三体", Page: 1},
+	}
+	for _, input := range invalidInputs {
+		if _, err := normalizeCatalogSearchInput(input); err == nil {
+			t.Fatalf("expected invalid search input for %#v", input)
+		}
+	}
+}
+
 func TestFetchTMDBDiscoverPageBuildsSortAndFilters(t *testing.T) {
 	var requested *http.Request
 	client := importClient{
@@ -137,7 +163,7 @@ func TestFetchTMDBSearchFiltersAnimeAndKeepsRawCount(t *testing.T) {
 	client := importClient{
 		http: &http.Client{Transport: discoverRoundTrip(func(request *http.Request) (*http.Response, error) {
 			requestedURL = request.URL
-			return tmdbResponse(`{"results":[{"id":1,"name":"日本动画","original_name":"アニメ","first_air_date":"2024-01-01","genre_ids":[16,18],"origin_country":["JP"],"original_language":"ja"},{"id":2,"name":"普通剧集","original_name":"ドラマ","first_air_date":"2024-01-01","genre_ids":[18],"origin_country":["JP"],"original_language":"ja"},{"id":3,"name":"中国动画","original_name":"中国动画","first_air_date":"2024-01-01","genre_ids":[16,10759],"origin_country":["CN"],"original_language":"zh"}]}`), nil
+			return tmdbResponse(`{"page":3,"total_pages":7,"total_results":123,"results":[{"id":1,"name":"日本动画","original_name":"アニメ","first_air_date":"2024-01-01","poster_path":"/one.jpg","genre_ids":[16,18],"origin_country":["JP"],"original_language":"ja"},{"id":2,"name":"普通剧集","original_name":"ドラマ","first_air_date":"2024-01-01","genre_ids":[18],"origin_country":["JP"],"original_language":"ja"},{"id":3,"name":"中国动画","original_name":"中国动画","first_air_date":"2024-01-01","genre_ids":[16,10759],"origin_country":["CN"],"original_language":"zh"}]}`), nil
 		})},
 		tmdb: "test-token",
 	}
@@ -154,6 +180,13 @@ func TestFetchTMDBSearchFiltersAnimeAndKeepsRawCount(t *testing.T) {
 	if page.RawCount != 3 || len(page.Entries) != 2 || page.Entries[0].WorkType != string(WorkAnime) ||
 		page.Entries[0].ExternalID != "1" || page.Entries[1].ExternalID != "3" || page.Entries[1].Region != "中国大陆" {
 		t.Fatalf("unexpected anime search page: %#v", page)
+	}
+	if page.Page != 3 || page.TotalPages != 7 || page.TotalResults != 123 {
+		t.Fatalf("unexpected search page metadata: %#v", page)
+	}
+	if page.Entries[0].PosterURL != "https://image.tmdb.org/t/p/w780/one.jpg" ||
+		tmdbPreviewImage(page.Entries[0].PosterURL) != "https://image.tmdb.org/t/p/w500/one.jpg" {
+		t.Fatalf("unexpected poster preview URL: %q", page.Entries[0].PosterURL)
 	}
 }
 

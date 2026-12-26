@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"syncroom/internal/auth"
 	"syncroom/internal/catalog"
 	"syncroom/internal/operations"
@@ -68,6 +69,8 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 				sendCodedError(w, 409, "INVALID_STATE", "当前账号状态不允许执行此操作")
 			case errors.Is(e, errBody), errors.Is(e, operations.ErrInput), errors.Is(e, catalog.ErrInput):
 				sendCodedError(w, 400, "VALIDATION_FAILED", "请检查填写的内容")
+			case errors.Is(e, catalog.ErrUpstream):
+				sendCodedError(w, 502, "UPSTREAM_UNAVAILABLE", "TMDB 服务暂时不可用，请稍后重试")
 			case errors.Is(e, sql.ErrNoRows):
 				sendCodedError(w, 404, "NOT_FOUND", "记录不存在或无权访问")
 			case errors.As(e, &learningErr):
@@ -126,6 +129,28 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 			return nil, errBody
 		}
 		return a.media.SubmitCatalogSync(r.Context(), in)
+	})
+	route("GET", "/admin/catalog-sync/search", "staff", func(r *http.Request, u auth.Identity) (any, error) {
+		q := r.URL.Query()
+		page := 1
+		if raw := strings.TrimSpace(q.Get("page")); raw != "" {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil {
+				return nil, catalog.ErrInput
+			}
+			page = parsed
+		}
+		return a.media.SearchCatalogCandidates(r.Context(), catalog.CatalogSearchInput{
+			Provider: q.Get("provider"), Type: catalog.WorkType(q.Get("type")),
+			Query: q.Get("query"), Page: page,
+		})
+	})
+	route("POST", "/admin/catalog-sync/import", "staff", func(r *http.Request, u auth.Identity) (any, error) {
+		var in catalog.CatalogImportInput
+		if decodeOp(r, &in) != nil {
+			return nil, errBody
+		}
+		return a.media.ImportCatalogSelection(r.Context(), in)
 	})
 	route("GET", "/admin/learning-resources", "staff", func(r *http.Request, u auth.Identity) (any, error) {
 		return a.ops.LearningResources(r.Context(), r.URL.Query())

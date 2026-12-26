@@ -506,7 +506,10 @@ type importedWork struct {
 }
 
 type tmdbListResponse struct {
-	Results []tmdbListItem `json:"results"`
+	Page         int            `json:"page"`
+	TotalPages   int            `json:"total_pages"`
+	TotalResults int            `json:"total_results"`
+	Results      []tmdbListItem `json:"results"`
 }
 
 func (c importClient) fetchTMDBDiscover(ctx context.Context, workType WorkType, pageNo int) ([]importedWork, error) {
@@ -553,33 +556,37 @@ type tmdbListItem struct {
 
 func tmdbEntries(rows []tmdbListItem, workType WorkType) []importedWork {
 	entries := make([]importedWork, 0, len(rows))
+	for _, row := range rows {
+		entries = append(entries, tmdbEntry(row, workType))
+	}
+	return entries
+}
+
+func tmdbEntry(row tmdbListItem, workType WorkType) importedWork {
 	sourceType := string(workType)
 	if workType == WorkAnime {
 		sourceType = string(WorkTV)
 	}
-	for _, row := range rows {
-		title, original, date := row.Title, row.Original, row.Date
-		if workType == WorkTV || workType == WorkAnime {
-			title, original, date = row.Name, row.OriginalName, row.FirstDate
-		}
-		region := regionName(row.OriginCountry)
-		if region == "" {
-			region = regionFromLanguage(row.OriginalLanguage)
-		}
-		airStatus := tmdbStatus(row.Status, date)
-		if workType == WorkMovie && airStatus == "" {
-			airStatus = tmdbReleaseStatus(date)
-		}
-		entries = append(entries, importedWork{
-			Provider: "tmdb", ExternalID: strconv.Itoa(row.ID), WorkType: string(workType), Title: title,
-			OriginalTitle: original, Overview: row.Overview, ReleaseYear: yearFromDate(date),
-			PosterURL: tmdbImage(row.Poster), BackdropURL: tmdbImage(row.Backdrop), Popularity: row.Popularity,
-			Rating: row.Rating, SourceURL: "https://www.themoviedb.org/" + sourceType + "/" + strconv.Itoa(row.ID),
-			GenreNames: tmdbGenreNames(row.GenreIDs), Region: region, AirStatus: airStatus,
-			ReleaseDate: date, EpisodeCount: row.EpisodeCount,
-		})
+	title, original, date := row.Title, row.Original, row.Date
+	if workType == WorkTV || workType == WorkAnime {
+		title, original, date = row.Name, row.OriginalName, row.FirstDate
 	}
-	return entries
+	region := regionName(row.OriginCountry)
+	if region == "" {
+		region = regionFromLanguage(row.OriginalLanguage)
+	}
+	airStatus := tmdbStatus(row.Status, date)
+	if workType == WorkMovie && airStatus == "" {
+		airStatus = tmdbReleaseStatus(date)
+	}
+	return importedWork{
+		Provider: "tmdb", ExternalID: strconv.Itoa(row.ID), WorkType: string(workType), Title: title,
+		OriginalTitle: original, Overview: row.Overview, ReleaseYear: yearFromDate(date),
+		PosterURL: tmdbImage(row.Poster), BackdropURL: tmdbImage(row.Backdrop), Popularity: row.Popularity,
+		Rating: row.Rating, SourceURL: "https://www.themoviedb.org/" + sourceType + "/" + strconv.Itoa(row.ID),
+		GenreNames: tmdbGenreNames(row.GenreIDs), Region: region, AirStatus: airStatus,
+		ReleaseDate: date, EpisodeCount: row.EpisodeCount,
+	}
 }
 
 type anilistResponse struct {
@@ -845,10 +852,22 @@ func anilistStatus(value string) string {
 }
 
 func tmdbImage(path string) string {
+	return tmdbImageAtSize(path, "w780")
+}
+
+func tmdbImageAtSize(path, size string) string {
 	if path == "" {
 		return ""
 	}
-	return "https://image.tmdb.org/t/p/w780" + path
+	return "https://image.tmdb.org/t/p/" + size + path
+}
+
+func tmdbPreviewImage(imageURL string) string {
+	const original = "https://image.tmdb.org/t/p/w780/"
+	if !strings.HasPrefix(imageURL, original) {
+		return imageURL
+	}
+	return "https://image.tmdb.org/t/p/w500/" + strings.TrimPrefix(imageURL, original)
 }
 
 var tmdbGenreLabels = map[int]string{
