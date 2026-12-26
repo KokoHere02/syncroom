@@ -1,0 +1,48 @@
+# 示例：宿主机已有 Nginx 时，将前端 dist 作为静态站点，并把 /api 与 /ws 反代到 Go 容器。
+# 实际域名、证书和静态目录按服务器现有配置调整；443 证书部分按需启用。
+server {
+    listen 80;
+    server_name syncroom.example.com;
+
+    root /var/www/syncroom-web/dist;
+    index index.html;
+
+    # 视频直传 COS，不上传视频文件到本服务；此上限覆盖封面等普通请求。
+    client_max_body_size 32m;
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:8083;
+        proxy_http_version 1.1;
+        # 必须保留客户端 Host，Go 的 CSRF 与 WebSocket Origin 校验依赖同源 Host。
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+    }
+
+    location /ws/ {
+        proxy_pass http://127.0.0.1:8083;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+    }
+
+    location /assets/ {
+        try_files $uri =404;
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}

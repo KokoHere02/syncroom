@@ -16,6 +16,7 @@ import (
 
 	"github.com/alexedwards/scs/mysqlstore"
 	"github.com/alexedwards/scs/v2"
+	"github.com/joho/godotenv"
 
 	"syncroom/internal/auth"
 	"syncroom/internal/catalog"
@@ -27,7 +28,12 @@ import (
 )
 
 func main() {
-	addr := flag.String("addr", "127.0.0.1:8080", "HTTP listen address")
+	_ = godotenv.Load()
+	listenAddr := "127.0.0.1:8083"
+	if configured := os.Getenv("SYNCROOM_ADDR"); configured != "" {
+		listenAddr = configured
+	}
+	addr := flag.String("addr", listenAddr, "HTTP listen address")
 	recoveryUser := flag.String("recover-user", "", "issue a one-time reset link after manual identity verification (user UUID)")
 	ticket := flag.String("recovery-ticket", "", "manual verification ticket reference")
 	bootstrapAdmin := flag.Bool("bootstrap-admin", false, "create the initial administrator account and exit")

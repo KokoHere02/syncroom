@@ -2,3 +2,4 @@
 *.exe
 /.env
 /.room-invite-key
+/docker-compose.yml

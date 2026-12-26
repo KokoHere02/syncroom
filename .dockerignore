@@ -1,0 +1,12 @@
+.git
+.gocache
+.tmp
+bin
+md
+deploy
+Agent.md
+.env
+.env.*
+.room-invite-key
+*.exe
+*.log
