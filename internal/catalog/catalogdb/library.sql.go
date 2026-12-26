@@ -96,11 +96,13 @@ JOIN media_versions v ON v.asset_id = a.id
 JOIN users u ON u.id = a.owner_id
 LEFT JOIN media_user_grants g ON g.asset_id = a.id AND g.user_id = ?
 WHERE a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL
-  AND ((?='' AND v.lifecycle='active') OR (?<>'' AND (v.lifecycle IN ('active','history') OR (v.lifecycle IN ('candidate','pending','rejected') AND (a.owner_id=? OR (?=1 AND v.lifecycle='pending'))))))
+  AND ((?='' AND IF(?='failed', v.status='failed' AND v.lifecycle<>'cancelled', v.lifecycle='active'))
+       OR (?<>'' AND (v.lifecycle IN ('active','history') OR (v.lifecycle IN ('candidate','pending','rejected') AND (a.owner_id=? OR (?=1 AND (v.lifecycle='pending' OR (v.status='failed' AND v.lifecycle<>'cancelled'))))))))
   AND (v.blocked=0 OR (?='' AND (?=1 OR a.owner_id=?)))
   AND (? = '' OR a.id = ?)
   AND (? = '' OR v.id = ?)
-  AND ((? = 1 AND ((v.lifecycle='pending' AND a.publication_status='published') OR (v.lifecycle='active' AND a.publication_status IN ('pending','published','offline','rejected'))))
+  AND ((? = 1 AND ((v.lifecycle='pending' AND a.publication_status='published') OR (v.lifecycle='active' AND a.publication_status IN ('pending','published','offline','rejected'))
+         OR EXISTS (SELECT 1 FROM media_versions failed WHERE failed.asset_id=a.id AND failed.status='failed' AND failed.lifecycle<>'cancelled')))
        OR (? = 0 AND (
           (a.owner_id = ? AND (v.status = 'ready' OR ? = 1))
           OR (v.status = 'ready' AND a.playback_blocked = 0 AND ((a.publication_status = 'published' AND (v.lifecycle='active' OR v.was_public=1)) OR (v.lifecycle IN ('active','history') AND g.user_id IS NOT NULL)
@@ -109,6 +111,7 @@ WHERE a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL
   AND (? = 'all'
        OR (? = 'public' AND a.publication_status = 'published')
        OR (? = 'private' AND a.publication_status <> 'published')
+       OR (? = 'failed' AND v.status = 'failed' AND v.lifecycle <> 'cancelled')
        OR (? = 1 AND a.publication_status = ?))
   AND (LOCATE(LOWER(?),LOWER(a.title)) > 0
        OR LOCATE(LOWER(?),LOWER(IF(a.curated,a.catalog_tags,a.tags))) > 0
@@ -164,6 +167,7 @@ func (q *Queries) BrowseCatalog(ctx context.Context, arg BrowseCatalogParams) ([
 		arg.Moderation,
 		arg.Viewer,
 		arg.VersionFilter,
+		arg.Scope,
 		arg.VersionFilter,
 		arg.Viewer,
 		arg.Moderation,
@@ -180,6 +184,7 @@ func (q *Queries) BrowseCatalog(ctx context.Context, arg BrowseCatalogParams) ([
 		arg.SingleItem,
 		arg.PickerRoom,
 		arg.Viewer,
+		arg.Scope,
 		arg.Scope,
 		arg.Scope,
 		arg.Scope,

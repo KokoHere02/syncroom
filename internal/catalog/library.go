@@ -46,7 +46,7 @@ func (s *Service) Browse(ctx context.Context, v Viewer, f Filter) (Page, error) 
 		if v.ID == "" {
 			return Page{}, sql.ErrNoRows
 		}
-	case "pending", "published", "offline", "rejected":
+	case "pending", "published", "offline", "rejected", "failed":
 		if !f.Review {
 			return Page{}, ErrInput
 		}
@@ -213,7 +213,11 @@ func updateStatus(ctx context.Context, q *catalogdb.Queries, a catalogdb.LockMed
 func (s *Service) Apply(ctx context.Context, v Viewer, id, action string, c Command) error {
 	return s.change(ctx, id, func(tx *sql.Tx, q *catalogdb.Queries, a catalogdb.LockMediaRow) error {
 		moderate := action == "publish" || action == "reject" || action == "takedown"
-		if (moderate && !v.Moderator()) || (!moderate && a.OwnerID != v.ID) {
+		adminDelete := action == "delete" && a.OwnerID != v.ID
+		if (moderate && !v.Moderator()) || (!moderate && !adminDelete && a.OwnerID != v.ID) {
+			return sql.ErrNoRows
+		}
+		if adminDelete && (!v.Moderator() || a.Status != "failed") {
 			return sql.ErrNoRows
 		}
 		if a.Revision != c.Revision {
@@ -221,6 +225,9 @@ func (s *Service) Apply(ctx context.Context, v Viewer, id, action string, c Comm
 		}
 		c.Note = strings.TrimSpace(c.Note)
 		if utf8.RuneCountInString(c.Note) > 500 {
+			return ErrInput
+		}
+		if adminDelete && c.Note == "" {
 			return ErrInput
 		}
 		beforeStatus, beforeBlocked := a.PublicationStatus, a.PlaybackBlocked
@@ -359,11 +366,16 @@ func (s *Service) Apply(ctx context.Context, v Viewer, id, action string, c Comm
 				return err
 			}
 		}
-		if moderate {
-			return recordAudit(ctx, tx, v.ID, v.Role, "content."+action, "media_asset", id, c.Note, "", "success",
-				map[string]any{"note": c.Note, "version_id": a.VersionID, "publication_status": status},
-				map[string]any{"publication_status": beforeStatus, "playback_blocked": beforeBlocked, "revision": a.Revision, "version_id": a.VersionID},
-				map[string]any{"publication_status": status, "playback_blocked": blocked, "revision": a.Revision + 1, "version_id": a.VersionID})
+		if moderate || adminDelete {
+			before := map[string]any{"publication_status": beforeStatus, "playback_blocked": beforeBlocked, "revision": a.Revision, "version_id": a.VersionID}
+			after := map[string]any{"publication_status": status, "playback_blocked": blocked, "revision": a.Revision + 1, "version_id": a.VersionID}
+			details := map[string]any{"note": c.Note, "version_id": a.VersionID, "publication_status": status}
+			if adminDelete {
+				before["deleted"] = false
+				after["deleted"] = true
+				details["failure_cleanup"] = true
+			}
+			return recordAudit(ctx, tx, v.ID, v.Role, "content."+action, "media_asset", id, c.Note, "", "success", details, before, after)
 		}
 		return nil
 	})

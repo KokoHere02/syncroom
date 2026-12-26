@@ -154,14 +154,17 @@ type Version struct {
 
 func (s *Service) Versions(ctx context.Context, v Viewer, id string) ([]Version, error) {
 	var owner, status string
-	if err := s.db.QueryRowContext(ctx, "SELECT owner_id,publication_status FROM media_assets WHERE id=? AND peer_room_id IS NULL AND deleted_at_ms IS NULL", id).Scan(&owner, &status); err != nil {
+	var failed bool
+	if err := s.db.QueryRowContext(ctx, `SELECT a.owner_id,a.publication_status,
+		EXISTS(SELECT 1 FROM media_versions f WHERE f.asset_id=a.id AND f.status='failed' AND f.lifecycle<>'cancelled')
+		FROM media_assets a WHERE a.id=? AND a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL`, id).Scan(&owner, &status, &failed); err != nil {
 		return nil, err
 	}
 	mine := owner == v.ID
-	if !mine && (!v.Moderator() || status != "published" && status != "pending" && status != "offline" && status != "rejected") {
+	if !mine && (!v.Moderator() || !failed && status != "published" && status != "pending" && status != "offline" && status != "rejected") {
 		return nil, sql.ErrNoRows
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT id,playback_resource_id,version_no,lifecycle,status,blocked,was_public,IF(expected_size_bytes=0,size_bytes,expected_size_bytes),duration_ms,created_at_ms,IF(?,file_sha256,''),review_note FROM media_versions WHERE asset_id=? AND (? OR lifecycle IN ('active','history','pending','rejected')) ORDER BY version_no DESC", mine, id, mine)
+	rows, err := s.db.QueryContext(ctx, "SELECT id,playback_resource_id,version_no,lifecycle,status,blocked,was_public,IF(expected_size_bytes=0,size_bytes,expected_size_bytes),duration_ms,created_at_ms,IF(?,file_sha256,''),review_note FROM media_versions WHERE asset_id=? AND (? OR lifecycle IN ('active','history','pending','rejected') OR (status='failed' AND lifecycle<>'cancelled')) ORDER BY version_no DESC", mine, id, mine)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +193,11 @@ func (s *Service) VersionAction(ctx context.Context, v Viewer, asset, id, action
 		return err
 	}
 	staff := action == "publish" || action == "reject" || action == "block"
-	if staff && !v.Moderator() || !staff && a.OwnerID != v.ID {
+	adminCancel := action == "cancel" && a.OwnerID != v.ID
+	if staff && !v.Moderator() || !staff && !adminCancel && a.OwnerID != v.ID {
+		return sql.ErrNoRows
+	}
+	if adminCancel && !v.Moderator() {
 		return sql.ErrNoRows
 	}
 	if a.Revision != c.Revision {
@@ -211,6 +218,12 @@ func (s *Service) VersionAction(ctx context.Context, v Viewer, asset, id, action
 	case "cancel":
 		if stage != "candidate" && stage != "pending" && stage != "rejected" {
 			return ErrState
+		}
+		if adminCancel && status != "failed" {
+			return sql.ErrNoRows
+		}
+		if adminCancel && c.Note == "" {
+			return ErrInput
 		}
 		stage = "cancelled"
 		_, err = tx.ExecContext(ctx, "UPDATE media_versions SET storage_state='cleanup' WHERE id=?", id)
@@ -281,7 +294,7 @@ func (s *Service) VersionAction(ctx context.Context, v Viewer, asset, id, action
 	if err = recordEvent(ctx, q, a, v.ID, "version_"+action, "", c.Note); err != nil {
 		return err
 	}
-	if staff {
+	if staff || adminCancel {
 		afterBlocked := blocked || action == "block"
 		if err = recordAudit(ctx, tx, v.ID, v.Role, "version."+action, "media_asset", asset, c.Note, "", "success",
 			map[string]any{"note": c.Note, "version_id": id, "lifecycle": stage},

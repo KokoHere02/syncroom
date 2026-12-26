@@ -8,11 +8,13 @@ JOIN media_versions v ON v.asset_id = a.id
 JOIN users u ON u.id = a.owner_id
 LEFT JOIN media_user_grants g ON g.asset_id = a.id AND g.user_id = sqlc.arg(viewer)
 WHERE a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL
-  AND ((sqlc.arg(version_filter)='' AND v.lifecycle='active') OR (sqlc.arg(version_filter)<>'' AND (v.lifecycle IN ('active','history') OR (v.lifecycle IN ('candidate','pending','rejected') AND (a.owner_id=sqlc.arg(viewer) OR (sqlc.arg(moderation)=1 AND v.lifecycle='pending'))))))
+  AND ((sqlc.arg(version_filter)='' AND IF(sqlc.arg(scope)='failed', v.status='failed' AND v.lifecycle<>'cancelled', v.lifecycle='active'))
+       OR (sqlc.arg(version_filter)<>'' AND (v.lifecycle IN ('active','history') OR (v.lifecycle IN ('candidate','pending','rejected') AND (a.owner_id=sqlc.arg(viewer) OR (sqlc.arg(moderation)=1 AND (v.lifecycle='pending' OR (v.status='failed' AND v.lifecycle<>'cancelled'))))))))
   AND (v.blocked=0 OR (sqlc.arg(version_filter)='' AND (sqlc.arg(moderation)=1 OR a.owner_id=sqlc.arg(viewer))))
   AND (sqlc.arg(asset_filter) = '' OR a.id = sqlc.arg(asset_filter))
   AND (sqlc.arg(version_filter) = '' OR v.id = sqlc.arg(version_filter))
-  AND ((sqlc.arg(moderation) = 1 AND ((v.lifecycle='pending' AND a.publication_status='published') OR (v.lifecycle='active' AND a.publication_status IN ('pending','published','offline','rejected'))))
+  AND ((sqlc.arg(moderation) = 1 AND ((v.lifecycle='pending' AND a.publication_status='published') OR (v.lifecycle='active' AND a.publication_status IN ('pending','published','offline','rejected'))
+         OR EXISTS (SELECT 1 FROM media_versions failed WHERE failed.asset_id=a.id AND failed.status='failed' AND failed.lifecycle<>'cancelled')))
        OR (sqlc.arg(moderation) = 0 AND (
           (a.owner_id = sqlc.arg(viewer) AND (v.status = 'ready' OR sqlc.arg(single_item) = 1))
           OR (v.status = 'ready' AND a.playback_blocked = 0 AND ((a.publication_status = 'published' AND (v.lifecycle='active' OR v.was_public=1)) OR (v.lifecycle IN ('active','history') AND g.user_id IS NOT NULL)
@@ -21,6 +23,7 @@ WHERE a.peer_room_id IS NULL AND a.deleted_at_ms IS NULL
   AND (sqlc.arg(scope) = 'all'
        OR (sqlc.arg(scope) = 'public' AND a.publication_status = 'published')
        OR (sqlc.arg(scope) = 'private' AND a.publication_status <> 'published')
+       OR (sqlc.arg(scope) = 'failed' AND v.status = 'failed' AND v.lifecycle <> 'cancelled')
        OR (sqlc.arg(moderation) = 1 AND a.publication_status = sqlc.arg(scope)))
   AND (LOCATE(LOWER(sqlc.arg(keyword)),LOWER(a.title)) > 0
        OR LOCATE(LOWER(sqlc.arg(keyword)),LOWER(IF(a.curated,a.catalog_tags,a.tags))) > 0
