@@ -175,7 +175,7 @@ func (a *Accounts) RunResetMail(ctx context.Context) {
 				slog.Warn("reset token cleanup pending")
 			}
 		case email := <-a.notices:
-			if err := a.mail(ctx, email, "同幕共学 · 密码已重置", "你的账号密码已重置，所有旧设备均需重新登录。"); err != nil {
+			if err := a.mail(ctx, email, "同幕 · 密码已重置", "你的账号密码已重置，所有旧设备均需重新登录。"); err != nil {
 				slog.Warn("password change notification unavailable")
 			}
 		case email := <-a.resetQueue:
@@ -187,7 +187,7 @@ func (a *Accounts) RunResetMail(ctx context.Context) {
 				var link string
 				link, err = a.issueReset(ctx, u.ID, u.AuthVersion, false)
 				if err == nil {
-					err = a.mail(ctx, email, "同幕共学 · 找回密码", "请在 15 分钟内打开链接设置新密码：\r\n"+link+"\r\n若非本人操作，可忽略此邮件。")
+					err = a.mail(ctx, email, "同幕 · 找回密码", "请在 15 分钟内打开链接设置新密码：\r\n"+link+"\r\n若非本人操作，可忽略此邮件。")
 				}
 			}
 			if err != nil {

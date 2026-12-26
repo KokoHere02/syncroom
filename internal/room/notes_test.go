@@ -65,7 +65,7 @@ func TestMySQLNotesAfterForcedArchive(t *testing.T) {
 	asset, a := media()
 	_, b := media()
 	s := New(db, 1, [32]byte{})
-	created, err := s.Create(ctx, owner, Command{ID: newID(), MediaVersionID: a, Settings: Settings{Name: "复习", Capacity: 3, JoinPolicy: "invite_only"}})
+	created, err := s.Create(ctx, owner, Command{ID: newID(), MediaVersionID: a, Settings: Settings{Name: "回看", Capacity: 3, JoinPolicy: "invite_only"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +78,7 @@ func TestMySQLNotesAfterForcedArchive(t *testing.T) {
 	if _, err = s.ForceEnd(ctx, id, peer, newID(), "无权限"); !errors.Is(err, ErrDenied) {
 		t.Fatal(err)
 	}
-	managed, e := s.AdminRooms(ctx, admin, url.Values{"q": {"复习"}})
+	managed, e := s.AdminRooms(ctx, admin, url.Values{"q": {"回看"}})
 	if e != nil || len(managed.Items) == 0 {
 		t.Fatal("admin room search", managed, e)
 	}
@@ -91,7 +91,7 @@ func TestMySQLNotesAfterForcedArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	managed, e = s.AdminRooms(ctx, admin, url.Values{"q": {"复习"}})
+	managed, e = s.AdminRooms(ctx, admin, url.Values{"q": {"回看"}})
 	if e != nil || len(managed.Items) == 0 || managed.Items[0].OperatorName != admin || managed.Items[0].Reason != "测试结束" {
 		t.Fatal("admin room list disposition", managed, e)
 	}
@@ -137,7 +137,7 @@ func TestMySQLNotesAfterForcedArchive(t *testing.T) {
 		}
 	}
 	page, e := s.Notes(ctx, peer, url.Values{"q": {"画面"}, "room_id": {id}, "asset_id": {asset}})
-	if e != nil || len(page.Items) != 1 || page.Rooms[0].Label != "复习" {
+	if e != nil || len(page.Items) != 1 || page.Rooms[0].Label != "回看" {
 		t.Fatal(page, e)
 	}
 	signing := catalogdb.RoomPlaybackKeyParams{RoomID: id, Viewer: peer, ResourceID: a, Personal: true}

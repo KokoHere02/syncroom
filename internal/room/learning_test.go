@@ -37,11 +37,11 @@ func TestMySQLLearningRoomReusesActiveRoom(t *testing.T) {
 	})
 	exec("INSERT INTO playback_resources(id,kind,title,description,duration_ms,status,visibility,rights_status,created_at_ms,updated_at_ms) VALUES (?,'external','线性代数','',120000,'ready','public','verified',1,1)", resourceID)
 	service := New(db, 3, [32]byte{})
-	first, err := service.EnsureLearningRoom(ctx, owner, resourceID, "线性代数 · 共学", 10)
+	first, err := service.EnsureLearningRoom(ctx, owner, resourceID, "线性代数 · 共看", 10)
 	if err != nil || !uuidPattern.MatchString(first) {
 		t.Fatalf("first learning room = %q, %v", first, err)
 	}
-	second, err := service.EnsureLearningRoom(ctx, owner, resourceID, "线性代数 · 共学", 10)
+	second, err := service.EnsureLearningRoom(ctx, owner, resourceID, "线性代数 · 共看", 10)
 	if err != nil || second != first {
 		t.Fatalf("reused learning room = %q, want %q, %v", second, first, err)
 	}

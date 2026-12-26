@@ -23,7 +23,7 @@ func learningRoomName(title string) string {
 func (a accountEndpoints) openLearningRoom(ctx context.Context, actor, resourceID string) (any, error) {
 	if a.ops == nil || a.playback == nil || a.rooms == nil {
 		return nil, &room.Fault{
-			Code: "LEARNING_ROOM_UNAVAILABLE", Message: "学习房间服务尚未就绪，请稍后重试", Status: 503,
+			Code: "LEARNING_ROOM_UNAVAILABLE", Message: "观看房间服务尚未就绪，请稍后重试", Status: 503,
 		}
 	}
 	source, err := a.ops.LearningRoomSource(ctx, resourceID)

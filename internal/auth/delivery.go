@@ -54,7 +54,7 @@ func sendEmail(ctx context.Context, to, purpose, code string) error {
 	if purpose == "register" {
 		action = "注册"
 	}
-	return sendMail(ctx, to, "同幕共学 · "+action+"验证码", fmt.Sprintf("你的%s验证码是 %s，5 分钟内有效。", action, code))
+	return sendMail(ctx, to, "同幕 · "+action+"验证码", fmt.Sprintf("你的%s验证码是 %s，5 分钟内有效。", action, code))
 }
 
 func sendMail(ctx context.Context, to, subject, body string) error {
