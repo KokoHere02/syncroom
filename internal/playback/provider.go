@@ -10,6 +10,8 @@ import (
 	"path"
 	"strconv"
 	"strings"
+
+	"syncroom/internal/bilibili"
 )
 
 type hostPolicyContextKey struct{}
@@ -39,6 +41,7 @@ var providers = map[string]providerSpec{
 	"blender":          {Label: "Blender Open Movies", Hosts: []string{"blender.org"}},
 	"maccms":           {Label: "CMS 采集源", Hosts: nil},
 	"learning":         {Label: "学习资源", Hosts: nil},
+	"bilibili":         {Label: "哔哩哔哩", Hosts: nil},
 }
 
 func providerLabel(provider string) string {
@@ -49,7 +52,7 @@ func providerLabel(provider string) string {
 }
 
 func hostAllowed(provider, host string) bool {
-	if provider == "learning" {
+	if provider == "learning" || provider == "bilibili" {
 		return strings.TrimSpace(host) != ""
 	}
 	spec, ok := providers[provider]
@@ -103,24 +106,43 @@ func (s *Service) validateRemoteURL(raw string, checkHost func(string) bool) (*u
 }
 
 func (s *Service) resolveLocator(ctx context.Context, provider, locatorType, locator string) (string, error) {
+	resolved, err := s.resolveLocatorMedia(ctx, provider, locatorType, locator)
+	if err != nil {
+		return "", err
+	}
+	return resolved.URL, nil
+}
+
+type resolvedLocatorMedia struct {
+	URL         string
+	Delivery    string
+	ExpiresAtMS int64
+}
+
+func (s *Service) resolveLocatorMedia(ctx context.Context, provider, locatorType, locator string) (resolvedLocatorMedia, error) {
 	if provider == "cos" {
-		return locator, nil
+		return resolvedLocatorMedia{URL: locator}, nil
 	}
 	ctx = withHostPolicy(ctx, func(host string) bool { return s.hostAllowed(provider, host) })
 	switch locatorType {
 	case "url":
 		u, err := s.validateRemoteURL(locator, func(host string) bool { return s.hostAllowed(provider, host) })
 		if err != nil {
-			return "", err
+			return resolvedLocatorMedia{}, err
 		}
-		return u.String(), nil
+		return resolvedLocatorMedia{URL: u.String()}, nil
 	case "external_id":
-		if provider != "internet_archive" {
-			return "", sourceFault("PLAYBACK_LOCATOR_UNSUPPORTED", "该提供方暂只支持直接媒体地址", 400)
+		switch provider {
+		case "internet_archive":
+			url, err := s.resolveInternetArchive(ctx, locator)
+			return resolvedLocatorMedia{URL: url}, err
+		case "bilibili":
+			return s.resolveBilibiliLocator(ctx, locator)
+		default:
+			return resolvedLocatorMedia{}, sourceFault("PLAYBACK_LOCATOR_UNSUPPORTED", "该提供方暂只支持直接媒体地址", 400)
 		}
-		return s.resolveInternetArchive(ctx, locator)
 	default:
-		return "", sourceFault("PLAYBACK_LOCATOR_INVALID", "播放来源定位方式无效", 400)
+		return resolvedLocatorMedia{}, sourceFault("PLAYBACK_LOCATOR_INVALID", "播放来源定位方式无效", 400)
 	}
 }
 
@@ -220,8 +242,16 @@ func validateSourceInput(provider, delivery, locatorType, locator string) error 
 	if locatorType != "url" && locatorType != "external_id" {
 		return sourceFault("PLAYBACK_LOCATOR_INVALID", "外部来源必须使用媒体地址或提供方条目标识", 400)
 	}
-	if locatorType == "external_id" && provider != "internet_archive" {
+	if locatorType == "external_id" && provider != "internet_archive" && provider != "bilibili" {
 		return sourceFault("PLAYBACK_LOCATOR_UNSUPPORTED", "该提供方暂只支持直接媒体地址", 400)
+	}
+	if provider == "bilibili" {
+		if locatorType != "external_id" {
+			return sourceFault("PLAYBACK_LOCATOR_UNSUPPORTED", "哔哩哔哩来源必须使用稳定视频定位符", 400)
+		}
+		if _, err := bilibili.ParseLocator(locator); err != nil {
+			return sourceFault("PLAYBACK_LOCATOR_INVALID", err.Error(), 400)
+		}
 	}
 	if provider == "maccms" && locatorType != "url" {
 		return sourceFault("PLAYBACK_LOCATOR_UNSUPPORTED", "CMS 来源必须使用直接媒体地址", 400)

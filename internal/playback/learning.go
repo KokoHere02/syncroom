@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"syncroom/internal/bilibili"
 	"syncroom/internal/playback/playbackdb"
 )
 
@@ -25,6 +26,8 @@ type LearningPlaybackInput struct {
 	LicenseCode        string
 	LicenseURL         string
 	MediaURL           string
+	BVID               string
+	Page               int
 }
 
 func learningPlaybackResourceID(learningResourceID string) string {
@@ -76,14 +79,43 @@ func (s *Service) PrepareLearningPlayback(ctx context.Context, actor string, in 
 		return ResourceDetail{}, errNotFound
 	}
 	provider := learningSourceProvider(in.MediaURL)
-	mediaURL, err := s.validateRemoteURL(in.MediaURL, func(host string) bool {
-		return hostAllowed(provider, host)
-	})
-	if err != nil {
-		return ResourceDetail{}, err
-	}
-	if !strings.EqualFold(path.Ext(mediaURL.Path), ".mp4") {
-		return ResourceDetail{}, sourceFault("PLAYBACK_LOCATOR_INVALID", "学习视频地址必须是 HTTPS MP4 文件", 400)
+	locatorType := "url"
+	locator := ""
+	delivery := "mp4"
+	if strings.EqualFold(strings.TrimSpace(in.Provider), "bilibili") || strings.TrimSpace(in.BVID) != "" {
+		reference, parseErr := bilibili.ParseLocator(bilibili.Locator(bilibili.Reference{
+			BVID: strings.TrimSpace(in.BVID), Page: in.Page,
+		}))
+		if parseErr != nil {
+			return ResourceDetail{}, sourceFault("PLAYBACK_LOCATOR_INVALID", "哔哩哔哩视频或分 P 无效", 400)
+		}
+		resolved, resolveErr := s.resolveBilibiliLocator(ctx, bilibili.Locator(reference))
+		if resolveErr != nil {
+			return ResourceDetail{}, resolveErr
+		}
+		if _, validateErr := s.validateRemoteURL(resolved.URL, func(host string) bool {
+			return s.hostAllowed("bilibili", host)
+		}); validateErr != nil {
+			return ResourceDetail{}, validateErr
+		}
+		provider = "bilibili"
+		locatorType = "external_id"
+		locator = bilibili.Locator(reference)
+		delivery = resolved.Delivery
+		if delivery == "" {
+			delivery = "mp4"
+		}
+	} else {
+		mediaURL, validateErr := s.validateRemoteURL(in.MediaURL, func(host string) bool {
+			return hostAllowed(provider, host)
+		})
+		if validateErr != nil {
+			return ResourceDetail{}, validateErr
+		}
+		if !strings.EqualFold(path.Ext(mediaURL.Path), ".mp4") {
+			return ResourceDetail{}, sourceFault("PLAYBACK_LOCATOR_INVALID", "学习视频地址必须是 HTTPS MP4 文件", 400)
+		}
+		locator = mediaURL.String()
 	}
 
 	title := truncateRunes(strings.TrimSpace(in.Title), 200)
@@ -97,6 +129,8 @@ func (s *Service) PrepareLearningPlayback(ctx context.Context, actor string, in 
 			attribution = "MIT Learn"
 		case "oersi":
 			attribution = "OERSI"
+		case "bilibili":
+			attribution = "哔哩哔哩"
 		default:
 			attribution = "学习资源"
 		}
@@ -154,7 +188,6 @@ func (s *Service) PrepareLearningPlayback(ctx context.Context, actor string, in 
 		}
 	}
 
-	locator := mediaURL.String()
 	locatorHash := hashLocator(locator)
 	source, err := s.q.SourceByHash(ctx, playbackdb.SourceByHashParams{
 		ResourceID: resourceID, LocatorHash: locatorHash,
@@ -163,8 +196,8 @@ func (s *Service) PrepareLearningPlayback(ctx context.Context, actor string, in 
 		now := s.nowMS()
 		sourceID := newID()
 		createErr := s.q.CreateSource(ctx, playbackdb.CreateSourceParams{
-			ID: sourceID, ResourceID: resourceID, Provider: provider, Delivery: "mp4",
-			LocatorType: "url", Locator: locator, LocatorHash: locatorHash,
+			ID: sourceID, ResourceID: resourceID, Provider: provider, Delivery: delivery,
+			LocatorType: locatorType, Locator: locator, LocatorHash: locatorHash,
 			VariantLabel: "default", Status: "candidate", Priority: 1,
 			CreatedAtMs: now, UpdatedAtMs: now,
 		})

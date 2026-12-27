@@ -224,7 +224,7 @@ CREATE TABLE IF NOT EXISTS playback_cms_imports (
 CREATE TABLE IF NOT EXISTS playback_sources (
     id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
     resource_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
-    provider VARCHAR(32) NOT NULL CHECK (provider IN ('cos','cs50','mit_ocw','internet_archive','blender','maccms','learning')),
+      provider VARCHAR(32) NOT NULL CHECK (provider IN ('cos','cs50','mit_ocw','internet_archive','blender','maccms','learning','bilibili')),
     delivery VARCHAR(16) NOT NULL CHECK (delivery IN ('mp4','hls')),
     locator_type VARCHAR(16) NOT NULL CHECK (locator_type IN ('object_key','url','external_id')),
     locator VARCHAR(1024) NOT NULL,
@@ -526,13 +526,13 @@ CREATE TABLE IF NOT EXISTS learning_resources (
   created_at_ms BIGINT NOT NULL,
   updated_at_ms BIGINT NOT NULL,
   revision BIGINT NOT NULL DEFAULT 1,
-  UNIQUE KEY uq_learning_resource (provider,external_id,subject),
+    UNIQUE KEY uq_learning_resource (provider,external_id),
   INDEX idx_learning_decision (machine_decision,review_status,updated_at_ms,id),
   INDEX idx_learning_subject (subject,machine_decision,updated_at_ms,id),
   INDEX idx_learning_provider (provider,updated_at_ms,id),
   INDEX idx_learning_review (review_status,updated_at_ms,id),
-  CONSTRAINT chk_learning_provider CHECK (provider IN ('mit_learn','oersi')),
-  CONSTRAINT chk_learning_subject CHECK (subject IN ('chinese','english','advanced_math','computer_science')),
+    CONSTRAINT chk_learning_provider CHECK (provider IN ('mit_learn','oersi','bilibili')),
+  CONSTRAINT chk_learning_subject CHECK (subject IN ('','chinese','english','advanced_math','computer_science')),
   CONSTRAINT chk_learning_decision CHECK (machine_decision IN ('shortlist','needs_review','rejected')),
   CONSTRAINT chk_learning_review CHECK (review_status IN ('pending','approved','rejected')),
   CONSTRAINT chk_learning_video CHECK (video_sample_count >= 0),
@@ -542,6 +542,15 @@ CREATE TABLE IF NOT EXISTS learning_resources (
     AND (reviewed_at_ms IS NULL OR reviewed_at_ms >= 0)
   )
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS learning_resource_terms (
+  resource_id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
+  term_id BIGINT NOT NULL,
+  PRIMARY KEY(resource_id,term_id),
+  INDEX idx_learning_resource_terms_term (term_id,resource_id),
+  CONSTRAINT fk_learning_resource_terms_resource FOREIGN KEY (resource_id) REFERENCES learning_resources(id) ON DELETE CASCADE,
+  CONSTRAINT fk_learning_resource_terms_term FOREIGN KEY (term_id) REFERENCES catalog_terms(id)
+) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS learning_sync_jobs (
   id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syncroom/internal/auth"
+	"syncroom/internal/bilibili"
 	"syncroom/internal/catalog"
 	"syncroom/internal/operations"
 	"syncroom/internal/playback"
@@ -48,6 +49,7 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 			var roomErr *room.Fault
 			var playbackErr *playback.Fault
 			var learningErr *operations.LearningPlaybackUnavailableError
+			var bilibiliErr *bilibili.Error
 			switch {
 			case e == nil:
 				if data == nil {
@@ -75,6 +77,12 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 				sendCodedError(w, 404, "NOT_FOUND", "记录不存在或无权访问")
 			case errors.As(e, &learningErr):
 				sendCodedError(w, 422, "LEARNING_VIDEO_UNAVAILABLE", learningErr.Reason)
+			case errors.As(e, &bilibiliErr):
+				status := bilibiliErr.Status
+				if status < 400 || status > 599 || status == 499 {
+					status = 502
+				}
+				sendCodedError(w, status, bilibiliErr.Code, bilibiliErr.Message)
 			case errors.As(e, &playbackErr):
 				sendCodedError(w, playbackErr.Status, playbackErr.Code, playbackErr.Message)
 			case errors.Is(e, operations.ErrConflict), errors.As(e, &dbErr) && dbErr.Number == 1062:
@@ -84,7 +92,7 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 			case errors.As(e, &roomErr):
 				sendCodedError(w, roomErr.Status, roomErr.Code, roomErr.Message)
 			default:
-				slog.Warn("operation failed", "route", path)
+				slog.Warn("operation failed", "route", path, "error", e)
 				sendCodedError(w, 503, "DEPENDENCY_UNAVAILABLE", "操作暂时失败，请重试")
 			}
 		})
@@ -155,6 +163,46 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 	route("GET", "/admin/learning-resources", "staff", func(r *http.Request, u auth.Identity) (any, error) {
 		return a.ops.LearningResources(r.Context(), r.URL.Query())
 	})
+	route("GET", "/admin/bilibili/search", "staff", func(r *http.Request, u auth.Identity) (any, error) {
+		page := 1
+		if raw := strings.TrimSpace(r.URL.Query().Get("page")); raw != "" {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil {
+				return nil, operations.ErrInput
+			}
+			page = parsed
+		}
+		return a.ops.SearchBilibili(r.Context(), r.URL.Query().Get("q"), page)
+	})
+	route("POST", "/admin/bilibili/preview", "staff", func(r *http.Request, u auth.Identity) (any, error) {
+		var in struct {
+			URL string `json:"url"`
+		}
+		if decodeOp(r, &in) != nil {
+			return nil, errBody
+		}
+		return a.ops.PreviewBilibili(r.Context(), in.URL)
+	})
+	route("POST", "/admin/bilibili/episodes", "staff", func(r *http.Request, u auth.Identity) (any, error) {
+		var in struct {
+			BVID string `json:"bvid"`
+			Page int    `json:"page"`
+		}
+		if decodeOp(r, &in) != nil {
+			return nil, errBody
+		}
+		return a.ops.ListBilibiliEpisodes(r.Context(), in.BVID, in.Page)
+	})
+	route("POST", "/admin/learning-resources/import-bilibili", "staff", func(r *http.Request, u auth.Identity) (any, error) {
+		var in operations.BilibiliImportInput
+		if decodeOp(r, &in) != nil {
+			return nil, errBody
+		}
+		return a.ops.ImportBilibili(r.Context(), u.ID, in)
+	})
+	route("POST", "/admin/learning-resources/{id}/verify-playback", "staff", func(r *http.Request, u auth.Identity) (any, error) {
+		return a.ops.VerifyBilibiliPlayback(r.Context(), chi.URLParam(r, "id"))
+	})
 	route("GET", "/learning-resources", "public", func(r *http.Request, u auth.Identity) (any, error) {
 		return a.ops.PublicLearningResources(r.Context(), r.URL.Query())
 	})
@@ -180,6 +228,13 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 			return nil, errBody
 		}
 		return a.ops.UpdateLearningResource(r.Context(), u.ID, chi.URLParam(r, "id"), in)
+	})
+	route("PUT", "/admin/learning-resources/{id}/tags", "staff", func(r *http.Request, u auth.Identity) (any, error) {
+		var in operations.LearningResourceTagsUpdate
+		if decodeOp(r, &in) != nil {
+			return nil, errBody
+		}
+		return a.ops.UpdateLearningResourceTags(r.Context(), u.ID, chi.URLParam(r, "id"), in)
 	})
 	route("POST", "/admin/terms", "staff", func(r *http.Request, u auth.Identity) (any, error) {
 		var in operations.Term

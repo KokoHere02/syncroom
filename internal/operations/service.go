@@ -22,6 +22,8 @@ type Service struct {
 	fileLimit         int64
 	ownerLimit        int
 	learningCollector learningCollector
+	bilibiliGateway   BilibiliGateway
+	playbackVerifier  LearningPlaybackVerifier
 }
 
 func New(db *sql.DB, fileLimit int64, ownerLimit int) *Service {
@@ -262,6 +264,12 @@ func (s *Service) SaveTerm(ctx context.Context, actor string, t Term) error {
 					return e
 				}
 				if _, e = tx.ExecContext(ctx, "DELETE FROM asset_terms WHERE term_id=?", t.ID); e != nil {
+					return e
+				}
+				if _, e = tx.ExecContext(ctx, "INSERT IGNORE INTO learning_resource_terms(resource_id,term_id) SELECT resource_id,? FROM learning_resource_terms WHERE term_id=?", t.Replacement, t.ID); e != nil {
+					return e
+				}
+				if _, e = tx.ExecContext(ctx, "DELETE FROM learning_resource_terms WHERE term_id=?", t.ID); e != nil {
 					return e
 				}
 			}

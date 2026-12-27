@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"syncroom/internal/bilibili"
 	"syncroom/internal/playback/playbackdb"
 )
 
@@ -68,6 +69,11 @@ type Service struct {
 	cmsCache             map[string]cmsCacheEntry
 	cmsDynamicLocks      sync.Map
 	learningLocks        sync.Map
+	bilibiliResolver     BilibiliResolver
+}
+
+type BilibiliResolver interface {
+	Resolve(ctx context.Context, reference bilibili.Reference) (bilibili.ResolvedMedia, error)
 }
 
 // New creates the playback service using environment configuration for ffprobe.
@@ -83,6 +89,7 @@ func New(db *sql.DB) *Service {
 		db: db, q: playbackdb.New(db), probePath: probePath, now: time.Now,
 		healthInterval: 30 * time.Minute, healthCooldown: 10 * time.Minute, healthBatch: 20,
 		segmentProbeTimeout: defaultHLSSegmentProbeTimeout, cmsPlayerPageTimeout: defaultCMSPlayerPageTimeout,
+		bilibiliResolver: bilibili.NewFromEnv(),
 	}
 	s.client = newSafeHTTPClient(false)
 	s.durationProbe = s.ffprobeDuration
@@ -97,6 +104,12 @@ func New(db *sql.DB) *Service {
 		cancel()
 	}
 	return s
+}
+
+func (s *Service) ConfigureBilibili(resolver BilibiliResolver) {
+	if resolver != nil {
+		s.bilibiliResolver = resolver
+	}
 }
 
 func (s *Service) probe(ctx context.Context, raw string) (mediaFacts, error) {
@@ -620,10 +633,13 @@ func (s *Service) AddSource(ctx context.Context, resourceID string, in SourceInp
 			return SourceInfo{}, err
 		}
 	} else if in.LocatorType == "external_id" {
-		if in.Provider != "internet_archive" {
+		if in.Provider == "bilibili" {
+			if _, err := bilibili.ParseLocator(in.Locator); err != nil {
+				return SourceInfo{}, sourceFault("PLAYBACK_LOCATOR_INVALID", err.Error(), 400)
+			}
+		} else if in.Provider != "internet_archive" {
 			return SourceInfo{}, sourceFault("PLAYBACK_LOCATOR_UNSUPPORTED", "该提供方暂只支持直接媒体地址", 400)
-		}
-		if _, _, err := parseArchiveLocator(in.Locator); err != nil {
+		} else if _, _, err := parseArchiveLocator(in.Locator); err != nil {
 			return SourceInfo{}, err
 		}
 	}
@@ -834,30 +850,42 @@ func (s *Service) ExternalSession(ctx context.Context, id string) (Session, erro
 		return Session{}, err
 	}
 	candidates := make([]SessionSource, 0, min(len(sources), maxSessionSources))
+	firstExpiresAt := int64(0)
 	for _, src := range sources {
 		if len(candidates) >= maxSessionSources {
 			break
 		}
-		resolved, resolveErr := s.resolveLocator(ctx, src.Provider, src.LocatorType, src.Locator)
+		resolved, resolveErr := s.resolveLocatorMedia(ctx, src.Provider, src.LocatorType, src.Locator)
 		if resolveErr != nil {
 			if ctx.Err() != nil {
 				return Session{}, ctx.Err()
 			}
 			continue
 		}
+		delivery := src.Delivery
+		if resolved.Delivery != "" {
+			delivery = resolved.Delivery
+		}
+		if len(candidates) == 0 && resolved.ExpiresAtMS > 0 {
+			firstExpiresAt = resolved.ExpiresAtMS
+		}
 		candidates = append(candidates, SessionSource{
-			ID: src.ID, Provider: src.Provider, Delivery: src.Delivery,
-			VariantLabel: src.VariantLabel, URL: resolved, Priority: src.Priority,
+			ID: src.ID, Provider: src.Provider, Delivery: delivery,
+			VariantLabel: src.VariantLabel, URL: resolved.URL, Priority: src.Priority,
 		})
 	}
 	if len(candidates) == 0 {
 		return Session{}, sourceFault("PLAYBACK_SOURCE_UNAVAILABLE", "播放资源暂时没有可用来源", 409)
 	}
 	first := candidates[0]
+	expiresAt := firstExpiresAt
+	if expiresAt <= 0 {
+		expiresAt = s.now().Add(defaultSessionTTL).UnixMilli()
+	}
 	return Session{
 		ResourceID: id, Kind: "external", Provider: first.Provider, Delivery: first.Delivery,
 		URL: first.URL, SourceID: first.ID, Sources: candidates,
-		ExpiresAt: s.now().Add(defaultSessionTTL).UnixMilli(),
+		ExpiresAt: expiresAt,
 	}, nil
 }
 

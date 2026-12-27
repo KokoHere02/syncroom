@@ -19,6 +19,7 @@ import (
 	"github.com/joho/godotenv"
 
 	"syncroom/internal/auth"
+	"syncroom/internal/bilibili"
 	"syncroom/internal/catalog"
 	"syncroom/internal/httpapi"
 	"syncroom/internal/operations"
@@ -200,6 +201,10 @@ func run(ctx context.Context, addr string) error {
 		}
 		ops = operations.New(db, fileLimit, limit)
 		playbacks = playback.New(db)
+		bilibiliClient := bilibili.NewFromEnv()
+		ops.ConfigureBilibili(bilibiliClient)
+		ops.ConfigureLearningPlaybackVerifier(playbacks)
+		playbacks.ConfigureBilibili(bilibiliClient)
 		rooms = room.New(db, limit, key)
 		rooms.ConfigureCatalog(playbacks)
 		if err = rooms.ConfigureVoice(os.Getenv("LIVEKIT_URL"), os.Getenv("LIVEKIT_INTERNAL_URL"), os.Getenv("LIVEKIT_API_KEY"), os.Getenv("LIVEKIT_API_SECRET")); err != nil {

@@ -49,6 +49,8 @@ func (a accountEndpoints) openLearningRoom(ctx context.Context, actor, resourceI
 		LicenseCode:        source.LicenseCode,
 		LicenseURL:         source.LicenseURL,
 		MediaURL:           source.MP4URL,
+		BVID:               source.BVID,
+		Page:               source.Page,
 	})
 	if err != nil {
 		return nil, err

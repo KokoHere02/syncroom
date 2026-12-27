@@ -174,7 +174,8 @@ func (s *Service) probeSource(ctx context.Context, resourceID, sourceID string) 
 		return SourceInfo{}, err
 	}
 	now := s.nowMS()
-	resolved, probeErr := s.resolveLocator(ctx, src.Provider, src.LocatorType, src.Locator)
+	resolvedMedia, probeErr := s.resolveLocatorMedia(ctx, src.Provider, src.LocatorType, src.Locator)
+	resolved := resolvedMedia.URL
 	var facts mediaFacts
 	if probeErr == nil {
 		checkHost := func(host string) bool { return s.hostAllowed(src.Provider, host) }
@@ -187,7 +188,11 @@ func (s *Service) probeSource(ctx context.Context, resourceID, sourceID string) 
 				}
 			}
 		}
-		facts, probeErr = s.probeMediaURL(ctx, resolved, src.Delivery, checkHost)
+		delivery := src.Delivery
+		if resolvedMedia.Delivery != "" {
+			delivery = resolvedMedia.Delivery
+		}
+		facts, probeErr = s.probeMediaURL(ctx, resolved, delivery, checkHost)
 	}
 	segmentProbeTimedOut := errors.Is(probeErr, errHLSSegmentProbeTimeout)
 	if segmentProbeTimedOut {

@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"syncroom/internal/bilibili"
 	"syncroom/internal/learningaudit"
 )
 
@@ -72,6 +73,7 @@ type LearningResource struct {
 	Provider         string   `json:"provider"`
 	ExternalID       string   `json:"external_id"`
 	Subject          string   `json:"subject"`
+	Tags             []string `json:"tags"`
 	Decision         string   `json:"machine_decision"`
 	Title            string   `json:"title"`
 	Description      string   `json:"description"`
@@ -104,12 +106,23 @@ type LearningResource struct {
 }
 
 type LearningResourcePage struct {
-	Items        []LearningResource          `json:"items"`
-	Total        int64                       `json:"total"`
-	Page         int                         `json:"page"`
-	PageSize     int                         `json:"page_size"`
-	Summary      LearningResourceSummary     `json:"summary"`
-	SubjectSpecs []learningaudit.SubjectSpec `json:"subject_specs"`
+	Items         []LearningResource      `json:"items"`
+	Total         int64                   `json:"total"`
+	Page          int                     `json:"page"`
+	PageSize      int                     `json:"page_size"`
+	Summary       LearningResourceSummary `json:"summary"`
+	AvailableTags []string                `json:"available_tags"`
+}
+
+type LearningResourceTagsUpdate struct {
+	Tags     []string `json:"tags"`
+	Revision int64    `json:"revision"`
+}
+
+type LearningResourceTagsResult struct {
+	ID       string   `json:"id"`
+	Tags     []string `json:"tags"`
+	Revision int64    `json:"revision"`
 }
 
 type LearningResourceUpdate struct {
@@ -131,6 +144,7 @@ type LearningCatalogResource struct {
 	ID               string   `json:"id"`
 	Provider         string   `json:"provider"`
 	Subject          string   `json:"subject"`
+	Tags             []string `json:"tags"`
 	Title            string   `json:"title"`
 	Description      string   `json:"description"`
 	URL              string   `json:"url"`
@@ -151,11 +165,11 @@ type LearningCatalogResource struct {
 }
 
 type LearningCatalogPage struct {
-	Items        []LearningCatalogResource   `json:"items"`
-	Total        int64                       `json:"total"`
-	Page         int                         `json:"page"`
-	PageSize     int                         `json:"page_size"`
-	SubjectSpecs []learningaudit.SubjectSpec `json:"subject_specs"`
+	Items         []LearningCatalogResource `json:"items"`
+	Total         int64                     `json:"total"`
+	Page          int                       `json:"page"`
+	PageSize      int                       `json:"page_size"`
+	AvailableTags []string                  `json:"available_tags"`
 }
 
 type LearningPlayback struct {
@@ -175,6 +189,8 @@ type LearningRoomSource struct {
 	LicenseCode   string
 	LicenseURL    string
 	MP4URL        string
+	BVID          string
+	Page          int
 }
 
 type LearningPlaybackUnavailableError struct {
@@ -222,6 +238,16 @@ func normalizeLearningProvider(raw string) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+func normalizeLearningResourceProvider(raw string) (string, bool) {
+	if normalized, ok := normalizeLearningProvider(raw); ok && normalized != "all" {
+		return normalized, true
+	}
+	if strings.EqualFold(strings.TrimSpace(raw), "bilibili") {
+		return "bilibili", true
+	}
+	return "", false
 }
 
 func learningProviderLabel(provider string) string {
@@ -518,6 +544,9 @@ func (s *Service) persistLearningReport(ctx context.Context, actorID, jobID, pro
 			if _, err = statement.ExecContext(ctx, args...); err != nil {
 				return err
 			}
+			if err = attachLegacySubjectTagTx(ctx, tx, args[1].(string), args[2].(string), args[3].(string)); err != nil {
+				return err
+			}
 			upserted++
 		}
 		evaluated, shortlisted, needsReview, rejected := learningReportCounts(report)
@@ -546,6 +575,7 @@ func (s *Service) persistLearningReport(ctx context.Context, actorID, jobID, pro
 type learningResourceQuery struct {
 	Keyword      string
 	Subject      string
+	Tag          string
 	Decision     string
 	ReviewStatus string
 	Provider     string
@@ -557,12 +587,16 @@ func parseLearningResourceQuery(values url.Values) (learningResourceQuery, error
 	query := learningResourceQuery{
 		Keyword:      strings.TrimSpace(values.Get("q")),
 		Subject:      strings.TrimSpace(values.Get("subject")),
+		Tag:          strings.Join(strings.Fields(values.Get("tag")), " "),
 		Decision:     strings.TrimSpace(values.Get("decision")),
 		ReviewStatus: strings.TrimSpace(values.Get("review_status")),
 		Page:         1,
 		PageSize:     learningDefaultPageSize,
 	}
 	if utf8.RuneCountInString(query.Keyword) > 100 {
+		return learningResourceQuery{}, ErrInput
+	}
+	if utf8.RuneCountInString(query.Tag) > 64 {
 		return learningResourceQuery{}, ErrInput
 	}
 	switch learningaudit.SubjectCode(query.Subject) {
@@ -581,8 +615,8 @@ func parseLearningResourceQuery(values url.Values) (learningResourceQuery, error
 		return learningResourceQuery{}, ErrInput
 	}
 	if raw := strings.TrimSpace(values.Get("provider")); raw != "" {
-		normalized, ok := normalizeLearningProvider(raw)
-		if !ok || normalized == "all" {
+		normalized, ok := normalizeLearningResourceProvider(raw)
+		if !ok {
 			return learningResourceQuery{}, ErrInput
 		}
 		query.Provider = normalized
@@ -610,7 +644,7 @@ const learningResourceColumns = `id,provider,external_id,subject,machine_decisio
  bundle_hash,fetched_at_ms,review_status,review_note,reviewed_by,reviewed_at_ms,created_at_ms,updated_at_ms,revision`
 
 func scanLearningResource(scanner rowScanner) (LearningResource, error) {
-	var item LearningResource
+	item := LearningResource{Tags: []string{}}
 	var topics, evidence, issues, notes []byte
 	var reviewedBy sql.NullString
 	var reviewedAt sql.NullInt64
@@ -650,6 +684,14 @@ func (s *Service) LearningResources(ctx context.Context, values url.Values) (Lea
 		clauses = append(clauses, "subject=?")
 		args = append(args, query.Subject)
 	}
+	if query.Tag != "" {
+		clauses = append(clauses, `EXISTS (
+ SELECT 1 FROM learning_resource_terms tag_link
+ JOIN catalog_terms tag_term ON tag_term.id=tag_link.term_id
+ WHERE tag_link.resource_id=learning_resources.id AND tag_term.kind='tag'
+   AND tag_term.active=1 AND tag_term.name=?)`)
+		args = append(args, query.Tag)
+	}
 	if query.Decision != "" {
 		clauses = append(clauses, "machine_decision=?")
 		args = append(args, query.Decision)
@@ -676,11 +718,10 @@ func (s *Service) LearningResources(ctx context.Context, values url.Values) (Lea
 	}
 	defer rows.Close()
 	page := LearningResourcePage{
-		Items:        []LearningResource{},
-		Total:        total,
-		Page:         query.Page,
-		PageSize:     query.PageSize,
-		SubjectSpecs: append([]learningaudit.SubjectSpec(nil), learningaudit.SubjectSpecs...),
+		Items:    []LearningResource{},
+		Total:    total,
+		Page:     query.Page,
+		PageSize: query.PageSize,
 	}
 	for rows.Next() {
 		item, scanErr := scanLearningResource(rows)
@@ -690,6 +731,24 @@ func (s *Service) LearningResources(ctx context.Context, values url.Values) (Lea
 		page.Items = append(page.Items, item)
 	}
 	if err = rows.Err(); err != nil {
+		return LearningResourcePage{}, err
+	}
+	_ = rows.Close()
+	ids := make([]string, 0, len(page.Items))
+	for _, item := range page.Items {
+		ids = append(ids, item.ID)
+	}
+	tagsByID, err := loadLearningResourceTags(ctx, s.db, ids)
+	if err != nil {
+		return LearningResourcePage{}, err
+	}
+	for index := range page.Items {
+		if tags := tagsByID[page.Items[index].ID]; tags != nil {
+			page.Items[index].Tags = tags
+		}
+	}
+	page.AvailableTags, err = s.learningAvailableTags(ctx, false)
+	if err != nil {
 		return LearningResourcePage{}, err
 	}
 	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*),
@@ -726,6 +785,14 @@ func (s *Service) PublicLearningResources(ctx context.Context, values url.Values
 		clauses = append(clauses, "subject=?")
 		args = append(args, query.Subject)
 	}
+	if query.Tag != "" {
+		clauses = append(clauses, `EXISTS (
+ SELECT 1 FROM learning_resource_terms tag_link
+ JOIN catalog_terms tag_term ON tag_term.id=tag_link.term_id
+ WHERE tag_link.resource_id=learning_resources.id AND tag_term.kind='tag'
+   AND tag_term.active=1 AND tag_term.name=?)`)
+		args = append(args, query.Tag)
+	}
 	where := strings.Join(clauses, " AND ")
 	var total int64
 	if err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM learning_resources WHERE "+where, args...).Scan(&total); err != nil {
@@ -736,17 +803,16 @@ func (s *Service) PublicLearningResources(ctx context.Context, values url.Values
  resource_type,organization,language,free_status,license_code,license_url,video_status,video_sample_count,
  video_sample_url,video_embed_url,video_access,topics_json,fetched_at_ms
  FROM learning_resources WHERE `+where+`
- ORDER BY FIELD(subject,'advanced_math','computer_science','english','chinese'),title,id LIMIT ? OFFSET ?`, pageArgs...)
+ ORDER BY title,id LIMIT ? OFFSET ?`, pageArgs...)
 	if err != nil {
 		return LearningCatalogPage{}, err
 	}
 	defer rows.Close()
 	page := LearningCatalogPage{
-		Items:        []LearningCatalogResource{},
-		Total:        total,
-		Page:         query.Page,
-		PageSize:     query.PageSize,
-		SubjectSpecs: append([]learningaudit.SubjectSpec(nil), learningaudit.SubjectSpecs...),
+		Items:    []LearningCatalogResource{},
+		Total:    total,
+		Page:     query.Page,
+		PageSize: query.PageSize,
 	}
 	for rows.Next() {
 		var item LearningCatalogResource
@@ -761,9 +827,28 @@ func (s *Service) PublicLearningResources(ctx context.Context, values url.Values
 			return LearningCatalogPage{}, err
 		}
 		item.Topics = parseLearningJSONList(topics)
+		item.Tags = []string{}
 		page.Items = append(page.Items, item)
 	}
 	if err = rows.Err(); err != nil {
+		return LearningCatalogPage{}, err
+	}
+	_ = rows.Close()
+	ids := make([]string, 0, len(page.Items))
+	for _, item := range page.Items {
+		ids = append(ids, item.ID)
+	}
+	tagsByID, err := loadLearningResourceTags(ctx, s.db, ids)
+	if err != nil {
+		return LearningCatalogPage{}, err
+	}
+	for index := range page.Items {
+		if tags := tagsByID[page.Items[index].ID]; tags != nil {
+			page.Items[index].Tags = tags
+		}
+	}
+	page.AvailableTags, err = s.learningAvailableTags(ctx, true)
+	if err != nil {
 		return LearningCatalogPage{}, err
 	}
 	return page, nil
@@ -824,12 +909,23 @@ func (s *Service) LearningRoomSource(ctx context.Context, resourceID string) (Le
 		return LearningRoomSource{}, ErrInput
 	}
 	var source LearningRoomSource
-	if err := s.db.QueryRowContext(ctx, `SELECT provider,title,description,url,image_url,organization,license_code,license_url
+	var externalID string
+	if err := s.db.QueryRowContext(ctx, `SELECT provider,external_id,title,description,url,image_url,organization,license_code,license_url
  FROM learning_resources WHERE id=? AND review_status='approved'`, resourceID).Scan(
-		&source.Provider, &source.Title, &source.Description, &source.SourcePageURL, &source.ImageURL,
+		&source.Provider, &externalID, &source.Title, &source.Description, &source.SourcePageURL, &source.ImageURL,
 		&source.Organization, &source.LicenseCode, &source.LicenseURL,
 	); err != nil {
 		return LearningRoomSource{}, err
+	}
+	source.ResourceID = resourceID
+	if source.Provider == "bilibili" {
+		reference, parseErr := bilibili.ParseExternalID(externalID)
+		if parseErr != nil {
+			return LearningRoomSource{}, &LearningPlaybackUnavailableError{Reason: parseErr.Error()}
+		}
+		source.BVID = reference.BVID
+		source.Page = reference.Page
+		return source, nil
 	}
 	playback, err := s.PublicLearningPlayback(ctx, resourceID)
 	if err != nil {
@@ -842,7 +938,6 @@ func (s *Service) LearningRoomSource(ctx context.Context, resourceID string) (Le
 		}
 		return LearningRoomSource{}, &LearningPlaybackUnavailableError{Reason: reason}
 	}
-	source.ResourceID = resourceID
 	source.MP4URL = playback.URL
 	return source, nil
 }
@@ -882,13 +977,29 @@ func (s *Service) UpdateLearningResource(ctx context.Context, actorID, resourceI
 	default:
 		return LearningResourceReviewResult{}, ErrInput
 	}
+	if in.ReviewStatus == "approved" {
+		var provider, externalID string
+		if err := s.db.QueryRowContext(ctx, `SELECT provider,external_id FROM learning_resources WHERE id=?`,
+			resourceID).Scan(&provider, &externalID); err != nil {
+			return LearningResourceReviewResult{}, err
+		}
+		if provider == "bilibili" {
+			reference, parseErr := bilibili.ParseExternalID(externalID)
+			if parseErr != nil {
+				return LearningResourceReviewResult{}, parseErr
+			}
+			if _, verifyErr := s.verifyBilibili(ctx, reference); verifyErr != nil {
+				return LearningResourceReviewResult{}, verifyErr
+			}
+		}
+	}
 	var result LearningResourceReviewResult
 	err := s.write(ctx, func(tx *sql.Tx) error {
-		var title, previousStatus, previousNote string
+		var title, previousStatus, previousNote, provider string
 		var previousRevision int64
-		if err := tx.QueryRowContext(ctx, `SELECT title,review_status,review_note,revision
+		if err := tx.QueryRowContext(ctx, `SELECT title,review_status,review_note,revision,provider
  FROM learning_resources WHERE id=? FOR UPDATE`, resourceID).Scan(
-			&title, &previousStatus, &previousNote, &previousRevision,
+			&title, &previousStatus, &previousNote, &previousRevision, &provider,
 		); err != nil {
 			return err
 		}
@@ -906,9 +1017,17 @@ func (s *Service) UpdateLearningResource(ctx context.Context, actorID, resourceI
 			reviewedByText = ""
 			reviewedAtValue = 0
 		}
-		updated, err := tx.ExecContext(ctx, `UPDATE learning_resources
+		updateSQL := `UPDATE learning_resources
  SET review_status=?,review_note=?,reviewed_by=?,reviewed_at_ms=?,updated_at_ms=?,revision=revision+1
- WHERE id=? AND revision=?`, in.ReviewStatus, in.ReviewNote, reviewedBy, reviewedAt, now, resourceID, in.Revision)
+ WHERE id=? AND revision=?`
+		if in.ReviewStatus == "approved" && provider == "bilibili" {
+			updateSQL = `UPDATE learning_resources
+ SET review_status=?,review_note=?,reviewed_by=?,reviewed_at_ms=?,updated_at_ms=?,revision=revision+1,
+ video_status='available',video_access='direct'
+ WHERE id=? AND revision=?`
+		}
+		updated, err := tx.ExecContext(ctx, updateSQL,
+			in.ReviewStatus, in.ReviewNote, reviewedBy, reviewedAt, now, resourceID, in.Revision)
 		if err != nil {
 			return err
 		}

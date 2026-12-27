@@ -1,8 +1,12 @@
 package playback
 
 import (
+	"context"
 	"strings"
 	"testing"
+	"time"
+
+	"syncroom/internal/bilibili"
 )
 
 func TestLearningPlaybackResourceID(t *testing.T) {
@@ -13,6 +17,39 @@ func TestLearningPlaybackResourceID(t *testing.T) {
 	}
 	if first == learningPlaybackResourceID("32c92bc3-70f4-4e04-8f94-7a32079243b6") {
 		t.Fatal("different learning resources share a playback resource ID")
+	}
+}
+
+type fakeBilibiliResolver struct {
+	media bilibili.ResolvedMedia
+	calls int
+}
+
+func (f *fakeBilibiliResolver) Resolve(context.Context, bilibili.Reference) (bilibili.ResolvedMedia, error) {
+	f.calls++
+	return f.media, nil
+}
+
+func TestResolveBilibiliLocatorUsesStableReference(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	resolver := &fakeBilibiliResolver{media: bilibili.ResolvedMedia{
+		BVID: "BV1xx411c7mD", Page: 2, Delivery: "hls",
+		URL: "https://cdn.example.com/lecture.m3u8", ExpiresAtMS: now.Add(20 * time.Minute).UnixMilli(),
+	}}
+	service := &Service{bilibiliResolver: resolver, now: func() time.Time { return now }}
+	resolved, err := service.resolveBilibiliLocator(context.Background(), "BV1xx411c7mD|p=2")
+	if err != nil || resolved.URL != resolver.media.URL || resolved.Delivery != "hls" ||
+		resolved.ExpiresAtMS != resolver.media.ExpiresAtMS || resolver.calls != 1 {
+		t.Fatalf("resolved = %+v, calls=%d, err=%v", resolved, resolver.calls, err)
+	}
+	if _, err = service.resolveBilibiliLocator(context.Background(), "not-a-locator"); err == nil {
+		t.Fatal("invalid locator accepted")
+	}
+	if !hostAllowed("bilibili", "cdn.example.com") || hostAllowed("bilibili", "") {
+		t.Fatal("bilibili public-host policy is invalid")
+	}
+	if err := validateSourceInput("bilibili", "mp4", "external_id", "BV1xx411c7mD|p=1"); err != nil {
+		t.Fatal(err)
 	}
 }
 

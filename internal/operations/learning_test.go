@@ -54,6 +54,10 @@ func TestLearningProviderAndQueryValidation(t *testing.T) {
 		query.Page != 2 || query.PageSize != 30 {
 		t.Fatalf("query parsing: %+v, %v", query, err)
 	}
+	bilibili, err := parseLearningResourceQuery(url.Values{"provider": {"bilibili"}})
+	if err != nil || bilibili.Provider != "bilibili" {
+		t.Fatalf("bilibili provider filter: %+v, %v", bilibili, err)
+	}
 	defaults, err := parseLearningResourceQuery(url.Values{})
 	if err != nil || defaults.Page != 1 || defaults.PageSize != learningDefaultPageSize {
 		t.Fatalf("query defaults: %+v, %v", defaults, err)
