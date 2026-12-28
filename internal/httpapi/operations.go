@@ -195,7 +195,7 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 	})
 	route("POST", "/admin/learning-resources/import-bilibili", "staff", func(r *http.Request, u auth.Identity) (any, error) {
 		var in operations.BilibiliImportInput
-		if decodeOp(r, &in) != nil {
+		if decodeOpLimit(r, &in, 1<<20) != nil {
 			return nil, errBody
 		}
 		return a.ops.ImportBilibili(r.Context(), u.ID, in)
@@ -410,7 +410,11 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 	}
 }
 func decodeOp(r *http.Request, in any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 65536))
+	return decodeOpLimit(r, in, 65536)
+}
+
+func decodeOpLimit(r *http.Request, in any, limit int64) error {
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, limit))
 	dec.DisallowUnknownFields()
 	if e := dec.Decode(in); e != nil {
 		return e
