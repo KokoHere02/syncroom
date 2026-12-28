@@ -123,6 +123,35 @@ func TestResolveCachesAndRefreshesBeforeExpiry(t *testing.T) {
 	}
 }
 
+func TestResolveSelectsPlayableVideoForRequestedPage(t *testing.T) {
+	var calls atomic.Int32
+	yaohu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		fmt.Fprint(w, `{"code":200,"data":{"video_url":"https://media.example.com/page-1.mp4","videos":[`+
+			`{"index":1,"title":"第一讲","url":"https://media.example.com/page-1.mp4"},`+
+			`{"index":2,"title":"第二讲","url":"https://media.example.com/page-2.mp4"},`+
+			`{"index":10,"title":"第十讲","url":"https://media.example.com/page-10.mp4"}]}}`)
+	}))
+	defer yaohu.Close()
+	client := New(Options{
+		BaseURL: yaohu.URL, APIKey: "secret", HTTPClient: yaohu.Client(),
+		RequestInterval: -1, CacheSize: 4,
+	})
+	second, err := client.Resolve(context.Background(), Reference{BVID: "BV1xx411c7mD", Page: 2})
+	if err != nil || second.URL != "https://media.example.com/page-2.mp4" {
+		t.Fatalf("resolved page 2 = %+v, %v", second, err)
+	}
+	tenth, err := client.Resolve(context.Background(), Reference{BVID: "BV1xx411c7mD", Page: 10})
+	if err != nil || tenth.URL != "https://media.example.com/page-10.mp4" {
+		t.Fatalf("resolved page 10 = %+v, %v", tenth, err)
+	}
+	_, err = client.Resolve(context.Background(), Reference{BVID: "BV1xx411c7mD", Page: 9})
+	typed, ok := AsError(err)
+	if !ok || typed.Kind != KindUnsupported || calls.Load() != 3 {
+		t.Fatalf("missing page error = %v, calls=%d", err, calls.Load())
+	}
+}
+
 func TestResolveRejectsUnsupportedOrUnsafeMedia(t *testing.T) {
 	cases := []struct {
 		name string

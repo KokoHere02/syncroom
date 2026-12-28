@@ -101,7 +101,7 @@ func (c *Client) resolveRemote(ctx context.Context, reference Reference, nowMS i
 		return ResolvedMedia{}, newError(KindUnsupported, "BILIBILI_HEADERS_REQUIRED",
 			"该视频直链需要额外请求头或登录凭据，当前版本不绕过此类限制", 422)
 	}
-	selected, ok := selectPlayableURL(data)
+	selected, ok := selectPlayableURL(data, reference.Page)
 	if !ok {
 		return ResolvedMedia{}, unsupported("")
 	}
@@ -187,7 +187,41 @@ type mediaCandidate struct {
 	delivery string
 }
 
-func selectPlayableURL(data map[string]any) (mediaCandidate, bool) {
+func selectPlayableURL(data map[string]any, page int) (mediaCandidate, bool) {
+	if records := playablePageRecords(data); len(records) > 0 {
+		for index, record := range records {
+			recordPage := int(intByKeys(record, "page", "page_no", "index", "episode"))
+			if recordPage <= 0 {
+				recordPage = index + 1
+			}
+			if recordPage == page {
+				return selectPlayableMedia(record)
+			}
+		}
+		return mediaCandidate{}, false
+	}
+	return selectPlayableMedia(data)
+}
+
+func playablePageRecords(data map[string]any) []map[string]any {
+	for _, key := range []string{"videos", "parts", "pages", "episodes"} {
+		records := recordsFromAny(data[key], 0)
+		if len(records) == 0 {
+			continue
+		}
+		if key == "videos" {
+			return records
+		}
+		for _, record := range records {
+			if _, ok := selectPlayableMedia(record); ok {
+				return records
+			}
+		}
+	}
+	return nil
+}
+
+func selectPlayableMedia(data map[string]any) (mediaCandidate, bool) {
 	candidates := make([]mediaCandidate, 0, 8)
 	collectMediaCandidates(data, "", 0, &candidates)
 	var mp4, hls mediaCandidate
