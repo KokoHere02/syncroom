@@ -419,9 +419,16 @@ func (s *Service) ImportBilibili(ctx context.Context, actorID string, in Bilibil
  id,provider,external_id,subject,machine_decision,title,episode_title,description,url,image_url,resource_type,
  organization,language,free_status,license_code,license_url,video_status,video_sample_count,
  video_sample_url,video_embed_url,video_access,topics_json,evidence_json,issues_json,review_notes_json,
- bundle_hash,fetched_at_ms,review_status,review_note,created_at_ms,updated_at_ms,revision
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending','',?,?,1)
- ON DUPLICATE KEY UPDATE id=id`)
+ bundle_hash,fetched_at_ms,review_status,review_note,reviewed_by,reviewed_at_ms,created_at_ms,updated_at_ms,revision
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'approved','手动导入，视为人工审核通过',?,?,?,?,1)
+ ON DUPLICATE KEY UPDATE id=id,
+ episode_title=IF(VALUES(episode_title)<>'',VALUES(episode_title),episode_title),
+ revision=IF(review_status='approved',revision,revision+1),
+ updated_at_ms=IF(review_status='approved',updated_at_ms,VALUES(updated_at_ms)),
+ reviewed_by=IF(review_status='approved',reviewed_by,VALUES(reviewed_by)),
+ reviewed_at_ms=IF(review_status='approved',reviewed_at_ms,VALUES(reviewed_at_ms)),
+ review_note=IF(review_status='approved',review_note,VALUES(review_note)),
+ review_status=IF(review_status='approved',review_status,VALUES(review_status))`)
 		if err != nil {
 			return err
 		}
@@ -436,7 +443,7 @@ func (s *Service) ImportBilibili(ctx context.Context, actorID string, in Bilibil
 				"unknown", "", "", "unknown", 0, "", "", "direct",
 				learningJSONList([]string{"哔哩哔哩"}), learningJSONList([]string{"manual_import"}),
 				learningJSONList([]string{"video_unverified"}), learningJSONList([]string{}),
-				bilibiliBundleHash(item), now, now, now,
+				bilibiliBundleHash(item), now, actorID, now, now, now,
 			)
 			if err != nil {
 				return err
@@ -484,8 +491,8 @@ func keysOfImportSet(items map[string]struct{}) []string {
 	return keys
 }
 
-func (s *Service) VerifyBilibiliPlayback(ctx context.Context, resourceID string) (BilibiliVerificationResult, error) {
-	if !identifier.MatchString(resourceID) {
+func (s *Service) VerifyBilibiliPlayback(ctx context.Context, actorID, resourceID string) (BilibiliVerificationResult, error) {
+	if !identifier.MatchString(actorID) || !identifier.MatchString(resourceID) {
 		return BilibiliVerificationResult{}, ErrInput
 	}
 	var provider, externalID string
@@ -502,6 +509,48 @@ func (s *Service) VerifyBilibiliPlayback(ctx context.Context, resourceID string)
 	}
 	verification, err := s.verifyBilibili(ctx, reference)
 	if err != nil {
+		return BilibiliVerificationResult{}, err
+	}
+	now := time.Now().UnixMilli()
+	if err = s.write(ctx, func(tx *sql.Tx) error {
+		var previousStatus, previousAccess string
+		var previousRevision int64
+		if err := tx.QueryRowContext(ctx, `SELECT video_status,video_access,revision
+ FROM learning_resources WHERE id=? FOR UPDATE`, resourceID).Scan(
+			&previousStatus, &previousAccess, &previousRevision,
+		); err != nil {
+			return err
+		}
+		nextRevision := previousRevision + 1
+		if _, err := tx.ExecContext(ctx, `UPDATE learning_resources
+ SET video_status='available',video_access='direct',updated_at_ms=?,revision=?
+ WHERE id=?`, now, nextRevision, resourceID); err != nil {
+			return err
+		}
+		requestID := uuid()
+		return writeAudit(ctx, tx, actorID, "learning_resource.verify_playback", resourceID, map[string]any{
+			"playable":      true,
+			"delivery":      verification.Delivery,
+			"duration_ms":   verification.DurationMS,
+			"quality_label": verification.QualityLabel,
+			"revision":      nextRevision,
+		}, auditMeta{
+			TargetType: "learning_resource",
+			TargetID:   resourceID,
+			Reason:     "手动验证 B 站播放",
+			RequestID:  requestID,
+			Before: map[string]any{
+				"video_status": previousStatus,
+				"video_access": previousAccess,
+				"revision":     previousRevision,
+			},
+			After: map[string]any{
+				"video_status": "available",
+				"video_access": "direct",
+				"revision":     nextRevision,
+			},
+		})
+	}); err != nil {
 		return BilibiliVerificationResult{}, err
 	}
 	return BilibiliVerificationResult{

@@ -201,7 +201,7 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 		return a.ops.ImportBilibili(r.Context(), u.ID, in)
 	})
 	route("POST", "/admin/learning-resources/{id}/verify-playback", "staff", func(r *http.Request, u auth.Identity) (any, error) {
-		return a.ops.VerifyBilibiliPlayback(r.Context(), chi.URLParam(r, "id"))
+		return a.ops.VerifyBilibiliPlayback(r.Context(), u.ID, chi.URLParam(r, "id"))
 	})
 	route("GET", "/learning-resources", "public", func(r *http.Request, u auth.Identity) (any, error) {
 		return a.ops.PublicLearningResources(r.Context(), r.URL.Query())

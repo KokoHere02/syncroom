@@ -1125,29 +1125,13 @@ func (s *Service) UpdateLearningResource(ctx context.Context, actorID, resourceI
 	default:
 		return LearningResourceReviewResult{}, ErrInput
 	}
-	if in.ReviewStatus == "approved" {
-		var provider, externalID string
-		if err := s.db.QueryRowContext(ctx, `SELECT provider,external_id FROM learning_resources WHERE id=?`,
-			resourceID).Scan(&provider, &externalID); err != nil {
-			return LearningResourceReviewResult{}, err
-		}
-		if provider == "bilibili" {
-			reference, parseErr := bilibili.ParseExternalID(externalID)
-			if parseErr != nil {
-				return LearningResourceReviewResult{}, parseErr
-			}
-			if _, verifyErr := s.verifyBilibili(ctx, reference); verifyErr != nil {
-				return LearningResourceReviewResult{}, verifyErr
-			}
-		}
-	}
 	var result LearningResourceReviewResult
 	err := s.write(ctx, func(tx *sql.Tx) error {
-		var title, previousStatus, previousNote, provider string
+		var title, previousStatus, previousNote string
 		var previousRevision int64
-		if err := tx.QueryRowContext(ctx, `SELECT title,review_status,review_note,revision,provider
+		if err := tx.QueryRowContext(ctx, `SELECT title,review_status,review_note,revision
  FROM learning_resources WHERE id=? FOR UPDATE`, resourceID).Scan(
-			&title, &previousStatus, &previousNote, &previousRevision, &provider,
+			&title, &previousStatus, &previousNote, &previousRevision,
 		); err != nil {
 			return err
 		}
@@ -1168,12 +1152,6 @@ func (s *Service) UpdateLearningResource(ctx context.Context, actorID, resourceI
 		updateSQL := `UPDATE learning_resources
  SET review_status=?,review_note=?,reviewed_by=?,reviewed_at_ms=?,updated_at_ms=?,revision=revision+1
  WHERE id=? AND revision=?`
-		if in.ReviewStatus == "approved" && provider == "bilibili" {
-			updateSQL = `UPDATE learning_resources
- SET review_status=?,review_note=?,reviewed_by=?,reviewed_at_ms=?,updated_at_ms=?,revision=revision+1,
- video_status='available',video_access='direct'
- WHERE id=? AND revision=?`
-		}
 		updated, err := tx.ExecContext(ctx, updateSQL,
 			in.ReviewStatus, in.ReviewNote, reviewedBy, reviewedAt, now, resourceID, in.Revision)
 		if err != nil {

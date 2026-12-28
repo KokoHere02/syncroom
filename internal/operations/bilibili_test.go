@@ -221,7 +221,7 @@ func TestMySQLBilibiliImportAndApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { _ = db.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	actorID := uuid()
@@ -250,16 +250,22 @@ func TestMySQLBilibiliImportAndApproval(t *testing.T) {
 		t.Fatalf("duplicate import = %+v, %v", second, err)
 	}
 	var resourceID, title, episodeTitle, pageURL, videoStatus, sampleURL, reviewStatus string
+	var reviewedBy, reviewNote string
+	var reviewedAtMS sql.NullInt64
 	var revision int64
-	if err = db.QueryRowContext(ctx, `SELECT id,title,episode_title,url,video_status,video_sample_url,review_status,revision
+	if err = db.QueryRowContext(ctx, `SELECT id,title,episode_title,url,video_status,video_sample_url,review_status,review_note,reviewed_by,reviewed_at_ms,revision
  FROM learning_resources WHERE provider='bilibili' AND external_id=?`, externalID).Scan(
-		&resourceID, &title, &episodeTitle, &pageURL, &videoStatus, &sampleURL, &reviewStatus, &revision,
+		&resourceID, &title, &episodeTitle, &pageURL, &videoStatus, &sampleURL, &reviewStatus, &reviewNote,
+		&reviewedBy, &reviewedAtMS, &revision,
 	); err != nil {
 		t.Fatal(err)
 	}
 	if title != "线性代数第二讲" || pageURL != "https://www.bilibili.com/video/BV1xx411c7mD?p=2" ||
-		videoStatus != "unknown" || sampleURL != "" || reviewStatus != "pending" {
+		videoStatus != "unknown" || sampleURL != "" || reviewStatus != "approved" {
 		t.Fatalf("imported row: title=%q url=%q video=%q sample=%q review=%q", title, pageURL, videoStatus, sampleURL, reviewStatus)
+	}
+	if reviewedBy != actorID || !reviewedAtMS.Valid || reviewedAtMS.Int64 <= 0 || reviewNote != "手动导入，视为人工审核通过" {
+		t.Fatalf("imported review evidence: by=%q at=%v note=%q", reviewedBy, reviewedAtMS, reviewNote)
 	}
 	if episodeTitle != "第二讲 矩阵与线性变换" {
 		t.Fatalf("imported episode title = %q", episodeTitle)
@@ -268,6 +274,10 @@ func TestMySQLBilibiliImportAndApproval(t *testing.T) {
 	if err != nil || adminPage.Total != 1 || len(adminPage.Items) != 1 || len(adminPage.Items[0].Tags) != 2 {
 		t.Fatalf("tagged admin page = %+v, %v", adminPage, err)
 	}
+	publicPage, err := service.PublicLearningResources(ctx, url.Values{"tag": {"线性代数"}})
+	if err != nil || publicPage.Total != 1 {
+		t.Fatalf("imported resource not exposed publicly: %+v, %v", publicPage, err)
+	}
 	tagUpdate, err := service.UpdateLearningResourceTags(ctx, actorID, resourceID, LearningResourceTagsUpdate{
 		Tags: []string{"计算机", "Python"}, Revision: revision,
 	})
@@ -275,18 +285,31 @@ func TestMySQLBilibiliImportAndApproval(t *testing.T) {
 		t.Fatalf("tag update = %+v, %v", tagUpdate, err)
 	}
 	revision = tagUpdate.Revision
-	publicPage, err := service.PublicLearningResources(ctx, url.Values{"q": {externalID}})
-	if err != nil || publicPage.Total != 0 {
-		t.Fatalf("imported pending resource exposed: %+v, %v", publicPage, err)
-	}
-	verified, err := service.VerifyBilibiliPlayback(ctx, resourceID)
+	verified, err := service.VerifyBilibiliPlayback(ctx, actorID, resourceID)
 	if err != nil || !verified.Playable || verified.DurationMS != 1800000 || verifier.calls != 1 {
 		t.Fatalf("verification = %+v, calls=%d, err=%v", verified, verifier.calls, err)
 	}
-	approved, err := service.UpdateLearningResource(ctx, actorID, resourceID, LearningResourceUpdate{
-		ReviewStatus: "approved", ReviewNote: "播放验证通过", Revision: revision,
+	if err = db.QueryRowContext(ctx, `SELECT video_status,revision FROM learning_resources WHERE id=?`,
+		resourceID).Scan(&videoStatus, &revision); err != nil {
+		t.Fatal(err)
+	}
+	if videoStatus != "available" || revision != tagUpdate.Revision+1 {
+		t.Fatalf("manual verification evidence: video=%q revision=%d", videoStatus, revision)
+	}
+	rejected, err := service.UpdateLearningResource(ctx, actorID, resourceID, LearningResourceUpdate{
+		ReviewStatus: "rejected", ReviewNote: "暂不下发", Revision: revision,
 	})
-	if err != nil || approved.ReviewStatus != "approved" || verifier.calls != 2 {
+	if err != nil || rejected.ReviewStatus != "rejected" || verifier.calls != 1 {
+		t.Fatalf("rejection = %+v, calls=%d, err=%v", rejected, verifier.calls, err)
+	}
+	publicPage, err = service.PublicLearningResources(ctx, url.Values{"tag": {"Python"}})
+	if err != nil || publicPage.Total != 0 {
+		t.Fatalf("rejected resource exposed: %+v, %v", publicPage, err)
+	}
+	approved, err := service.UpdateLearningResource(ctx, actorID, resourceID, LearningResourceUpdate{
+		ReviewStatus: "approved", ReviewNote: "人工复核通过", Revision: rejected.Revision,
+	})
+	if err != nil || approved.ReviewStatus != "approved" || verifier.calls != 1 {
 		t.Fatalf("approval = %+v, calls=%d, err=%v", approved, verifier.calls, err)
 	}
 	var videoAccess string
@@ -297,8 +320,32 @@ func TestMySQLBilibiliImportAndApproval(t *testing.T) {
 	if videoStatus != "available" || videoAccess != "direct" || sampleURL != "" {
 		t.Fatalf("approved video evidence = %q access=%q sample=%q", videoStatus, videoAccess, sampleURL)
 	}
+	if _, err = service.UpdateLearningResource(ctx, actorID, resourceID, LearningResourceUpdate{
+		ReviewStatus: "rejected", ReviewNote: "再次退回", Revision: approved.Revision,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reimported, err := service.ImportBilibili(ctx, actorID, input)
+	if err != nil || reimported.Created != 0 || reimported.Existing != 1 || verifier.calls != 1 {
+		t.Fatalf("reimport = %+v, calls=%d, err=%v", reimported, verifier.calls, err)
+	}
+	if err = db.QueryRowContext(ctx, `SELECT review_status,reviewed_by,revision FROM learning_resources WHERE id=?`,
+		resourceID).Scan(&reviewStatus, &reviewedBy, &revision); err != nil {
+		t.Fatal(err)
+	}
+	if reviewStatus != "approved" || reviewedBy != actorID || revision != approved.Revision+2 {
+		t.Fatalf("reimported review = %q by=%q revision=%d", reviewStatus, reviewedBy, revision)
+	}
 	publicPage, err = service.PublicLearningResources(ctx, url.Values{"tag": {"Python"}})
 	if err != nil || publicPage.Total < 1 {
 		t.Fatalf("approved resource not found by tag: %+v, %v", publicPage, err)
+	}
+	var verifyAuditCount int
+	if err = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM operation_audit
+ WHERE actor=? AND action='learning_resource.verify_playback'`, actorID).Scan(&verifyAuditCount); err != nil {
+		t.Fatal(err)
+	}
+	if verifyAuditCount != 1 {
+		t.Fatalf("manual verification audit count = %d, want 1", verifyAuditCount)
 	}
 }
