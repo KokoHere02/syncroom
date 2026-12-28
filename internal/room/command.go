@@ -289,10 +289,18 @@ func (s *Service) EnsureLearningRoom(ctx context.Context, actor, playbackResourc
 	}
 	learningRoomMu.Lock()
 	defer learningRoomMu.Unlock()
+	var collectionID string
+	if err := s.db.QueryRowContext(ctx, `SELECT collection_id FROM playback_resource_origins
+ WHERE resource_id=? AND provider='learning'`, playbackResourceID).Scan(&collectionID); err != nil &&
+		!errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
 	var existing string
-	err := s.db.QueryRowContext(ctx, `SELECT id FROM rooms
- WHERE owner_id=? AND playback_resource_id=? AND status='active'
- ORDER BY created_at_ms,id LIMIT 1`, actor, playbackResourceID).Scan(&existing)
+	err := s.db.QueryRowContext(ctx, `SELECT r.id FROM rooms r
+ LEFT JOIN playback_resource_origins o ON o.resource_id=r.playback_resource_id
+ WHERE r.owner_id=? AND r.status='active'
+   AND (r.playback_resource_id=? OR (?<>'' AND o.provider='learning' AND o.collection_id=?))
+ ORDER BY r.created_at_ms,r.id LIMIT 1`, actor, playbackResourceID, collectionID, collectionID).Scan(&existing)
 	if err == nil {
 		return existing, nil
 	}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -17,6 +18,12 @@ import (
 
 type LearningPlaybackInput struct {
 	LearningResourceID string
+	CollectionID       string
+	CollectionTitle    string
+	ItemKey            string
+	ItemTitle          string
+	LineKey            string
+	LineTitle          string
 	Provider           string
 	Title              string
 	Description        string
@@ -82,6 +89,7 @@ func (s *Service) PrepareLearningPlayback(ctx context.Context, actor string, in 
 	locatorType := "url"
 	locator := ""
 	delivery := "mp4"
+	bilibiliBVID := ""
 	if strings.EqualFold(strings.TrimSpace(in.Provider), "bilibili") || strings.TrimSpace(in.BVID) != "" {
 		reference, parseErr := bilibili.ParseLocator(bilibili.Locator(bilibili.Reference{
 			BVID: strings.TrimSpace(in.BVID), Page: in.Page,
@@ -99,6 +107,7 @@ func (s *Service) PrepareLearningPlayback(ctx context.Context, actor string, in 
 			return ResourceDetail{}, validateErr
 		}
 		provider = "bilibili"
+		bilibiliBVID = reference.BVID
 		locatorType = "external_id"
 		locator = bilibili.Locator(reference)
 		delivery = resolved.Delivery
@@ -121,6 +130,44 @@ func (s *Service) PrepareLearningPlayback(ctx context.Context, actor string, in 
 	title := truncateRunes(strings.TrimSpace(in.Title), 200)
 	if title == "" {
 		return ResourceDetail{}, sourceFault("PLAYBACK_RESOURCE_INVALID", "学习课程标题为空", 400)
+	}
+	if in.CollectionID == "" {
+		if provider == "bilibili" {
+			in.CollectionID = bilibiliBVID
+		} else {
+			in.CollectionID = in.LearningResourceID
+		}
+	}
+	if in.ItemKey == "" {
+		if provider == "bilibili" {
+			in.ItemKey = bilibili.PageItemKey(in.Page)
+		} else {
+			in.ItemKey = learningDefaultItemKey
+		}
+	}
+	if in.LineKey == "" {
+		in.LineKey = learningDefaultLineKey
+	}
+	if in.LineTitle == "" {
+		if in.LineKey == learningDefaultLineKey {
+			in.LineTitle = "默认线路"
+		} else {
+			in.LineTitle = in.LineKey
+		}
+	}
+	if in.CollectionTitle == "" {
+		if provider == "bilibili" {
+			in.CollectionTitle = bilibili.StripPageSuffix(title)
+		} else {
+			in.CollectionTitle = title
+		}
+	}
+	if in.ItemTitle == "" {
+		if provider == "bilibili" {
+			in.ItemTitle = "P" + strconv.Itoa(in.Page)
+		} else {
+			in.ItemTitle = title
+		}
 	}
 	attribution := strings.TrimSpace(in.Organization)
 	if attribution == "" {
@@ -244,7 +291,7 @@ func (s *Service) PrepareLearningPlayback(ctx context.Context, actor string, in 
 	if detail.DurationMS <= 0 {
 		return ResourceDetail{}, sourceFault("PLAYBACK_DURATION_MISSING", "未能读取课程视频时长，请稍后重试", 422)
 	}
-	if err := s.recordLearningOrigin(ctx, detail.ID, in.LearningResourceID, title); err != nil {
+	if err := s.recordLearningOrigin(ctx, detail.ID, in); err != nil {
 		return ResourceDetail{}, err
 	}
 	return detail, nil

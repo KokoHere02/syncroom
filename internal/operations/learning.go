@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -141,27 +142,37 @@ type LearningResourceReviewResult struct {
 }
 
 type LearningCatalogResource struct {
-	ID               string   `json:"id"`
-	Provider         string   `json:"provider"`
-	Subject          string   `json:"subject"`
-	Tags             []string `json:"tags"`
-	Title            string   `json:"title"`
-	Description      string   `json:"description"`
-	URL              string   `json:"url"`
-	ImageURL         string   `json:"image_url"`
-	ResourceType     string   `json:"resource_type"`
-	Organization     string   `json:"organization"`
-	Language         string   `json:"language"`
-	FreeStatus       string   `json:"free_status"`
-	LicenseCode      string   `json:"license_code"`
-	LicenseURL       string   `json:"license_url"`
-	VideoStatus      string   `json:"video_status"`
-	VideoSampleCount int      `json:"video_sample_count"`
-	VideoSampleURL   string   `json:"video_sample_url"`
-	VideoEmbedURL    string   `json:"video_embed_url"`
-	VideoAccess      string   `json:"video_access"`
-	Topics           []string `json:"topics"`
-	FetchedAtMS      int64    `json:"fetched_at_ms"`
+	ID               string                   `json:"id"`
+	CollectionID     string                   `json:"collection_id"`
+	Provider         string                   `json:"provider"`
+	Subject          string                   `json:"subject"`
+	Tags             []string                 `json:"tags"`
+	Title            string                   `json:"title"`
+	Description      string                   `json:"description"`
+	URL              string                   `json:"url"`
+	ImageURL         string                   `json:"image_url"`
+	ResourceType     string                   `json:"resource_type"`
+	Organization     string                   `json:"organization"`
+	Language         string                   `json:"language"`
+	FreeStatus       string                   `json:"free_status"`
+	LicenseCode      string                   `json:"license_code"`
+	LicenseURL       string                   `json:"license_url"`
+	VideoStatus      string                   `json:"video_status"`
+	VideoSampleCount int                      `json:"video_sample_count"`
+	VideoSampleURL   string                   `json:"video_sample_url"`
+	VideoEmbedURL    string                   `json:"video_embed_url"`
+	VideoAccess      string                   `json:"video_access"`
+	Topics           []string                 `json:"topics"`
+	FetchedAtMS      int64                    `json:"fetched_at_ms"`
+	EpisodeCount     int                      `json:"episode_count"`
+	Episodes         []LearningCatalogEpisode `json:"episodes"`
+}
+
+type LearningCatalogEpisode struct {
+	ID      string `json:"id"`
+	ItemKey string `json:"item_key"`
+	Page    int    `json:"page"`
+	Title   string `json:"title"`
 }
 
 type LearningCatalogPage struct {
@@ -182,6 +193,7 @@ type LearningRoomSource struct {
 	ResourceID    string
 	Provider      string
 	Title         string
+	EpisodeTitle  string
 	Description   string
 	ImageURL      string
 	SourcePageURL string
@@ -770,6 +782,12 @@ func (s *Service) LearningResources(ctx context.Context, values url.Values) (Lea
 	return page, nil
 }
 
+// learningCollectionKeySQL groups approved Bilibili parts by BVID and keeps
+// every other provider as its own single-item collection.
+const learningCollectionKeySQL = `CASE WHEN provider='bilibili'
+ THEN SUBSTRING_INDEX(SUBSTRING_INDEX(external_id, ':', 2), ':', -1)
+ ELSE id END`
+
 func (s *Service) PublicLearningResources(ctx context.Context, values url.Values) (LearningCatalogPage, error) {
 	query, err := parseLearningResourceQuery(values)
 	if err != nil {
@@ -795,63 +813,193 @@ func (s *Service) PublicLearningResources(ctx context.Context, values url.Values
 	}
 	where := strings.Join(clauses, " AND ")
 	var total int64
-	if err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM learning_resources WHERE "+where, args...).Scan(&total); err != nil {
+	if err = s.db.QueryRowContext(ctx, "SELECT COUNT(DISTINCT "+learningCollectionKeySQL+") FROM learning_resources WHERE "+where, args...).Scan(&total); err != nil {
 		return LearningCatalogPage{}, err
 	}
 	pageArgs := append(append([]any{}, args...), query.PageSize, (query.Page-1)*query.PageSize)
-	rows, err := s.db.QueryContext(ctx, `SELECT id,provider,subject,title,description,url,image_url,
- resource_type,organization,language,free_status,license_code,license_url,video_status,video_sample_count,
- video_sample_url,video_embed_url,video_access,topics_json,fetched_at_ms
+	keyRows, err := s.db.QueryContext(ctx, `SELECT `+learningCollectionKeySQL+` AS collection_key,MIN(title) AS sort_title
  FROM learning_resources WHERE `+where+`
- ORDER BY title,id LIMIT ? OFFSET ?`, pageArgs...)
+ GROUP BY `+learningCollectionKeySQL+`
+ ORDER BY sort_title,collection_key LIMIT ? OFFSET ?`, pageArgs...)
 	if err != nil {
 		return LearningCatalogPage{}, err
 	}
-	defer rows.Close()
+	keys := make([]string, 0, query.PageSize)
+	for keyRows.Next() {
+		var key, sortTitle string
+		if err = keyRows.Scan(&key, &sortTitle); err != nil {
+			_ = keyRows.Close()
+			return LearningCatalogPage{}, err
+		}
+		keys = append(keys, key)
+	}
+	if err = keyRows.Err(); err != nil {
+		_ = keyRows.Close()
+		return LearningCatalogPage{}, err
+	}
+	_ = keyRows.Close()
 	page := LearningCatalogPage{
 		Items:    []LearningCatalogResource{},
 		Total:    total,
 		Page:     query.Page,
 		PageSize: query.PageSize,
 	}
-	for rows.Next() {
-		var item LearningCatalogResource
-		var topics []byte
-		if err = rows.Scan(
-			&item.ID, &item.Provider, &item.Subject, &item.Title, &item.Description,
-			&item.URL, &item.ImageURL, &item.ResourceType, &item.Organization, &item.Language,
-			&item.FreeStatus, &item.LicenseCode, &item.LicenseURL, &item.VideoStatus,
-			&item.VideoSampleCount, &item.VideoSampleURL, &item.VideoEmbedURL, &item.VideoAccess,
-			&topics, &item.FetchedAtMS,
-		); err != nil {
-			return LearningCatalogPage{}, err
-		}
-		item.Topics = parseLearningJSONList(topics)
-		item.Tags = []string{}
-		page.Items = append(page.Items, item)
-	}
-	if err = rows.Err(); err != nil {
-		return LearningCatalogPage{}, err
-	}
-	_ = rows.Close()
-	ids := make([]string, 0, len(page.Items))
-	for _, item := range page.Items {
-		ids = append(ids, item.ID)
-	}
-	tagsByID, err := loadLearningResourceTags(ctx, s.db, ids)
+	page.Items, err = s.loadPublicLearningCollections(ctx, keys)
 	if err != nil {
 		return LearningCatalogPage{}, err
-	}
-	for index := range page.Items {
-		if tags := tagsByID[page.Items[index].ID]; tags != nil {
-			page.Items[index].Tags = tags
-		}
 	}
 	page.AvailableTags, err = s.learningAvailableTags(ctx, true)
 	if err != nil {
 		return LearningCatalogPage{}, err
 	}
 	return page, nil
+}
+
+func (s *Service) PublicLearningCollection(ctx context.Context, collectionID string) (LearningCatalogResource, error) {
+	collectionID = strings.TrimSpace(collectionID)
+	if !bilibili.IsBVID(collectionID) && !identifier.MatchString(collectionID) {
+		return LearningCatalogResource{}, ErrInput
+	}
+	items, err := s.loadPublicLearningCollections(ctx, []string{collectionID})
+	if err != nil {
+		return LearningCatalogResource{}, err
+	}
+	if len(items) == 0 {
+		return LearningCatalogResource{}, sql.ErrNoRows
+	}
+	return items[0], nil
+}
+
+type publicLearningRow struct {
+	collectionKey  string
+	id             string
+	provider       string
+	externalID     string
+	subject        string
+	title          string
+	episodeTitle   string
+	description    string
+	url            string
+	imageURL       string
+	resourceType   string
+	organization   string
+	language       string
+	freeStatus     string
+	licenseCode    string
+	licenseURL     string
+	videoStatus    string
+	videoSampleCnt int
+	videoSampleURL string
+	videoEmbedURL  string
+	videoAccess    string
+	topics         []string
+	fetchedAtMS    int64
+	page           int
+}
+
+func (s *Service) loadPublicLearningCollections(ctx context.Context, keys []string) ([]LearningCatalogResource, error) {
+	if len(keys) == 0 {
+		return []LearningCatalogResource{}, nil
+	}
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(keys)), ",")
+	args := make([]any, len(keys))
+	for index, key := range keys {
+		args[index] = key
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+learningCollectionKeySQL+` AS collection_key,
+ id,provider,external_id,subject,title,episode_title,description,url,image_url,resource_type,organization,language,
+ free_status,license_code,license_url,video_status,video_sample_count,video_sample_url,video_embed_url,
+ video_access,topics_json,fetched_at_ms
+ FROM learning_resources WHERE review_status='approved' AND `+learningCollectionKeySQL+` IN (`+placeholders+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	grouped := make(map[string][]publicLearningRow, len(keys))
+	resourceIDs := make([]string, 0, len(keys))
+	for rows.Next() {
+		var row publicLearningRow
+		var topics []byte
+		if err = rows.Scan(&row.collectionKey, &row.id, &row.provider, &row.externalID, &row.subject, &row.title,
+			&row.episodeTitle,
+			&row.description, &row.url, &row.imageURL, &row.resourceType, &row.organization, &row.language,
+			&row.freeStatus, &row.licenseCode, &row.licenseURL, &row.videoStatus, &row.videoSampleCnt,
+			&row.videoSampleURL, &row.videoEmbedURL, &row.videoAccess, &topics, &row.fetchedAtMS); err != nil {
+			return nil, err
+		}
+		if row.provider == "bilibili" {
+			reference, parseErr := bilibili.ParseExternalID(row.externalID)
+			if parseErr != nil {
+				continue
+			}
+			row.page = reference.Page
+		}
+		row.topics = parseLearningJSONList(topics)
+		grouped[row.collectionKey] = append(grouped[row.collectionKey], row)
+		resourceIDs = append(resourceIDs, row.id)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	tagsByID, err := loadLearningResourceTags(ctx, s.db, resourceIDs)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]LearningCatalogResource, 0, len(keys))
+	for _, key := range keys {
+		group := grouped[key]
+		if len(group) == 0 {
+			continue
+		}
+		sort.SliceStable(group, func(i, j int) bool {
+			if group[i].page != group[j].page {
+				return group[i].page < group[j].page
+			}
+			return group[i].id < group[j].id
+		})
+		head := group[0]
+		episodes := make([]LearningCatalogEpisode, 0, len(group))
+		seenTags := map[string]struct{}{}
+		tags := make([]string, 0)
+		for _, row := range group {
+			itemKey := "video:0"
+			if row.provider == "bilibili" {
+				itemKey = bilibili.PageItemKey(row.page)
+			}
+			episodeTitle := row.title
+			if row.provider == "bilibili" {
+				episodeTitle = "P" + strconv.Itoa(row.page)
+				if strings.TrimSpace(row.episodeTitle) != "" {
+					episodeTitle = row.episodeTitle
+				}
+			}
+			episodes = append(episodes, LearningCatalogEpisode{
+				ID: row.id, ItemKey: itemKey, Page: row.page, Title: episodeTitle,
+			})
+			for _, tag := range tagsByID[row.id] {
+				if _, exists := seenTags[tag]; exists {
+					continue
+				}
+				seenTags[tag] = struct{}{}
+				tags = append(tags, tag)
+			}
+		}
+		title := head.title
+		if head.provider == "bilibili" {
+			title = bilibili.StripPageSuffix(head.title)
+		}
+		items = append(items, LearningCatalogResource{
+			ID: head.id, CollectionID: key, Provider: head.provider, Subject: head.subject,
+			Tags: tags, Title: title, Description: head.description, URL: head.url, ImageURL: head.imageURL,
+			ResourceType: head.resourceType, Organization: head.organization, Language: head.language,
+			FreeStatus: head.freeStatus, LicenseCode: head.licenseCode, LicenseURL: head.licenseURL,
+			VideoStatus: head.videoStatus, VideoSampleCount: head.videoSampleCnt,
+			VideoSampleURL: head.videoSampleURL, VideoEmbedURL: head.videoEmbedURL,
+			VideoAccess: head.videoAccess, Topics: head.topics, FetchedAtMS: head.fetchedAtMS,
+			EpisodeCount: len(episodes), Episodes: episodes,
+		})
+	}
+	return items, nil
 }
 
 func (s *Service) PublicLearningPlayback(ctx context.Context, resourceID string) (LearningPlayback, error) {
@@ -910,9 +1058,9 @@ func (s *Service) LearningRoomSource(ctx context.Context, resourceID string) (Le
 	}
 	var source LearningRoomSource
 	var externalID string
-	if err := s.db.QueryRowContext(ctx, `SELECT provider,external_id,title,description,url,image_url,organization,license_code,license_url
+	if err := s.db.QueryRowContext(ctx, `SELECT provider,external_id,title,episode_title,description,url,image_url,organization,license_code,license_url
  FROM learning_resources WHERE id=? AND review_status='approved'`, resourceID).Scan(
-		&source.Provider, &externalID, &source.Title, &source.Description, &source.SourcePageURL, &source.ImageURL,
+		&source.Provider, &externalID, &source.Title, &source.EpisodeTitle, &source.Description, &source.SourcePageURL, &source.ImageURL,
 		&source.Organization, &source.LicenseCode, &source.LicenseURL,
 	); err != nil {
 		return LearningRoomSource{}, err

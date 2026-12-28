@@ -46,8 +46,14 @@ func TestNormalizeBilibiliImport(t *testing.T) {
 		t.Fatal(reason)
 	}
 	if item.reference.BVID != "BV1xx411c7mD" || item.reference.Page != 3 ||
-		!strings.HasSuffix(item.title, " · P3") || len([]rune(item.title)) != 255 {
+		strings.HasSuffix(item.title, " · P3") || len([]rune(item.title)) != 255 {
 		t.Fatalf("normalized item = %+v", item)
+	}
+	suffixed, reason := normalizeBilibiliImport(BilibiliImportItem{
+		BVID: "BV1xx411c7mD", Page: 3, Title: "线性代数 · P3", DurationMS: 120000,
+	})
+	if reason != "" || suffixed.title != "线性代数" {
+		t.Fatalf("suffixed title = %+v, %v", suffixed, reason)
 	}
 	for _, invalid := range []BilibiliImportItem{
 		{BVID: "bad", Page: 1, Title: "课程"},
@@ -230,7 +236,7 @@ func TestMySQLBilibiliImportAndApproval(t *testing.T) {
 	input := BilibiliImportInput{
 		Tags: []string{"高等数学", "线性代数"},
 		Items: []BilibiliImportItem{{
-			BVID: "BV1xx411c7mD", Page: 2, Title: "线性代数第二讲",
+			BVID: "BV1xx411c7mD", Page: 2, Title: "线性代数第二讲", EpisodeTitle: "第二讲 矩阵与线性变换",
 			Author: "数学老师", DurationMS: 1800000, Description: "矩阵与线性变换",
 			CoverURL: "https://i0.hdslb.com/test.jpg",
 		}},
@@ -243,17 +249,20 @@ func TestMySQLBilibiliImportAndApproval(t *testing.T) {
 	if err != nil || second.Created != 0 || second.Existing != 1 {
 		t.Fatalf("duplicate import = %+v, %v", second, err)
 	}
-	var resourceID, title, pageURL, videoStatus, sampleURL, reviewStatus string
+	var resourceID, title, episodeTitle, pageURL, videoStatus, sampleURL, reviewStatus string
 	var revision int64
-	if err = db.QueryRowContext(ctx, `SELECT id,title,url,video_status,video_sample_url,review_status,revision
+	if err = db.QueryRowContext(ctx, `SELECT id,title,episode_title,url,video_status,video_sample_url,review_status,revision
  FROM learning_resources WHERE provider='bilibili' AND external_id=?`, externalID).Scan(
-		&resourceID, &title, &pageURL, &videoStatus, &sampleURL, &reviewStatus, &revision,
+		&resourceID, &title, &episodeTitle, &pageURL, &videoStatus, &sampleURL, &reviewStatus, &revision,
 	); err != nil {
 		t.Fatal(err)
 	}
-	if title != "线性代数第二讲 · P2" || pageURL != "https://www.bilibili.com/video/BV1xx411c7mD?p=2" ||
+	if title != "线性代数第二讲" || pageURL != "https://www.bilibili.com/video/BV1xx411c7mD?p=2" ||
 		videoStatus != "unknown" || sampleURL != "" || reviewStatus != "pending" {
 		t.Fatalf("imported row: title=%q url=%q video=%q sample=%q review=%q", title, pageURL, videoStatus, sampleURL, reviewStatus)
+	}
+	if episodeTitle != "第二讲 矩阵与线性变换" {
+		t.Fatalf("imported episode title = %q", episodeTitle)
 	}
 	adminPage, err := service.LearningResources(ctx, url.Values{"q": {externalID}, "tag": {"线性代数"}})
 	if err != nil || adminPage.Total != 1 || len(adminPage.Items) != 1 || len(adminPage.Items[0].Tags) != 2 {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"syncroom/internal/bilibili"
 	"syncroom/internal/playback"
 	"syncroom/internal/room"
 )
@@ -38,10 +39,15 @@ func (a accountEndpoints) openLearningRoom(ctx context.Context, actor, resourceI
 	if rules.Capacity > 0 && int(capacity) > rules.Capacity {
 		capacity = int32(rules.Capacity)
 	}
+	playbackTitle := source.Title
+	if source.Provider == "bilibili" {
+		playbackTitle = bilibili.StripPageSuffix(source.Title)
+	}
 	resource, err := a.playback.PrepareLearningPlayback(ctx, actor, playback.LearningPlaybackInput{
 		LearningResourceID: source.ResourceID,
 		Provider:           source.Provider,
-		Title:              source.Title,
+		Title:              playbackTitle,
+		ItemTitle:          source.EpisodeTitle,
 		Description:        source.Description,
 		CoverURL:           source.ImageURL,
 		SourcePageURL:      source.SourcePageURL,
@@ -56,7 +62,7 @@ func (a accountEndpoints) openLearningRoom(ctx context.Context, actor, resourceI
 		return nil, err
 	}
 	roomID, err := a.rooms.EnsureLearningRoom(
-		ctx, actor, resource.ID, learningRoomName(source.Title), capacity,
+		ctx, actor, resource.ID, learningRoomName(playbackTitle), capacity,
 	)
 	if err != nil {
 		return nil, err

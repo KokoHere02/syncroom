@@ -499,6 +499,7 @@ CREATE TABLE IF NOT EXISTS learning_resources (
   subject VARCHAR(32) NOT NULL,
   machine_decision VARCHAR(16) NOT NULL,
   title VARCHAR(255) NOT NULL,
+  episode_title VARCHAR(255) NOT NULL DEFAULT '',
   description TEXT NOT NULL,
   url VARCHAR(1024) NOT NULL,
   image_url VARCHAR(1024) NOT NULL DEFAULT '',

@@ -5,11 +5,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 )
 
 const maximumBVPage = 10000
+
+var episodePageSuffix = regexp.MustCompile(`\s*·\s*P\d+$`)
 
 func ParseReference(raw string) (Reference, error) {
 	raw = strings.TrimSpace(raw)
@@ -67,6 +70,46 @@ func ParseExternalID(raw string) (Reference, error) {
 
 func Locator(reference Reference) string {
 	return normalizeBV(reference.BVID) + "|p=" + strconvItoa(reference.Page)
+}
+
+// PageMarker is the suffix appended to imported titles for a Bilibili part.
+func PageMarker(page int) string {
+	return " · P" + strconv.Itoa(page)
+}
+
+// StripPageSuffix removes a trailing " · P<page>" marker from an episode title
+// so the shared collection title can be shown once.
+func StripPageSuffix(title string) string {
+	title = strings.TrimSpace(title)
+	stripped := strings.TrimSpace(episodePageSuffix.ReplaceAllString(title, ""))
+	if stripped == "" {
+		return title
+	}
+	return stripped
+}
+
+// PageItemKey returns the playback catalog item key of one Bilibili part.
+func PageItemKey(page int) string {
+	return "p:" + strconv.Itoa(page)
+}
+
+// ParsePageItemKey parses a Bilibili part item key such as "p:2".
+func ParsePageItemKey(raw string) (int, bool) {
+	raw = strings.TrimSpace(raw)
+	if !strings.HasPrefix(raw, "p:") {
+		return 0, false
+	}
+	page, err := strconv.Atoi(strings.TrimPrefix(raw, "p:"))
+	if err != nil || page < 1 || page > maximumBVPage {
+		return 0, false
+	}
+	return page, true
+}
+
+// IsBVID reports whether raw is exactly one normalized Bilibili video id.
+func IsBVID(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	return strings.HasPrefix(raw, "BV") && bvidPattern.FindString(raw) == raw
 }
 
 func ParseLocator(raw string) (Reference, error) {

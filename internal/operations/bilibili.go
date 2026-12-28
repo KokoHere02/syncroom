@@ -61,13 +61,14 @@ type BilibiliEpisodes struct {
 }
 
 type BilibiliImportItem struct {
-	BVID        string `json:"bvid"`
-	Page        int    `json:"page"`
-	Title       string `json:"title"`
-	Author      string `json:"author"`
-	DurationMS  int64  `json:"duration_ms"`
-	Description string `json:"description"`
-	CoverURL    string `json:"cover_url"`
+	BVID         string `json:"bvid"`
+	Page         int    `json:"page"`
+	Title        string `json:"title"`
+	EpisodeTitle string `json:"episode_title"`
+	Author       string `json:"author"`
+	DurationMS   int64  `json:"duration_ms"`
+	Description  string `json:"description"`
+	CoverURL     string `json:"cover_url"`
 }
 
 type BilibiliImportInput struct {
@@ -346,11 +347,12 @@ func safeImportCover(raw string) string {
 }
 
 type normalizedBilibiliImport struct {
-	reference   bilibili.Reference
-	title       string
-	description string
-	author      string
-	cover       string
+	reference    bilibili.Reference
+	title        string
+	episodeTitle string
+	description  string
+	author       string
+	cover        string
 }
 
 func normalizeBilibiliImport(item BilibiliImportItem) (normalizedBilibiliImport, string) {
@@ -362,29 +364,25 @@ func normalizeBilibiliImport(item BilibiliImportItem) (normalizedBilibiliImport,
 	if reference.Page < 1 || reference.Page > 10000 {
 		return normalizedBilibiliImport{}, "分 P 必须是 1 到 10000 的整数"
 	}
-	title := strings.TrimSpace(item.Title)
+	title := limitRunes(bilibili.StripPageSuffix(item.Title), 255)
 	if title == "" {
 		return normalizedBilibiliImport{}, "缺少视频标题"
-	}
-	suffix := " · P" + strconvItoa(reference.Page)
-	title = limitRunes(title, 255-utf8.RuneCountInString(suffix)) + suffix
-	if title == "" || utf8.RuneCountInString(title) > 255 {
-		return normalizedBilibiliImport{}, "标题过长"
 	}
 	if item.DurationMS < 0 || item.DurationMS > 7*24*3600*1000 {
 		return normalizedBilibiliImport{}, "视频时长无效"
 	}
 	return normalizedBilibiliImport{
 		reference: reference, title: title,
-		description: limitRunes(strings.TrimSpace(item.Description), 1200),
-		author:      limitRunes(strings.TrimSpace(item.Author), 255),
-		cover:       safeImportCover(item.CoverURL),
+		episodeTitle: limitRunes(strings.TrimSpace(item.EpisodeTitle), 255),
+		description:  limitRunes(strings.TrimSpace(item.Description), 1200),
+		author:       limitRunes(strings.TrimSpace(item.Author), 255),
+		cover:        safeImportCover(item.CoverURL),
 	}, ""
 }
 
 func bilibiliBundleHash(item normalizedBilibiliImport) string {
 	sum := sha256.Sum256([]byte(strings.Join([]string{
-		"bilibili", bilibili.ExternalID(item.reference), item.title, item.description,
+		"bilibili", bilibili.ExternalID(item.reference), item.title, item.episodeTitle, item.description,
 		item.author, item.cover, "manual-import-v1",
 	}, "\x00")))
 	return hex.EncodeToString(sum[:])
@@ -418,11 +416,11 @@ func (s *Service) ImportBilibili(ctx context.Context, actorID string, in Bilibil
 	requestID := uuid()
 	err := s.write(ctx, func(tx *sql.Tx) error {
 		statement, err := tx.PrepareContext(ctx, `INSERT INTO learning_resources(
- id,provider,external_id,subject,machine_decision,title,description,url,image_url,resource_type,
+ id,provider,external_id,subject,machine_decision,title,episode_title,description,url,image_url,resource_type,
  organization,language,free_status,license_code,license_url,video_status,video_sample_count,
  video_sample_url,video_embed_url,video_access,topics_json,evidence_json,issues_json,review_notes_json,
  bundle_hash,fetched_at_ms,review_status,review_note,created_at_ms,updated_at_ms,revision
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending','',?,?,1)
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending','',?,?,1)
  ON DUPLICATE KEY UPDATE id=id`)
 		if err != nil {
 			return err
@@ -434,7 +432,7 @@ func (s *Service) ImportBilibili(ctx context.Context, actorID string, in Bilibil
 			pageURL := "https://www.bilibili.com/video/" + item.reference.BVID + "?p=" + strconvItoa(item.reference.Page)
 			rows, err := statement.ExecContext(ctx,
 				uuid(), "bilibili", externalID, "", string(learningaudit.DecisionShortlist),
-				item.title, item.description, pageURL, item.cover, "video", item.author, "zh",
+				item.title, item.episodeTitle, item.description, pageURL, item.cover, "video", item.author, "zh",
 				"unknown", "", "", "unknown", 0, "", "", "direct",
 				learningJSONList([]string{"哔哩哔哩"}), learningJSONList([]string{"manual_import"}),
 				learningJSONList([]string{"video_unverified"}), learningJSONList([]string{}),

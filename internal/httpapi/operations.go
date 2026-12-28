@@ -206,6 +206,9 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 	route("GET", "/learning-resources", "public", func(r *http.Request, u auth.Identity) (any, error) {
 		return a.ops.PublicLearningResources(r.Context(), r.URL.Query())
 	})
+	route("GET", "/learning-resources/collections/{id}", "public", func(r *http.Request, u auth.Identity) (any, error) {
+		return a.ops.PublicLearningCollection(r.Context(), chi.URLParam(r, "id"))
+	})
 	route("GET", "/learning-resources/{id}/playback", "public", func(r *http.Request, u auth.Identity) (any, error) {
 		return a.ops.PublicLearningPlayback(r.Context(), chi.URLParam(r, "id"))
 	})

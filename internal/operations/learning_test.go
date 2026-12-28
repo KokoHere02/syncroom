@@ -6,10 +6,12 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"syncroom/internal/bilibili"
 	"syncroom/internal/learningaudit"
 )
 
@@ -311,5 +313,112 @@ func TestMySQLLearningResourceWorkflow(t *testing.T) {
 	}
 	if auditCount < 3 {
 		t.Fatalf("learning audit count = %d, want at least 3", auditCount)
+	}
+}
+
+func TestMySQLPublicLearningCollectionsGroupBilibiliEpisodes(t *testing.T) {
+	dsn := os.Getenv("SYNCROOM_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("requires disposable MySQL schema")
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	suffix := strings.ReplaceAll(uuid(), "-", "")[:10]
+	firstBVID := "BV" + strings.ToUpper(strings.ReplaceAll(uuid(), "-", "")[:10])
+	secondBVID := "BV" + strings.ToUpper(strings.ReplaceAll(uuid(), "-", "")[:10])
+	externalIDs := []string{}
+	now := time.Now().UnixMilli()
+	insert := func(bvid string, page int, title, episodeTitle, status string) {
+		externalID := bilibili.ExternalID(bilibili.Reference{BVID: bvid, Page: page})
+		externalIDs = append(externalIDs, externalID)
+		if _, err = db.ExecContext(ctx, `INSERT INTO learning_resources(
+ id,provider,external_id,subject,machine_decision,title,episode_title,description,url,image_url,resource_type,
+ organization,language,free_status,license_code,license_url,video_status,video_sample_count,
+ video_sample_url,video_embed_url,video_access,topics_json,evidence_json,issues_json,review_notes_json,
+ bundle_hash,fetched_at_ms,review_status,review_note,created_at_ms,updated_at_ms,revision
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)`,
+			uuid(), "bilibili", externalID, "", "shortlist", title, episodeTitle, "合集分组测试简介",
+			"https://www.bilibili.com/video/"+bvid+"?p="+strconv.Itoa(page), "", "video",
+			"测试机构", "zh", "unknown", "", "", "available", 0, "", "", "direct",
+			"[]", "[]", "[]", "[]", strings.Repeat("a", 64), now, status, "", now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		for _, externalID := range externalIDs {
+			_, _ = db.Exec("DELETE FROM learning_resources WHERE provider='bilibili' AND external_id=?", externalID)
+		}
+	})
+	courseTitle := "合集分组测试 " + suffix
+	insert(firstBVID, 2, courseTitle+" · P2", "第一讲 函数与极限", "approved")
+	insert(firstBVID, 32, courseTitle+" · P32", "第三十二讲 级数", "approved")
+	insert(firstBVID, 10, courseTitle+" · P10", "", "approved")
+	insert(firstBVID, 1, courseTitle+" · P1", "第一讲 预备知识", "pending")
+	insert(secondBVID, 1, "另一门分组测试 "+suffix+" · P1", "", "approved")
+
+	service := New(db, 1024, 3)
+	page, err := service.PublicLearningResources(ctx, url.Values{"q": {courseTitle}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 1 || len(page.Items) != 1 {
+		t.Fatalf("grouped page total=%d items=%d", page.Total, len(page.Items))
+	}
+	course := page.Items[0]
+	if course.CollectionID != firstBVID || course.Title != courseTitle ||
+		course.EpisodeCount != 3 || len(course.Episodes) != 3 {
+		t.Fatalf("grouped course = %+v", course)
+	}
+	wantEpisodes := []struct {
+		page  int
+		title string
+	}{
+		{page: 2, title: "第一讲 函数与极限"},
+		{page: 10, title: "P10"},
+		{page: 32, title: "第三十二讲 级数"},
+	}
+	for index, want := range wantEpisodes {
+		episode := course.Episodes[index]
+		if episode.Page != want.page || episode.ItemKey != "p:"+strconv.Itoa(want.page) || episode.Title != want.title {
+			t.Fatalf("episode %d = %+v, want page %d title %q", index, episode, want.page, want.title)
+		}
+	}
+	allCourses, err := service.PublicLearningResources(ctx, url.Values{"q": {suffix}})
+	if err != nil || allCourses.Total != 2 {
+		t.Fatalf("all grouped courses total=%d err=%v", allCourses.Total, err)
+	}
+	singleID := uuid()
+	singleExternal := "oersi:" + suffix + ":single"
+	if _, err = db.ExecContext(ctx, `INSERT INTO learning_resources(
+ id,provider,external_id,subject,machine_decision,title,description,url,image_url,resource_type,
+ organization,language,free_status,license_code,license_url,video_status,video_sample_count,
+ video_sample_url,video_embed_url,video_access,topics_json,evidence_json,issues_json,review_notes_json,
+ bundle_hash,fetched_at_ms,review_status,review_note,created_at_ms,updated_at_ms,revision
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)`,
+		singleID, "oersi", singleExternal, "", "shortlist", "单集详情测试 "+suffix, "单集详情简介",
+		"https://example.edu/course/"+suffix, "", "course", "测试机构", "en", "yes", "", "",
+		"unknown", 0, "", "", "link", "[]", "[]", "[]", "[]", strings.Repeat("b", 64), now, "approved", "", now, now); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = db.Exec("DELETE FROM learning_resources WHERE id=?", singleID) })
+	singleCourse, err := service.PublicLearningCollection(ctx, singleID)
+	if err != nil || singleCourse.CollectionID != singleID || singleCourse.EpisodeCount != 1 ||
+		len(singleCourse.Episodes) != 1 || singleCourse.Episodes[0].ID != singleID {
+		t.Fatalf("single collection = %+v, %v", singleCourse, err)
+	}
+	single, err := service.PublicLearningCollection(ctx, firstBVID)
+	if err != nil || single.CollectionID != firstBVID || len(single.Episodes) != 3 {
+		t.Fatalf("public collection = %+v, %v", single, err)
+	}
+	if _, err = service.PublicLearningCollection(ctx, "BV-invalid"); !errors.Is(err, ErrInput) {
+		t.Fatalf("invalid collection id error = %v", err)
+	}
+	if _, err = service.PublicLearningCollection(ctx, "BV0000000000"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("missing collection error = %v", err)
 	}
 }
