@@ -71,6 +71,39 @@ func replaceLearningResourceTagsTx(ctx context.Context, tx *sql.Tx, resourceID s
 	return nil
 }
 
+func replaceLearningCollectionTagsTx(ctx context.Context, tx *sql.Tx, resourceIDs []string, tags []string) error {
+	if len(resourceIDs) == 0 {
+		return nil
+	}
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(resourceIDs)), ",")
+	args := make([]any, len(resourceIDs))
+	for index, id := range resourceIDs {
+		args[index] = id
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM learning_resource_terms WHERE resource_id IN (`+placeholders+`)`, args...); err != nil {
+		return err
+	}
+	termIDs := make([]int64, 0, len(tags))
+	for _, name := range tags {
+		termID, err := ensureLearningTagTx(ctx, tx, name)
+		if err != nil {
+			return err
+		}
+		termIDs = append(termIDs, termID)
+	}
+	for _, resourceID := range resourceIDs {
+		for _, termID := range termIDs {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT IGNORE INTO learning_resource_terms(resource_id,term_id) VALUES(?,?)`,
+				resourceID, termID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func addLearningResourceTagTx(ctx context.Context, tx *sql.Tx, resourceID, name string) error {
 	termID, err := ensureLearningTagTx(ctx, tx, name)
 	if err != nil {
@@ -187,6 +220,65 @@ SET revision=revision+1,updated_at_ms=? WHERE id=?`, now, resourceID); err != ni
 	})
 	if err != nil {
 		return LearningResourceTagsResult{}, err
+	}
+	return result, nil
+}
+
+func (s *Service) UpdateLearningCollectionTags(
+	ctx context.Context, actorID, collectionID string, input LearningResourceTagsUpdate,
+) (LearningResourceCollectionTagsResult, error) {
+	collectionID = strings.TrimSpace(collectionID)
+	if !identifier.MatchString(actorID) || !validLearningCollectionID(collectionID) || input.Revision < 1 {
+		return LearningResourceCollectionTagsResult{}, ErrInput
+	}
+	tags, valid := normalizeLearningTagNames(input.Tags)
+	if !valid {
+		return LearningResourceCollectionTagsResult{}, ErrInput
+	}
+	result := LearningResourceCollectionTagsResult{CollectionID: collectionID, Tags: tags}
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		items, revisionSum, err := lockLearningCollectionTx(ctx, tx, collectionID)
+		if err != nil {
+			return err
+		}
+		if revisionSum != input.Revision {
+			return ErrConflict
+		}
+		resourceIDs := lockedLearningResourceIDs(items)
+		if err = replaceLearningCollectionTagsTx(ctx, tx, resourceIDs, tags); err != nil {
+			return err
+		}
+		where, whereArgs := learningCollectionWhere(collectionID)
+		updateArgs := []any{time.Now().UnixMilli()}
+		updateArgs = append(updateArgs, whereArgs...)
+		updated, err := tx.ExecContext(ctx, `UPDATE learning_resources
+ SET revision=revision+1,updated_at_ms=? WHERE `+where, updateArgs...)
+		if err != nil {
+			return err
+		}
+		affected, err := updated.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected != int64(len(items)) {
+			return ErrConflict
+		}
+		nextRevision := revisionSum + int64(len(items))
+		if err = audit(ctx, tx, actorID, "learning_resource.tags", collectionID, map[string]any{
+			"collection_id": collectionID,
+			"episode_ids":   resourceIDs,
+			"episode_count": len(items),
+			"tags":          tags,
+			"revision":      nextRevision,
+		}); err != nil {
+			return err
+		}
+		result.Revision = nextRevision
+		result.EpisodeCount = len(items)
+		return nil
+	})
+	if err != nil {
+		return LearningResourceCollectionTagsResult{}, err
 	}
 	return result, nil
 }

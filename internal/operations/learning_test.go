@@ -249,7 +249,11 @@ func TestMySQLLearningResourceWorkflow(t *testing.T) {
 		page.Summary.Shortlisted != 1 || page.Summary.Rejected != 1 || page.Summary.PendingReview != 2 {
 		t.Fatalf("resource page: %+v, %v", page, err)
 	}
-	resource := page.Items[0]
+	group := page.Items[0]
+	if group.EpisodeCount != 1 || len(group.Episodes) != 1 {
+		t.Fatalf("resource group: %+v", group)
+	}
+	resource := group.Episodes[0]
 	if resource.ReviewStatus != "pending" || resource.VideoSampleCount != 2 || len(resource.Topics) != 1 {
 		t.Fatalf("resource row: %+v", resource)
 	}
@@ -288,7 +292,8 @@ func TestMySQLLearningResourceWorkflow(t *testing.T) {
 	if err != nil || len(page.Items) != 1 {
 		t.Fatalf("reload page: %+v, %v", page, err)
 	}
-	resource = page.Items[0]
+	group = page.Items[0]
+	resource = group.Episodes[0]
 	if resource.ReviewStatus != "approved" || resource.ReviewNote != "许可与视频入口已人工核对" ||
 		resource.Description != "来源描述已有更新" || resource.Revision != reviewed.Revision+1 {
 		t.Fatalf("sync should preserve review and bump revision: %+v", resource)
@@ -420,5 +425,268 @@ func TestMySQLPublicLearningCollectionsGroupBilibiliEpisodes(t *testing.T) {
 	}
 	if _, err = service.PublicLearningCollection(ctx, "BV0000000000"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("missing collection error = %v", err)
+	}
+}
+
+func TestLearningCollectionAggregateHelpers(t *testing.T) {
+	approved := LearningResource{ID: "a", Provider: "bilibili", ExternalID: "bv:BV1xx411c7mD:p:2", ReviewStatus: "approved", Decision: "shortlist"}
+	pending := LearningResource{ID: "b", Provider: "bilibili", ExternalID: "bv:BV1xx411c7mD:p:1", ReviewStatus: "pending", Decision: "needs_review"}
+	if got := learningCollectionKey(approved); got != "BV1xx411c7mD" {
+		t.Fatalf("bilibili collection key = %q", got)
+	}
+	if got := learningCollectionKey(LearningResource{ID: "uuid", Provider: "oersi", ExternalID: "oersi:1"}); got != "uuid" {
+		t.Fatalf("single collection key = %q", got)
+	}
+	if got := aggregateLearningReviewStatus([]LearningResource{approved, pending}); got != "pending" {
+		t.Fatalf("mixed review aggregate = %q", got)
+	}
+	if got := aggregateLearningReviewStatus([]LearningResource{approved, approved}); got != "approved" {
+		t.Fatalf("uniform review aggregate = %q", got)
+	}
+	if got := aggregateLearningDecision([]LearningResource{approved, pending}); got != "needs_review" {
+		t.Fatalf("mixed decision aggregate = %q", got)
+	}
+	group := buildLearningResourceGroup("BV1xx411c7mD", []LearningResource{approved, pending}, map[string][]string{
+		"a": {"标签A"},
+		"b": {"标签B"},
+	})
+	if group.EpisodeCount != 2 || group.Episodes[0].ID != "b" || group.Revision != 0 ||
+		len(group.Tags) != 2 || group.PendingCount != 1 || group.ApprovedCount != 1 {
+		t.Fatalf("aggregate group = %+v", group)
+	}
+}
+
+func TestMySQLAdminLearningCollectionsGroupReviewAndTags(t *testing.T) {
+	dsn := os.Getenv("SYNCROOM_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("requires disposable MySQL schema")
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	suffix := strings.ReplaceAll(uuid(), "-", "")[:10]
+	firstBVID := "BV" + strings.ToUpper(strings.ReplaceAll(uuid(), "-", "")[:10])
+	secondBVID := "BV" + strings.ToUpper(strings.ReplaceAll(uuid(), "-", "")[:10])
+	actorID := uuid()
+	firstTitle := "合集审核测试 " + suffix
+	secondTitle := "另一合集 " + suffix
+	singleTitle := "单集审核测试 " + suffix
+	tagA := "合集标签A-" + suffix
+	tagB := "合集标签B-" + suffix
+	tagC := "合集标签C-" + suffix
+	externalIDs := []string{}
+	resourceIDs := []string{}
+	now := time.Now().UnixMilli()
+	insert := func(provider, externalID, title, episodeTitle, status string, videoStatus string) string {
+		resourceID := uuid()
+		resourceIDs = append(resourceIDs, resourceID)
+		externalIDs = append(externalIDs, externalID)
+		if _, err := db.ExecContext(ctx, `INSERT INTO learning_resources(
+ id,provider,external_id,subject,machine_decision,title,episode_title,description,url,image_url,resource_type,
+ organization,language,free_status,license_code,license_url,video_status,video_sample_count,
+ video_sample_url,video_embed_url,video_access,topics_json,evidence_json,issues_json,review_notes_json,
+ bundle_hash,fetched_at_ms,review_status,review_note,created_at_ms,updated_at_ms,revision
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)`,
+			resourceID, provider, externalID, "", "shortlist", title, episodeTitle,
+			"合集聚合审核测试简介", "https://example.com/learning/"+suffix, "", "video",
+			"测试机构", "zh", "yes", "", "", videoStatus, 0,
+			"", "", "direct", "[]", "[]", "[]", "[]", strings.Repeat("a", 64),
+			now, status, "", now, now); err != nil {
+			t.Fatal(err)
+		}
+		return resourceID
+	}
+	page2ID := insert("bilibili", bilibili.ExternalID(bilibili.Reference{BVID: firstBVID, Page: 2}),
+		firstTitle+" · P2", "第二讲 函数与极限", "approved", "available")
+	page3ID := insert("bilibili", bilibili.ExternalID(bilibili.Reference{BVID: firstBVID, Page: 3}),
+		firstTitle+" · P3", "第三讲 导数", "pending", "unknown")
+	page10ID := insert("bilibili", bilibili.ExternalID(bilibili.Reference{BVID: firstBVID, Page: 10}),
+		firstTitle+" · P10", "第十讲 级数", "approved", "available")
+	insert("bilibili", bilibili.ExternalID(bilibili.Reference{BVID: secondBVID, Page: 1}),
+		secondTitle, "第二合集第一讲", "approved", "available")
+	singleID := insert("oersi", "oersi:"+suffix+":single", singleTitle, "", "approved", "unknown")
+	service := New(db, 1024, 3)
+	t.Cleanup(func() {
+		for _, resourceID := range resourceIDs {
+			_, _ = db.Exec("DELETE FROM learning_resources WHERE id=?", resourceID)
+		}
+		_, _ = db.Exec("DELETE FROM learning_resource_terms WHERE term_id IN (SELECT id FROM catalog_terms WHERE name IN (?,?,?))", tagA, tagB, tagC)
+		_, _ = db.Exec("DELETE FROM catalog_terms WHERE name IN (?,?,?)", tagA, tagB, tagC)
+		_, _ = db.Exec("DELETE FROM operation_audit WHERE actor=? OR target_id IN (?,?,?)", actorID, firstBVID, secondBVID, singleID)
+	})
+	setTags := func(resourceID string, tags []string) {
+		tx, beginErr := db.BeginTx(ctx, nil)
+		if beginErr != nil {
+			t.Fatal(beginErr)
+		}
+		if replaceErr := replaceLearningResourceTagsTx(ctx, tx, resourceID, tags); replaceErr != nil {
+			_ = tx.Rollback()
+			t.Fatal(replaceErr)
+		}
+		if commitErr := tx.Commit(); commitErr != nil {
+			t.Fatal(commitErr)
+		}
+	}
+	setTags(page2ID, []string{tagA})
+	setTags(page3ID, []string{tagB})
+	page10, err := service.LearningResources(ctx, url.Values{"q": {firstTitle}})
+	if err != nil || page10.Total != 1 || len(page10.Items) != 1 {
+		t.Fatalf("load page10 group: %+v, %v", page10, err)
+	}
+	// Bump only the page-10 row so the collection has mixed revisions and review states.
+	page10Item := page10.Items[0].Episodes[2]
+	if page10Item.ID != page10ID || page10Item.EpisodeTitle != "第十讲 级数" {
+		t.Fatalf("page order before update = %+v", page10.Items[0].Episodes)
+	}
+	if _, err = service.UpdateLearningResource(ctx, actorID, page10ID, LearningResourceUpdate{
+		ReviewStatus: "rejected", ReviewNote: "单集退回", Revision: page10Item.Revision,
+	}); err != nil {
+		t.Fatal("prepare mixed review state", err)
+	}
+
+	pageOne, err := service.LearningResources(ctx, url.Values{"q": {suffix}, "page_size": {"2"}, "page": {"1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pageOne.Total != 3 || len(pageOne.Items) != 2 {
+		t.Fatalf("grouped pagination page 1: total=%d items=%d", pageOne.Total, len(pageOne.Items))
+	}
+	pageTwo, err := service.LearningResources(ctx, url.Values{"q": {suffix}, "page_size": {"2"}, "page": {"2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pageTwo.Total != 3 || len(pageTwo.Items) != 1 {
+		t.Fatalf("grouped pagination page 2: total=%d items=%d", pageTwo.Total, len(pageTwo.Items))
+	}
+	pageOneSeen := map[string]struct{}{}
+	for _, group := range pageOne.Items {
+		pageOneSeen[group.CollectionID] = struct{}{}
+	}
+	if _, duplicate := pageOneSeen[pageTwo.Items[0].CollectionID]; duplicate {
+		t.Fatalf("collection repeated across pages: %q", pageTwo.Items[0].CollectionID)
+	}
+	if pageOne.Summary.Total != 3 || pageOne.Summary.PendingReview != 1 ||
+		pageOne.Summary.Approved != 2 || pageOne.Summary.VideoAvailable != 2 {
+		t.Fatalf("collection summary = %+v", pageOne.Summary)
+	}
+
+	all, err := service.LearningResources(ctx, url.Values{"q": {suffix}})
+	if err != nil || all.Total != 3 || len(all.Items) != 3 {
+		t.Fatalf("grouped page = %+v, %v", all, err)
+	}
+	var firstGroup LearningResourceGroup
+	foundFirst := false
+	for _, group := range all.Items {
+		if group.CollectionID == firstBVID {
+			firstGroup = group
+			foundFirst = true
+		}
+	}
+	if !foundFirst {
+		t.Fatalf("first collection %q not found in %+v", firstBVID, all.Items)
+	}
+	if firstGroup.Title != firstTitle || firstGroup.EpisodeCount != 3 ||
+		len(firstGroup.Episodes) != 3 || firstGroup.ReviewStatus != "pending" ||
+		firstGroup.PendingCount != 1 || firstGroup.ApprovedCount != 1 || firstGroup.RejectedCount != 1 ||
+		firstGroup.VideoAvailableCount != 2 || firstGroup.Revision != 4 {
+		t.Fatalf("aggregated first collection = %+v", firstGroup)
+	}
+	wantOrder := []string{page2ID, page3ID, page10ID}
+	for index, wantID := range wantOrder {
+		if firstGroup.Episodes[index].ID != wantID {
+			t.Fatalf("episode %d id = %q, want %q", index, firstGroup.Episodes[index].ID, wantID)
+		}
+	}
+	if len(firstGroup.Tags) != 2 || firstGroup.Tags[0] != tagB || firstGroup.Tags[1] != tagA {
+		// Tags are ordered by catalog term ordering; only require the unified union here.
+		if !strings.Contains(strings.Join(firstGroup.Tags, "|"), tagA) ||
+			!strings.Contains(strings.Join(firstGroup.Tags, "|"), tagB) {
+			t.Fatalf("collection tag union = %+v", firstGroup.Tags)
+		}
+	}
+
+	byTag, err := service.LearningResources(ctx, url.Values{"q": {suffix}, "tag": {tagA}})
+	if err != nil || byTag.Total != 1 || len(byTag.Items) != 1 || byTag.Items[0].CollectionID != firstBVID ||
+		len(byTag.Items[0].Episodes) != 3 {
+		t.Fatalf("tag-filtered group = %+v, %v", byTag, err)
+	}
+	pendingOnly, err := service.LearningResources(ctx, url.Values{"q": {suffix}, "review_status": {"pending"}})
+	if err != nil || pendingOnly.Total != 1 || pendingOnly.Items[0].CollectionID != firstBVID {
+		t.Fatalf("pending group filter = %+v, %v", pendingOnly, err)
+	}
+	approvedOnly, err := service.LearningResources(ctx, url.Values{"q": {suffix}, "review_status": {"approved"}})
+	if err != nil || approvedOnly.Total != 2 {
+		t.Fatalf("approved group filter = %+v, %v", approvedOnly, err)
+	}
+
+	if _, err = service.UpdateLearningCollection(ctx, actorID, firstBVID, LearningResourceUpdate{
+		ReviewStatus: "approved", ReviewNote: "整组通过", Revision: firstGroup.Revision - 1,
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale collection review error = %v", err)
+	}
+	reviewed, err := service.UpdateLearningCollection(ctx, actorID, firstBVID, LearningResourceUpdate{
+		ReviewStatus: "approved", ReviewNote: "整组通过", Revision: firstGroup.Revision,
+	})
+	if err != nil || reviewed.ReviewStatus != "approved" || reviewed.ReviewedBy != actorID ||
+		reviewed.ReviewedAtMS <= 0 || reviewed.EpisodeCount != 3 || reviewed.Revision != firstGroup.Revision+3 {
+		t.Fatalf("collection review = %+v, %v", reviewed, err)
+	}
+	var approvedCount int
+	var distinctRevisions int
+	if err = db.QueryRowContext(ctx, `SELECT COUNT(*),COUNT(DISTINCT revision) FROM learning_resources
+ WHERE provider='bilibili' AND external_id IN (?,?,?) AND review_status='approved'
+   AND review_note='整组通过' AND reviewed_by=?`,
+		bilibili.ExternalID(bilibili.Reference{BVID: firstBVID, Page: 2}),
+		bilibili.ExternalID(bilibili.Reference{BVID: firstBVID, Page: 3}),
+		bilibili.ExternalID(bilibili.Reference{BVID: firstBVID, Page: 10}),
+		actorID).Scan(&approvedCount, &distinctRevisions); err != nil {
+		t.Fatal(err)
+	}
+	if approvedCount != 3 {
+		t.Fatalf("collection review affected %d episodes, want 3", approvedCount)
+	}
+
+	if _, err = service.UpdateLearningCollectionTags(ctx, actorID, firstBVID, LearningResourceTagsUpdate{
+		Tags: []string{tagC}, Revision: reviewed.Revision - 1,
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale collection tags error = %v", err)
+	}
+	tagged, err := service.UpdateLearningCollectionTags(ctx, actorID, firstBVID, LearningResourceTagsUpdate{
+		Tags: []string{tagC}, Revision: reviewed.Revision,
+	})
+	if err != nil || tagged.EpisodeCount != 3 || tagged.Revision != reviewed.Revision+3 ||
+		len(tagged.Tags) != 1 || tagged.Tags[0] != tagC {
+		t.Fatalf("collection tags = %+v, %v", tagged, err)
+	}
+	var taggedCount, oldTagCount int
+	if err = db.QueryRowContext(ctx, `SELECT
+ SUM(t.name=?), SUM(t.name IN (?,?))
+ FROM learning_resource_terms x JOIN catalog_terms t ON t.id=x.term_id
+ WHERE x.resource_id IN (?,?,?)`, tagC, tagA, tagB, page2ID, page3ID, page10ID).Scan(
+		&taggedCount, &oldTagCount); err != nil {
+		t.Fatal(err)
+	}
+	if taggedCount != 3 || oldTagCount != 0 {
+		t.Fatalf("collection tag rows: new=%d old=%d", taggedCount, oldTagCount)
+	}
+	publicPage, err := service.PublicLearningResources(ctx, url.Values{"tag": {tagC}})
+	if err != nil || publicPage.Total != 1 || len(publicPage.Items) != 1 ||
+		publicPage.Items[0].CollectionID != firstBVID || publicPage.Items[0].EpisodeCount != 3 {
+		t.Fatalf("public collection after group review/tags = %+v, %v", publicPage, err)
+	}
+	var reviewAudit, tagAudit int
+	if err = db.QueryRowContext(ctx, `SELECT
+ COALESCE(SUM(action='learning_resource.review'),0),
+ COALESCE(SUM(action='learning_resource.tags'),0)
+ FROM operation_audit WHERE actor=? AND target_id=?`, actorID, firstBVID).Scan(
+		&reviewAudit, &tagAudit); err != nil {
+		t.Fatal(err)
+	}
+	if reviewAudit != 1 || tagAudit != 1 {
+		t.Fatalf("collection audit counts: review=%d tags=%d", reviewAudit, tagAudit)
 	}
 }

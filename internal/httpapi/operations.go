@@ -203,6 +203,20 @@ func (a accountEndpoints) operationRoutes(r chi.Router) {
 	route("POST", "/admin/learning-resources/{id}/verify-playback", "staff", func(r *http.Request, u auth.Identity) (any, error) {
 		return a.ops.VerifyBilibiliPlayback(r.Context(), u.ID, chi.URLParam(r, "id"))
 	})
+	route("PATCH", "/admin/learning-resources/collections/{id}", "staff", func(r *http.Request, u auth.Identity) (any, error) {
+		var in operations.LearningResourceUpdate
+		if decodeOp(r, &in) != nil {
+			return nil, errBody
+		}
+		return a.ops.UpdateLearningCollection(r.Context(), u.ID, chi.URLParam(r, "id"), in)
+	})
+	route("PUT", "/admin/learning-resources/collections/{id}/tags", "staff", func(r *http.Request, u auth.Identity) (any, error) {
+		var in operations.LearningResourceTagsUpdate
+		if decodeOp(r, &in) != nil {
+			return nil, errBody
+		}
+		return a.ops.UpdateLearningCollectionTags(r.Context(), u.ID, chi.URLParam(r, "id"), in)
+	})
 	route("GET", "/learning-resources", "public", func(r *http.Request, u auth.Identity) (any, error) {
 		return a.ops.PublicLearningResources(r.Context(), r.URL.Query())
 	})

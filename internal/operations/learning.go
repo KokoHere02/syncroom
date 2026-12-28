@@ -77,6 +77,7 @@ type LearningResource struct {
 	Tags             []string `json:"tags"`
 	Decision         string   `json:"machine_decision"`
 	Title            string   `json:"title"`
+	EpisodeTitle     string   `json:"episode_title"`
 	Description      string   `json:"description"`
 	URL              string   `json:"url"`
 	ImageURL         string   `json:"image_url"`
@@ -106,8 +107,43 @@ type LearningResource struct {
 	Revision         int64    `json:"revision"`
 }
 
+type LearningResourceGroup struct {
+	CollectionID        string             `json:"collection_id"`
+	Provider            string             `json:"provider"`
+	Subject             string             `json:"subject"`
+	Tags                []string           `json:"tags"`
+	Decision            string             `json:"machine_decision"`
+	Title               string             `json:"title"`
+	Description         string             `json:"description"`
+	URL                 string             `json:"url"`
+	ImageURL            string             `json:"image_url"`
+	ResourceType        string             `json:"resource_type"`
+	Organization        string             `json:"organization"`
+	Language            string             `json:"language"`
+	FreeStatus          string             `json:"free_status"`
+	LicenseCode         string             `json:"license_code"`
+	LicenseURL          string             `json:"license_url"`
+	Topics              []string           `json:"topics"`
+	Evidence            []string           `json:"evidence"`
+	Issues              []string           `json:"issues"`
+	ReviewNotes         []string           `json:"review_notes"`
+	ReviewStatus        string             `json:"review_status"`
+	ReviewNote          string             `json:"review_note"`
+	ReviewedBy          string             `json:"reviewed_by"`
+	ReviewedAtMS        int64              `json:"reviewed_at_ms"`
+	FetchedAtMS         int64              `json:"fetched_at_ms"`
+	UpdatedAtMS         int64              `json:"updated_at_ms"`
+	Revision            int64              `json:"revision"`
+	EpisodeCount        int                `json:"episode_count"`
+	PendingCount        int                `json:"pending_count"`
+	ApprovedCount       int                `json:"approved_count"`
+	RejectedCount       int                `json:"rejected_count"`
+	VideoAvailableCount int                `json:"video_available_count"`
+	Episodes            []LearningResource `json:"episodes"`
+}
+
 type LearningResourcePage struct {
-	Items         []LearningResource      `json:"items"`
+	Items         []LearningResourceGroup `json:"items"`
 	Total         int64                   `json:"total"`
 	Page          int                     `json:"page"`
 	PageSize      int                     `json:"page_size"`
@@ -139,6 +175,23 @@ type LearningResourceReviewResult struct {
 	ReviewedBy   string `json:"reviewed_by"`
 	ReviewedAtMS int64  `json:"reviewed_at_ms"`
 	Revision     int64  `json:"revision"`
+}
+
+type LearningResourceCollectionReviewResult struct {
+	CollectionID string `json:"collection_id"`
+	ReviewStatus string `json:"review_status"`
+	ReviewNote   string `json:"review_note"`
+	ReviewedBy   string `json:"reviewed_by"`
+	ReviewedAtMS int64  `json:"reviewed_at_ms"`
+	Revision     int64  `json:"revision"`
+	EpisodeCount int    `json:"episode_count"`
+}
+
+type LearningResourceCollectionTagsResult struct {
+	CollectionID string   `json:"collection_id"`
+	Tags         []string `json:"tags"`
+	Revision     int64    `json:"revision"`
+	EpisodeCount int      `json:"episode_count"`
 }
 
 type LearningCatalogResource struct {
@@ -650,7 +703,7 @@ func parseLearningResourceQuery(values url.Values) (learningResourceQuery, error
 	return query, nil
 }
 
-const learningResourceColumns = `id,provider,external_id,subject,machine_decision,title,description,url,image_url,
+const learningResourceColumns = `id,provider,external_id,subject,machine_decision,title,episode_title,description,url,image_url,
  resource_type,organization,language,free_status,license_code,license_url,video_status,video_sample_count,
  video_sample_url,video_embed_url,video_access,topics_json,evidence_json,issues_json,review_notes_json,
  bundle_hash,fetched_at_ms,review_status,review_note,reviewed_by,reviewed_at_ms,created_at_ms,updated_at_ms,revision`
@@ -662,7 +715,7 @@ func scanLearningResource(scanner rowScanner) (LearningResource, error) {
 	var reviewedAt sql.NullInt64
 	err := scanner.Scan(
 		&item.ID, &item.Provider, &item.ExternalID, &item.Subject, &item.Decision,
-		&item.Title, &item.Description, &item.URL, &item.ImageURL, &item.ResourceType,
+		&item.Title, &item.EpisodeTitle, &item.Description, &item.URL, &item.ImageURL, &item.ResourceType,
 		&item.Organization, &item.Language, &item.FreeStatus, &item.LicenseCode, &item.LicenseURL,
 		&item.VideoStatus, &item.VideoSampleCount, &item.VideoSampleURL, &item.VideoEmbedURL,
 		&item.VideoAccess, &topics, &evidence, &issues, &notes, &item.BundleHash,
@@ -686,92 +739,106 @@ func (s *Service) LearningResources(ctx context.Context, values url.Values) (Lea
 	if err != nil {
 		return LearningResourcePage{}, err
 	}
-	clauses := []string{"1=1"}
-	args := make([]any, 0, 8)
-	if query.Keyword != "" {
-		clauses = append(clauses, "LOCATE(LOWER(?),LOWER(CONCAT_WS(' ',title,organization,external_id,description)))>0")
-		args = append(args, query.Keyword)
-	}
-	if query.Subject != "" {
-		clauses = append(clauses, "subject=?")
-		args = append(args, query.Subject)
-	}
-	if query.Tag != "" {
-		clauses = append(clauses, `EXISTS (
- SELECT 1 FROM learning_resource_terms tag_link
- JOIN catalog_terms tag_term ON tag_term.id=tag_link.term_id
- WHERE tag_link.resource_id=learning_resources.id AND tag_term.kind='tag'
-   AND tag_term.active=1 AND tag_term.name=?)`)
-		args = append(args, query.Tag)
-	}
+	groupSelect := `SELECT ` + learningCollectionKeySQL + ` AS collection_key,
+ CASE WHEN MIN(learning_resources.machine_decision)=MAX(learning_resources.machine_decision)
+   THEN MIN(learning_resources.machine_decision) ELSE 'needs_review' END AS group_decision,
+ CASE WHEN MIN(learning_resources.review_status)=MAX(learning_resources.review_status)
+   THEN MIN(learning_resources.review_status) ELSE 'pending' END AS group_review_status,
+ MAX(LOCATE(LOWER(?),LOWER(CONCAT_WS(' ',learning_resources.title,learning_resources.episode_title,
+   learning_resources.organization,learning_resources.external_id,learning_resources.description)))) AS keyword_score,
+ MAX(tag_term.name=?) AS tag_score,
+ MAX(learning_resources.subject=?) AS subject_score,
+ MAX(learning_resources.provider=?) AS provider_score,
+ MAX(learning_resources.updated_at_ms) AS updated_at_ms
+ FROM learning_resources
+ LEFT JOIN learning_resource_terms tag_link ON tag_link.resource_id=learning_resources.id
+ LEFT JOIN catalog_terms tag_term ON tag_term.id=tag_link.term_id AND tag_term.kind='tag' AND tag_term.active=1
+ GROUP BY ` + learningCollectionKeySQL
+	scoreArgs := []any{query.Keyword, query.Tag, query.Subject, query.Provider}
+	conditions := make([]string, 0, 6)
+	filterArgs := make([]any, 0, 4)
 	if query.Decision != "" {
-		clauses = append(clauses, "machine_decision=?")
-		args = append(args, query.Decision)
+		conditions = append(conditions, "group_decision=?")
+		filterArgs = append(filterArgs, query.Decision)
 	}
 	if query.ReviewStatus != "" {
-		clauses = append(clauses, "review_status=?")
-		args = append(args, query.ReviewStatus)
+		conditions = append(conditions, "group_review_status=?")
+		filterArgs = append(filterArgs, query.ReviewStatus)
+	}
+	if query.Keyword != "" {
+		conditions = append(conditions, "keyword_score>0")
+	}
+	if query.Tag != "" {
+		conditions = append(conditions, "tag_score=1")
+	}
+	if query.Subject != "" {
+		conditions = append(conditions, "subject_score=1")
 	}
 	if query.Provider != "" {
-		clauses = append(clauses, "provider=?")
-		args = append(args, query.Provider)
+		conditions = append(conditions, "provider_score=1")
 	}
-	where := strings.Join(clauses, " AND ")
+	havingSQL := ""
+	if len(conditions) > 0 {
+		havingSQL = " HAVING " + strings.Join(conditions, " AND ")
+	}
 	var total int64
-	if err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM learning_resources WHERE "+where, args...).Scan(&total); err != nil {
+	countArgs := append(append([]any{}, scoreArgs...), filterArgs...)
+	if err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM ("+groupSelect+havingSQL+") AS grouped", countArgs...).Scan(&total); err != nil {
 		return LearningResourcePage{}, err
 	}
-	pageArgs := append(append([]any{}, args...), query.PageSize, (query.Page-1)*query.PageSize)
-	rows, err := s.db.QueryContext(ctx, "SELECT "+learningResourceColumns+" FROM learning_resources WHERE "+where+
-		` ORDER BY FIELD(machine_decision,'shortlist','needs_review','rejected'),
- FIELD(review_status,'pending','approved','rejected'),updated_at_ms DESC,id LIMIT ? OFFSET ?`, pageArgs...)
+	listSQL := `SELECT collection_key FROM (` + groupSelect + havingSQL + `) AS grouped
+ ORDER BY FIELD(group_decision,'shortlist','needs_review','rejected'),
+ FIELD(group_review_status,'pending','approved','rejected'),updated_at_ms DESC,collection_key
+ LIMIT ? OFFSET ?`
+	listArgs := append(append([]any{}, scoreArgs...), filterArgs...)
+	listArgs = append(listArgs, query.PageSize, (query.Page-1)*query.PageSize)
+	rows, err := s.db.QueryContext(ctx, listSQL, listArgs...)
 	if err != nil {
 		return LearningResourcePage{}, err
 	}
-	defer rows.Close()
+	keys := make([]string, 0, query.PageSize)
+	for rows.Next() {
+		var key string
+		if err = rows.Scan(&key); err != nil {
+			_ = rows.Close()
+			return LearningResourcePage{}, err
+		}
+		keys = append(keys, key)
+	}
+	if err = rows.Err(); err != nil {
+		_ = rows.Close()
+		return LearningResourcePage{}, err
+	}
+	_ = rows.Close()
 	page := LearningResourcePage{
-		Items:    []LearningResource{},
+		Items:    []LearningResourceGroup{},
 		Total:    total,
 		Page:     query.Page,
 		PageSize: query.PageSize,
 	}
-	for rows.Next() {
-		item, scanErr := scanLearningResource(rows)
-		if scanErr != nil {
-			return LearningResourcePage{}, scanErr
-		}
-		page.Items = append(page.Items, item)
-	}
-	if err = rows.Err(); err != nil {
-		return LearningResourcePage{}, err
-	}
-	_ = rows.Close()
-	ids := make([]string, 0, len(page.Items))
-	for _, item := range page.Items {
-		ids = append(ids, item.ID)
-	}
-	tagsByID, err := loadLearningResourceTags(ctx, s.db, ids)
+	page.Items, err = s.loadAdminLearningCollections(ctx, keys)
 	if err != nil {
 		return LearningResourcePage{}, err
-	}
-	for index := range page.Items {
-		if tags := tagsByID[page.Items[index].ID]; tags != nil {
-			page.Items[index].Tags = tags
-		}
 	}
 	page.AvailableTags, err = s.learningAvailableTags(ctx, false)
 	if err != nil {
 		return LearningResourcePage{}, err
 	}
 	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*),
- COALESCE(SUM(machine_decision='shortlist'),0),
- COALESCE(SUM(machine_decision='needs_review'),0),
- COALESCE(SUM(machine_decision='rejected'),0),
- COALESCE(SUM(review_status='pending'),0),
- COALESCE(SUM(review_status='approved'),0),
- COALESCE(SUM(review_status='rejected'),0),
- COALESCE(SUM(video_status='available'),0)
- FROM learning_resources`).Scan(
+ COALESCE(SUM(group_decision='shortlist'),0),
+ COALESCE(SUM(group_decision='needs_review'),0),
+ COALESCE(SUM(group_decision='rejected'),0),
+ COALESCE(SUM(group_review_status='pending'),0),
+ COALESCE(SUM(group_review_status='approved'),0),
+ COALESCE(SUM(group_review_status='rejected'),0),
+ COALESCE(SUM(video_available_count>0),0)
+ FROM (
+ SELECT `+learningCollectionKeySQL+` AS collection_key,
+ CASE WHEN MIN(machine_decision)=MAX(machine_decision) THEN MIN(machine_decision) ELSE 'needs_review' END AS group_decision,
+ CASE WHEN MIN(review_status)=MAX(review_status) THEN MIN(review_status) ELSE 'pending' END AS group_review_status,
+ SUM(video_status='available') AS video_available_count
+ FROM learning_resources GROUP BY `+learningCollectionKeySQL+`
+ ) AS grouped`).Scan(
 		&page.Summary.Total, &page.Summary.Shortlisted, &page.Summary.NeedsReview,
 		&page.Summary.Rejected, &page.Summary.PendingReview, &page.Summary.Approved,
 		&page.Summary.ReviewRejected, &page.Summary.VideoAvailable,
@@ -784,9 +851,206 @@ func (s *Service) LearningResources(ctx context.Context, values url.Values) (Lea
 
 // learningCollectionKeySQL groups approved Bilibili parts by BVID and keeps
 // every other provider as its own single-item collection.
-const learningCollectionKeySQL = `CASE WHEN provider='bilibili'
- THEN SUBSTRING_INDEX(SUBSTRING_INDEX(external_id, ':', 2), ':', -1)
- ELSE id END`
+const learningCollectionKeySQL = `CASE WHEN learning_resources.provider='bilibili'
+ THEN SUBSTRING_INDEX(SUBSTRING_INDEX(learning_resources.external_id, ':', 2), ':', -1)
+ ELSE learning_resources.id END`
+
+func learningCollectionKey(item LearningResource) string {
+	if item.Provider == "bilibili" {
+		if reference, err := bilibili.ParseExternalID(item.ExternalID); err == nil {
+			return reference.BVID
+		}
+		if first := strings.Index(item.ExternalID, ":"); first >= 0 {
+			segment := item.ExternalID[first+1:]
+			if second := strings.Index(segment, ":"); second >= 0 {
+				segment = segment[:second]
+			}
+			return segment
+		}
+		return item.ExternalID
+	}
+	return item.ID
+}
+
+func learningBilibiliPage(item LearningResource) int {
+	if item.Provider != "bilibili" {
+		return 0
+	}
+	reference, err := bilibili.ParseExternalID(item.ExternalID)
+	if err != nil {
+		return 0
+	}
+	return reference.Page
+}
+
+func aggregateLearningDecision(episodes []LearningResource) string {
+	decision := episodes[0].Decision
+	for _, episode := range episodes[1:] {
+		if episode.Decision != decision {
+			return string(learningaudit.DecisionNeedsReview)
+		}
+	}
+	return decision
+}
+
+func aggregateLearningReviewStatus(episodes []LearningResource) string {
+	status := episodes[0].ReviewStatus
+	for _, episode := range episodes[1:] {
+		if episode.ReviewStatus != status {
+			return "pending"
+		}
+	}
+	return status
+}
+
+func firstGroupText(episodes []LearningResource, pick func(LearningResource) string) string {
+	for _, episode := range episodes {
+		if value := strings.TrimSpace(pick(episode)); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func uniqueGroupStrings(episodes []LearningResource, pick func(LearningResource) []string) []string {
+	items := []string{}
+	seen := map[string]struct{}{}
+	for _, episode := range episodes {
+		for _, value := range pick(episode) {
+			key := strings.ToLower(value)
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			items = append(items, value)
+		}
+	}
+	return items
+}
+
+func buildLearningResourceGroup(collectionID string, episodes []LearningResource, tagsByID map[string][]string) LearningResourceGroup {
+	for index := range episodes {
+		if tags := tagsByID[episodes[index].ID]; tags != nil {
+			episodes[index].Tags = tags
+		}
+	}
+	sort.SliceStable(episodes, func(i, j int) bool {
+		leftPage, rightPage := learningBilibiliPage(episodes[i]), learningBilibiliPage(episodes[j])
+		if leftPage != rightPage {
+			return leftPage < rightPage
+		}
+		return episodes[i].ID < episodes[j].ID
+	})
+	head := episodes[0]
+	title := head.Title
+	if head.Provider == "bilibili" {
+		title = bilibili.StripPageSuffix(head.Title)
+	}
+	group := LearningResourceGroup{
+		CollectionID: collectionID,
+		Provider:     head.Provider,
+		Subject:      firstGroupText(episodes, func(item LearningResource) string { return item.Subject }),
+		Tags:         uniqueGroupStrings(episodes, func(item LearningResource) []string { return item.Tags }),
+		Decision:     aggregateLearningDecision(episodes),
+		Title:        title,
+		Description:  firstGroupText(episodes, func(item LearningResource) string { return item.Description }),
+		URL:          firstGroupText(episodes, func(item LearningResource) string { return item.URL }),
+		ImageURL:     firstGroupText(episodes, func(item LearningResource) string { return item.ImageURL }),
+		ResourceType: firstGroupText(episodes, func(item LearningResource) string { return item.ResourceType }),
+		Organization: firstGroupText(episodes, func(item LearningResource) string { return item.Organization }),
+		Language:     firstGroupText(episodes, func(item LearningResource) string { return item.Language }),
+		FreeStatus:   firstGroupText(episodes, func(item LearningResource) string { return item.FreeStatus }),
+		LicenseCode:  firstGroupText(episodes, func(item LearningResource) string { return item.LicenseCode }),
+		LicenseURL:   firstGroupText(episodes, func(item LearningResource) string { return item.LicenseURL }),
+		Topics:       uniqueGroupStrings(episodes, func(item LearningResource) []string { return item.Topics }),
+		Evidence:     uniqueGroupStrings(episodes, func(item LearningResource) []string { return item.Evidence }),
+		Issues:       uniqueGroupStrings(episodes, func(item LearningResource) []string { return item.Issues }),
+		ReviewNotes:  uniqueGroupStrings(episodes, func(item LearningResource) []string { return item.ReviewNotes }),
+		ReviewStatus: aggregateLearningReviewStatus(episodes),
+		ReviewNote:   head.ReviewNote,
+		ReviewedBy:   head.ReviewedBy,
+		ReviewedAtMS: head.ReviewedAtMS,
+		FetchedAtMS:  head.FetchedAtMS,
+		EpisodeCount: len(episodes),
+		Episodes:     episodes,
+	}
+	for _, episode := range episodes {
+		if episode.ReviewNote != head.ReviewNote {
+			group.ReviewNote = ""
+		}
+		if episode.ReviewedBy != head.ReviewedBy {
+			group.ReviewedBy = ""
+		}
+		if episode.ReviewedAtMS != head.ReviewedAtMS {
+			group.ReviewedAtMS = 0
+		}
+		if episode.FetchedAtMS > group.FetchedAtMS {
+			group.FetchedAtMS = episode.FetchedAtMS
+		}
+		if episode.UpdatedAtMS > group.UpdatedAtMS {
+			group.UpdatedAtMS = episode.UpdatedAtMS
+		}
+		group.Revision += episode.Revision
+		switch episode.ReviewStatus {
+		case "approved":
+			group.ApprovedCount++
+		case "rejected":
+			group.RejectedCount++
+		default:
+			group.PendingCount++
+		}
+		if episode.VideoStatus == "available" {
+			group.VideoAvailableCount++
+		}
+	}
+	return group
+}
+
+func (s *Service) loadAdminLearningCollections(ctx context.Context, keys []string) ([]LearningResourceGroup, error) {
+	if len(keys) == 0 {
+		return []LearningResourceGroup{}, nil
+	}
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(keys)), ",")
+	args := make([]any, len(keys))
+	for index, key := range keys {
+		args[index] = key
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+learningResourceColumns+`
+ FROM learning_resources WHERE `+learningCollectionKeySQL+` IN (`+placeholders+`)
+ ORDER BY `+learningCollectionKeySQL+`,id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	grouped := make(map[string][]LearningResource, len(keys))
+	resourceIDs := []string{}
+	for rows.Next() {
+		item, scanErr := scanLearningResource(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		key := learningCollectionKey(item)
+		grouped[key] = append(grouped[key], item)
+		resourceIDs = append(resourceIDs, item.ID)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	_ = rows.Close()
+	tagsByID, err := loadLearningResourceTags(ctx, s.db, resourceIDs)
+	if err != nil {
+		return nil, err
+	}
+	groups := make([]LearningResourceGroup, 0, len(keys))
+	for _, key := range keys {
+		episodes := grouped[key]
+		if len(episodes) == 0 {
+			continue
+		}
+		groups = append(groups, buildLearningResourceGroup(key, episodes, tagsByID))
+	}
+	return groups, nil
+}
 
 func (s *Service) PublicLearningResources(ctx context.Context, values url.Values) (LearningCatalogPage, error) {
 	query, err := parseLearningResourceQuery(values)
@@ -1201,6 +1465,156 @@ func (s *Service) UpdateLearningResource(ctx context.Context, actorID, resourceI
 	})
 	if err != nil {
 		return LearningResourceReviewResult{}, err
+	}
+	return result, nil
+}
+
+func validLearningCollectionID(value string) bool {
+	return bilibili.IsBVID(value) || identifier.MatchString(value)
+}
+
+func learningCollectionWhere(collectionID string) (string, []any) {
+	if bilibili.IsBVID(collectionID) {
+		return `provider='bilibili' AND SUBSTRING_INDEX(SUBSTRING_INDEX(external_id, ':', 2), ':', -1)=?`,
+			[]any{collectionID}
+	}
+	return "id=?", []any{collectionID}
+}
+
+type lockedLearningResource struct {
+	id       string
+	title    string
+	revision int64
+}
+
+func lockLearningCollectionTx(ctx context.Context, tx *sql.Tx, collectionID string) ([]lockedLearningResource, int64, error) {
+	where, args := learningCollectionWhere(collectionID)
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id,title,revision FROM learning_resources WHERE `+where+` ORDER BY id FOR UPDATE`, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	items := []lockedLearningResource{}
+	var revisionSum int64
+	for rows.Next() {
+		var item lockedLearningResource
+		if err = rows.Scan(&item.id, &item.title, &item.revision); err != nil {
+			return nil, 0, err
+		}
+		items = append(items, item)
+		revisionSum += item.revision
+	}
+	if err = rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if len(items) == 0 {
+		return nil, 0, sql.ErrNoRows
+	}
+	return items, revisionSum, nil
+}
+
+func lockedLearningResourceIDs(items []lockedLearningResource) []string {
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, item.id)
+	}
+	return ids
+}
+
+func (s *Service) UpdateLearningCollection(
+	ctx context.Context, actorID, collectionID string, in LearningResourceUpdate,
+) (LearningResourceCollectionReviewResult, error) {
+	collectionID = strings.TrimSpace(collectionID)
+	in.ReviewStatus = strings.TrimSpace(in.ReviewStatus)
+	in.ReviewNote = strings.TrimSpace(in.ReviewNote)
+	if !identifier.MatchString(actorID) || !validLearningCollectionID(collectionID) || in.Revision < 1 ||
+		utf8.RuneCountInString(in.ReviewNote) > 1000 {
+		return LearningResourceCollectionReviewResult{}, ErrInput
+	}
+	switch in.ReviewStatus {
+	case "pending", "approved", "rejected":
+	default:
+		return LearningResourceCollectionReviewResult{}, ErrInput
+	}
+	var result LearningResourceCollectionReviewResult
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		items, revisionSum, err := lockLearningCollectionTx(ctx, tx, collectionID)
+		if err != nil {
+			return err
+		}
+		if revisionSum != in.Revision {
+			return ErrConflict
+		}
+		now := time.Now().UnixMilli()
+		var reviewedBy any = actorID
+		var reviewedAt any = now
+		reviewedByText := actorID
+		reviewedAtValue := now
+		if in.ReviewStatus == "pending" {
+			reviewedBy = nil
+			reviewedAt = nil
+			reviewedByText = ""
+			reviewedAtValue = 0
+		}
+		where, whereArgs := learningCollectionWhere(collectionID)
+		updateArgs := []any{in.ReviewStatus, in.ReviewNote, reviewedBy, reviewedAt, now}
+		updateArgs = append(updateArgs, whereArgs...)
+		updated, err := tx.ExecContext(ctx, `UPDATE learning_resources
+ SET review_status=?,review_note=?,reviewed_by=?,reviewed_at_ms=?,updated_at_ms=?,revision=revision+1
+ WHERE `+where, updateArgs...)
+		if err != nil {
+			return err
+		}
+		affected, err := updated.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected != int64(len(items)) {
+			return ErrConflict
+		}
+		nextRevision := revisionSum + int64(len(items))
+		episodeIDs := lockedLearningResourceIDs(items)
+		requestID := uuid()
+		if err = writeAudit(ctx, tx, actorID, "learning_resource.review", collectionID, map[string]any{
+			"collection_id": collectionID,
+			"title":         items[0].title,
+			"episode_ids":   episodeIDs,
+			"episode_count": len(items),
+			"review_status": in.ReviewStatus,
+			"review_note":   in.ReviewNote,
+			"revision":      nextRevision,
+		}, auditMeta{
+			TargetType: "learning_resource",
+			TargetID:   collectionID,
+			Reason:     in.ReviewNote,
+			RequestID:  requestID,
+			Before: map[string]any{
+				"revision":      revisionSum,
+				"episode_count": len(items),
+			},
+			After: map[string]any{
+				"review_status": in.ReviewStatus,
+				"review_note":   in.ReviewNote,
+				"revision":      nextRevision,
+				"episode_count": len(items),
+			},
+		}); err != nil {
+			return err
+		}
+		result = LearningResourceCollectionReviewResult{
+			CollectionID: collectionID,
+			ReviewStatus: in.ReviewStatus,
+			ReviewNote:   in.ReviewNote,
+			ReviewedBy:   reviewedByText,
+			ReviewedAtMS: reviewedAtValue,
+			Revision:     nextRevision,
+			EpisodeCount: len(items),
+		}
+		return nil
+	})
+	if err != nil {
+		return LearningResourceCollectionReviewResult{}, err
 	}
 	return result, nil
 }
