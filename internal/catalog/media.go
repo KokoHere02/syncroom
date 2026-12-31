@@ -64,6 +64,12 @@ type Service struct {
 	locks    [128]sync.Mutex
 	importer importClient
 	syncJobs chan string
+
+	patchMu       sync.RWMutex
+	patchFetchMu  sync.Mutex
+	patches       map[int64]anilistTitlePatch
+	patchesLoaded bool
+	patchRetryAt  time.Time
 }
 
 func New(db *sql.DB, store objectStore, maxBytes int64, sample string) *Service {

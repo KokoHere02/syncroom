@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -42,6 +43,8 @@ type CatalogSyncInput struct {
 	Sort     string             `json:"sort,omitempty"`
 	Filters  CatalogSyncFilters `json:"filters,omitempty"`
 	Pages    int                `json:"pages"`
+
+	aniListIDs []int
 }
 
 type CatalogSyncAccepted struct {
@@ -79,6 +82,7 @@ type CatalogSearchInput struct {
 type CatalogSearchItem struct {
 	ExternalID      string   `json:"external_id"`
 	WorkType        string   `json:"work_type"`
+	Format          string   `json:"format"`
 	Title           string   `json:"title"`
 	OriginalTitle   string   `json:"original_title"`
 	Overview        string   `json:"overview"`
@@ -130,10 +134,8 @@ func normalizeCatalogSyncInput(input CatalogSyncInput) (CatalogSyncInput, error)
 	input.Sort = strings.TrimSpace(input.Sort)
 	input.Filters.Region = strings.ToUpper(strings.TrimSpace(input.Filters.Region))
 	input.Filters.Genre = strings.TrimSpace(input.Filters.Genre)
-	if input.Provider != "tmdb" || input.Pages < 1 || input.Pages > catalogSyncMaxPages {
-		return CatalogSyncInput{}, ErrInput
-	}
-	if input.Type != WorkMovie && input.Type != WorkTV && input.Type != WorkAnime {
+	if !validCatalogChannel(input.Provider, input.Type) ||
+		input.Pages < 1 || input.Pages > catalogSyncMaxPages {
 		return CatalogSyncInput{}, ErrInput
 	}
 	if input.Mode == "" {
@@ -150,16 +152,22 @@ func normalizeCatalogSyncInput(input CatalogSyncInput) (CatalogSyncInput, error)
 		if input.Sort != "popularity" && input.Sort != "rating" && input.Sort != "latest" {
 			return CatalogSyncInput{}, ErrInput
 		}
-		if input.Filters.Region != "" && !validSyncRegion(input.Filters.Region) {
-			return CatalogSyncInput{}, ErrInput
-		}
-		if input.Filters.Genre != "" && tmdbGenreID(input.Type, input.Filters.Genre) == "" {
-			return CatalogSyncInput{}, ErrInput
-		}
-		if input.Filters.YearFrom != 0 && (input.Filters.YearFrom < 1800 || input.Filters.YearFrom > 2200) ||
-			input.Filters.YearTo != 0 && (input.Filters.YearTo < 1800 || input.Filters.YearTo > 2200) ||
-			input.Filters.YearFrom != 0 && input.Filters.YearTo != 0 && input.Filters.YearFrom > input.Filters.YearTo {
-			return CatalogSyncInput{}, ErrInput
+		if input.Provider == "anilist" {
+			if input.Filters != (CatalogSyncFilters{}) {
+				return CatalogSyncInput{}, ErrInput
+			}
+		} else {
+			if input.Filters.Region != "" && !validSyncRegion(input.Filters.Region) {
+				return CatalogSyncInput{}, ErrInput
+			}
+			if input.Filters.Genre != "" && tmdbGenreID(input.Type, input.Filters.Genre) == "" {
+				return CatalogSyncInput{}, ErrInput
+			}
+			if input.Filters.YearFrom != 0 && (input.Filters.YearFrom < 1800 || input.Filters.YearFrom > 2200) ||
+				input.Filters.YearTo != 0 && (input.Filters.YearTo < 1800 || input.Filters.YearTo > 2200) ||
+				input.Filters.YearFrom != 0 && input.Filters.YearTo != 0 && input.Filters.YearFrom > input.Filters.YearTo {
+				return CatalogSyncInput{}, ErrInput
+			}
 		}
 	case catalogSyncModeSearch:
 		if utf8.RuneCountInString(input.Query) == 0 || utf8.RuneCountInString(input.Query) > 100 ||
@@ -185,12 +193,17 @@ func (s *Service) SearchCatalogCandidates(ctx context.Context, input CatalogSear
 	if err != nil {
 		return CatalogSearchResult{}, err
 	}
+	if normalized.Provider == "anilist" {
+		s.ensureAniListPatches(ctx)
+		normalized.aniListIDs = s.matchAniListPatchIDs(normalized.Query)
+	}
 	page, err := s.importer.fetchCatalogSyncPageWithRetry(ctx, normalized, normalized.Pages)
 	if err != nil {
 		return CatalogSearchResult{}, fmt.Errorf("%w: %v", ErrUpstream, err)
 	}
 	items := make([]CatalogSearchItem, 0, len(page.Entries))
 	for _, entry := range page.Entries {
+		s.applyAniListPatch(&entry)
 		item, err := s.catalogSearchItem(ctx, entry)
 		if err != nil {
 			return CatalogSearchResult{}, err
@@ -209,7 +222,7 @@ func (s *Service) SearchCatalogCandidates(ctx context.Context, input CatalogSear
 
 func (s *Service) catalogSearchItem(ctx context.Context, entry importedWork) (CatalogSearchItem, error) {
 	item := CatalogSearchItem{
-		ExternalID: entry.ExternalID, WorkType: entry.WorkType, Title: normalizeTitle(entry.Title),
+		ExternalID: entry.ExternalID, WorkType: entry.WorkType, Format: entry.Format, Title: normalizeTitle(entry.Title),
 		OriginalTitle: normalizeTitle(entry.OriginalTitle), Overview: strings.TrimSpace(entry.Overview),
 		ReleaseYear: entry.ReleaseYear, ReleaseDate: entry.ReleaseDate,
 		PosterURL: tmdbPreviewImage(trimURL(entry.PosterURL)), BackdropURL: trimURL(entry.BackdropURL),
@@ -304,6 +317,18 @@ func catalogSyncJobFromRow(row catalogdb.CatalogSyncJob) (CatalogSyncJob, error)
 }
 
 func (s *Service) RunCatalogSync(ctx context.Context) {
+	patchCtx, stopPatches := context.WithCancel(ctx)
+	var patchWorkers sync.WaitGroup
+	patchWorkers.Add(1)
+	go func() {
+		defer patchWorkers.Done()
+		s.runAniListPatchRefresh(patchCtx)
+	}()
+	defer func() {
+		stopPatches()
+		patchWorkers.Wait()
+	}()
+
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	if _, err := s.q.FailInterruptedCatalogSyncJobs(ctx, catalogdb.FailInterruptedCatalogSyncJobsParams{
@@ -370,6 +395,12 @@ func (s *Service) runCatalogSyncJob(ctx context.Context, jobID string) {
 
 func (s *Service) executeCatalogSyncJob(ctx context.Context, jobID string, input CatalogSyncInput) (catalogSyncStats, error) {
 	stats := catalogSyncStats{}
+	if input.Provider == "anilist" {
+		s.ensureAniListPatches(ctx)
+		if input.Mode == catalogSyncModeSearch {
+			input.aniListIDs = s.matchAniListPatchIDs(input.Query)
+		}
+	}
 	for pageNo := 1; pageNo <= input.Pages; pageNo++ {
 		page, err := s.importer.fetchCatalogSyncPageWithRetry(ctx, input, pageNo)
 		if err != nil {
@@ -378,9 +409,10 @@ func (s *Service) executeCatalogSyncJob(ctx context.Context, jobID string, input
 		stats.PagesDone++
 		stats.ItemsScanned += page.RawCount
 		for _, entry := range page.Entries {
+			s.applyAniListPatch(&entry)
 			outcome, err := s.importWork(ctx, entry)
 			if err != nil {
-				return stats, fmt.Errorf("import tmdb %s: %w", entry.ExternalID, err)
+				return stats, fmt.Errorf("import %s %s: %w", entry.Provider, entry.ExternalID, err)
 			}
 			switch outcome {
 			case importCreated:
@@ -461,6 +493,9 @@ func retryUpstream(ctx context.Context, fn func() error) error {
 }
 
 func (c importClient) fetchCatalogSyncPage(ctx context.Context, input CatalogSyncInput, pageNo int) (catalogSyncPage, error) {
+	if input.Provider == "anilist" {
+		return c.fetchAniListPage(ctx, input, pageNo)
+	}
 	if input.Mode == catalogSyncModeSearch {
 		return c.fetchTMDBSearch(ctx, input, pageNo)
 	}
@@ -469,13 +504,11 @@ func (c importClient) fetchCatalogSyncPage(ctx context.Context, input CatalogSyn
 
 func (c importClient) fetchTMDBDiscoverPage(ctx context.Context, input CatalogSyncInput, pageNo int) (catalogSyncPage, error) {
 	sourceType := string(input.Type)
-	if input.Type == WorkAnime {
-		sourceType = string(WorkTV)
-	}
 	query := url.Values{
-		"page":     {strconv.Itoa(pageNo)},
-		"language": {"zh-CN"},
-		"sort_by":  {tmdbSortValue(input.Type, input.Sort)},
+		"page":           {strconv.Itoa(pageNo)},
+		"language":       {"zh-CN"},
+		"sort_by":        {tmdbSortValue(input.Type, input.Sort)},
+		"without_genres": {"16"},
 	}
 	if input.Sort == "rating" {
 		query.Set("vote_count.gte", strconv.Itoa(catalogSyncMinVotes))
@@ -495,10 +528,7 @@ func (c importClient) fetchTMDBDiscoverPage(ctx context.Context, input CatalogSy
 			query.Set(prefix+".lte", fmt.Sprintf("%04d-12-31", input.Filters.YearTo))
 		}
 	}
-	genres := make([]string, 0, 2)
-	if input.Type == WorkAnime {
-		genres = append(genres, "16")
-	}
+	genres := make([]string, 0, 1)
 	if input.Filters.Genre != "" {
 		genreID := tmdbGenreID(input.Type, input.Filters.Genre)
 		if !containsString(genres, genreID) {
@@ -518,17 +548,20 @@ func (c importClient) fetchTMDBDiscoverPage(ctx context.Context, input CatalogSy
 	if err := c.decode(request, &data); err != nil {
 		return catalogSyncPage{}, err
 	}
+	rows := make([]tmdbListItem, 0, len(data.Results))
+	for _, row := range data.Results {
+		if !isTMDBAnimation(row) {
+			rows = append(rows, row)
+		}
+	}
 	return catalogSyncPage{
-		Entries: tmdbEntries(data.Results, input.Type), RawCount: len(data.Results),
+		Entries: tmdbEntries(rows, input.Type), RawCount: len(data.Results),
 		Page: data.Page, TotalPages: data.TotalPages, TotalResults: data.TotalResults,
 	}, nil
 }
 
 func (c importClient) fetchTMDBSearch(ctx context.Context, input CatalogSyncInput, pageNo int) (catalogSyncPage, error) {
 	sourceType := string(input.Type)
-	if input.Type == WorkAnime {
-		sourceType = string(WorkTV)
-	}
 	query := url.Values{
 		"page":     {strconv.Itoa(pageNo)},
 		"language": {"zh-CN"},
@@ -544,18 +577,14 @@ func (c importClient) fetchTMDBSearch(ctx context.Context, input CatalogSyncInpu
 	if err := c.decode(request, &data); err != nil {
 		return catalogSyncPage{}, err
 	}
-	rows := data.Results
-	if input.Type == WorkAnime {
-		filtered := make([]tmdbListItem, 0, len(rows))
-		for _, row := range rows {
-			if isTMDBAnime(row) {
-				filtered = append(filtered, row)
-			}
+	filtered := make([]tmdbListItem, 0, len(data.Results))
+	for _, row := range data.Results {
+		if !isTMDBAnimation(row) {
+			filtered = append(filtered, row)
 		}
-		rows = filtered
 	}
 	return catalogSyncPage{
-		Entries: tmdbEntries(rows, input.Type), RawCount: len(data.Results),
+		Entries: tmdbEntries(filtered, input.Type), RawCount: len(data.Results),
 		Page: data.Page, TotalPages: data.TotalPages, TotalResults: data.TotalResults,
 	}, nil
 }
@@ -575,13 +604,12 @@ func tmdbSortValue(workType WorkType, sort string) string {
 }
 
 func tmdbGenreID(workType WorkType, genre string) string {
-	if workType == WorkAnime {
-		workType = WorkTV
+	if workType != WorkMovie && workType != WorkTV {
+		return ""
 	}
 	ids := map[string]map[WorkType]string{
 		"action":          {WorkMovie: "28", WorkTV: "10759"},
 		"adventure":       {WorkMovie: "12", WorkTV: "10759"},
-		"animation":       {WorkMovie: "16", WorkTV: "16"},
 		"comedy":          {WorkMovie: "35", WorkTV: "35"},
 		"crime":           {WorkMovie: "80", WorkTV: "80"},
 		"documentary":     {WorkMovie: "99", WorkTV: "99"},
@@ -594,7 +622,7 @@ func tmdbGenreID(workType WorkType, genre string) string {
 	return ids[genre][workType]
 }
 
-func isTMDBAnime(row tmdbListItem) bool {
+func isTMDBAnimation(row tmdbListItem) bool {
 	return containsInt(row.GenreIDs, 16)
 }
 

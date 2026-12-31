@@ -8,6 +8,13 @@ import (
 	"database/sql"
 )
 
+type AnilistTitlePatch struct {
+	AnilistID    uint64
+	TitleZh      string
+	SynonymsJson string
+	UpdatedAtMs  int64
+}
+
 type CatalogEpisode struct {
 	ID            string
 	SeasonID      string
@@ -52,25 +59,28 @@ type CatalogSyncJob struct {
 }
 
 type CatalogWork struct {
-	ID            string
-	WorkType      string
-	Title         string
-	OriginalTitle string
-	Overview      string
-	ReleaseYear   sql.NullInt32
-	PosterUrl     string
-	BackdropUrl   string
-	Popularity    float64
-	Rating        float64
-	GenreNames    string
-	SourceUrl     string
-	Region        string
-	AirStatus     string
-	ReleaseDate   sql.NullTime
-	EpisodeCount  int32
-	AliasNames    string
-	UpdatedAtMs   int64
-	CreatedAtMs   int64
+	ID               string
+	MetadataProvider string
+	WorkType         string
+	Format           string
+	Title            string
+	OriginalTitle    string
+	Overview         string
+	ReleaseYear      sql.NullInt32
+	PosterUrl        string
+	BackdropUrl      string
+	Popularity       float64
+	Rating           float64
+	GenreNames       string
+	SourceUrl        string
+	Region           string
+	AirStatus        string
+	ReleaseDate      sql.NullTime
+	EpisodeCount     int32
+	AliasNames       string
+	LookupNames      string
+	UpdatedAtMs      int64
+	CreatedAtMs      int64
 }
 
 type MediaAsset struct {

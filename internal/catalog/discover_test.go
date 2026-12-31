@@ -14,14 +14,14 @@ func (f discoverRoundTrip) RoundTrip(request *http.Request) (*http.Response, err
 	return f(request)
 }
 
-func TestFetchTMDBDiscoverMapsAnimeGenres(t *testing.T) {
+func TestFetchTMDBDiscoverExcludesAnimation(t *testing.T) {
 	var requestedURL string
 	var authorization string
 	client := importClient{
 		http: &http.Client{Transport: discoverRoundTrip(func(request *http.Request) (*http.Response, error) {
 			requestedURL = request.URL.String()
 			authorization = request.Header.Get("Authorization")
-			body := `{"results":[{"id":65733,"name":"哆啦A梦","original_name":"ドラえもん","overview":"简介","first_air_date":"2005-04-22","poster_path":"/poster.jpg","backdrop_path":"/backdrop.jpg","popularity":480.3,"vote_average":8.049,"genre_ids":[10759,16,35,10765,10762,10751],"origin_country":["JP"],"original_language":"ja"}]}`
+			body := `{"results":[{"id":65733,"name":"哆啦A梦","original_name":"ドラえもん","overview":"简介","first_air_date":"2005-04-22","poster_path":"/poster.jpg","backdrop_path":"/backdrop.jpg","popularity":480.3,"vote_average":8.049,"genre_ids":[10759,16,35,10765,10762,10751],"origin_country":["JP"],"original_language":"ja"},{"id":1396,"name":"绝命毒师","original_name":"Breaking Bad","overview":"简介","first_air_date":"2008-01-20","genre_ids":[18,80],"origin_country":["US"],"original_language":"en"}]}`
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     make(http.Header),
@@ -31,13 +31,13 @@ func TestFetchTMDBDiscoverMapsAnimeGenres(t *testing.T) {
 		tmdb: "test-token",
 	}
 
-	entries, err := client.fetchTMDBDiscover(context.Background(), WorkAnime, 2)
+	entries, err := client.fetchTMDBDiscover(context.Background(), WorkTV, 2)
 	if err != nil {
 		t.Fatalf("fetch TMDB discover: %v", err)
 	}
 	if !strings.Contains(requestedURL, "/discover/tv") ||
 		!strings.Contains(requestedURL, "page=2") ||
-		!strings.Contains(requestedURL, "with_genres=16") ||
+		!strings.Contains(requestedURL, "without_genres=16") ||
 		strings.Contains(requestedURL, "with_origin_country") {
 		t.Fatalf("unexpected request URL: %s", requestedURL)
 	}
@@ -48,11 +48,14 @@ func TestFetchTMDBDiscoverMapsAnimeGenres(t *testing.T) {
 		t.Fatalf("got %d entries, want 1", len(entries))
 	}
 	entry := entries[0]
-	if entry.WorkType != string(WorkAnime) {
-		t.Fatalf("got work type %q, want %q", entry.WorkType, WorkAnime)
+	if entry.WorkType != string(WorkTV) || entry.OriginalTitle != "Breaking Bad" {
+		t.Fatalf("unexpected entry: %#v", entry)
 	}
-	if entry.GenreNames != "动作 冒险 动画 喜剧 科幻 奇幻 儿童 家庭" {
+	if entry.GenreNames != "剧情 犯罪" {
 		t.Fatalf("got genre names %q", entry.GenreNames)
+	}
+	if _, err := client.fetchTMDBDiscover(context.Background(), WorkAnime, 1); err == nil {
+		t.Fatal("expected TMDB discover to reject anime work type")
 	}
 }
 

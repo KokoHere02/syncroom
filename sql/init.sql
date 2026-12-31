@@ -331,7 +331,9 @@ CREATE TABLE IF NOT EXISTS collection_items (
 
 CREATE TABLE IF NOT EXISTS catalog_works (
   id CHAR(36) CHARACTER SET ascii COLLATE ascii_general_ci PRIMARY KEY,
+  metadata_provider VARCHAR(16) NOT NULL DEFAULT 'tmdb',
   work_type VARCHAR(16) NOT NULL CHECK (work_type IN ('movie','tv','anime')),
+  format VARCHAR(16) NOT NULL DEFAULT '',
   title VARCHAR(200) NOT NULL,
   original_title VARCHAR(200) NOT NULL,
   overview TEXT NOT NULL,
@@ -347,9 +349,12 @@ CREATE TABLE IF NOT EXISTS catalog_works (
   release_date DATE NULL,
   episode_count INT NOT NULL DEFAULT 0,
   alias_names VARCHAR(500) NOT NULL DEFAULT '',
+  lookup_names TEXT NOT NULL DEFAULT ('[]'),
   updated_at_ms BIGINT NOT NULL,
   created_at_ms BIGINT NOT NULL,
+  CONSTRAINT chk_catalog_work_provider CHECK (metadata_provider IN ('tmdb','anilist')),
   INDEX idx_catalog_works_type (work_type,popularity),
+  INDEX idx_catalog_works_provider (metadata_provider,work_type,popularity),
   INDEX idx_catalog_works_year (release_year,popularity),
   INDEX idx_catalog_works_rating (rating),
   INDEX idx_catalog_works_created (created_at_ms)
@@ -416,6 +421,15 @@ CREATE TABLE IF NOT EXISTS catalog_external_ids (
   PRIMARY KEY(work_id,provider),
   UNIQUE(provider,external_id),
   FOREIGN KEY(work_id) REFERENCES catalog_works(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS anilist_title_patches (
+  anilist_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+  title_zh VARCHAR(200) NOT NULL,
+  synonyms_json TEXT NOT NULL,
+  updated_at_ms BIGINT NOT NULL,
+  CONSTRAINT chk_anilist_title_patch_id CHECK (anilist_id > 0),
+  CONSTRAINT chk_anilist_title_patch_title CHECK (title_zh <> '')
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS catalog_seasons (

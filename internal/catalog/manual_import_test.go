@@ -21,10 +21,17 @@ func TestNormalizeCatalogImportInput(t *testing.T) {
 		input.ExternalIDs[0] != "550" || input.ExternalIDs[1] != "1" {
 		t.Fatalf("unexpected normalized import input: %#v", input)
 	}
+	anime, err := normalizeCatalogImportInput(CatalogImportInput{
+		Provider: " anilist ", Type: WorkAnime, ExternalIDs: []string{" 16498 "},
+	})
+	if err != nil || anime.Provider != "anilist" || anime.ExternalIDs[0] != "16498" {
+		t.Fatalf("unexpected normalized anilist input: %#v %v", anime, err)
+	}
 
 	invalidInputs := []CatalogImportInput{
 		{Provider: "", Type: WorkMovie, ExternalIDs: []string{"550"}},
 		{Provider: "anilist", Type: WorkMovie, ExternalIDs: []string{"550"}},
+		{Provider: "tmdb", Type: WorkAnime, ExternalIDs: []string{"1396"}},
 		{Provider: "tmdb", Type: WorkType("unknown"), ExternalIDs: []string{"550"}},
 		{Provider: "tmdb", Type: WorkMovie, ExternalIDs: nil},
 		{Provider: "tmdb", Type: WorkMovie, ExternalIDs: []string{""}},
@@ -89,18 +96,18 @@ func TestFetchTMDBDetailMapsMovieAndTVFields(t *testing.T) {
 		t.Fatalf("unexpected movie entry: %#v", movie)
 	}
 
-	anime, err := client.fetchTMDBDetail(context.Background(), WorkAnime, "1396")
+	tv, err := client.fetchTMDBDetail(context.Background(), WorkTV, "99")
 	if err != nil {
-		t.Fatalf("fetch anime detail: %v", err)
+		t.Fatalf("fetch tv detail: %v", err)
 	}
-	if anime.WorkType != string(WorkAnime) || anime.Title != "进击的巨人" || anime.OriginalTitle != "進撃の巨人" ||
-		anime.ReleaseYear != 2013 || anime.Region != "日本" || anime.GenreNames != "动画 剧情" ||
-		anime.EpisodeCount != 25 || anime.SourceURL != "https://www.themoviedb.org/tv/1396" {
-		t.Fatalf("unexpected anime entry: %#v", anime)
+	if tv.WorkType != string(WorkTV) || tv.Title != "普通剧集" || tv.ReleaseYear != 2024 ||
+		tv.Region != "美国" || tv.GenreNames != "剧情" ||
+		tv.SourceURL != "https://www.themoviedb.org/tv/99" {
+		t.Fatalf("unexpected tv entry: %#v", tv)
 	}
 
-	if _, err := client.fetchTMDBDetail(context.Background(), WorkAnime, "99"); !errors.Is(err, errTMDBNotAnime) {
-		t.Fatalf("expected non-anime TV to be rejected, got %v", err)
+	if _, err := client.fetchTMDBDetail(context.Background(), WorkTV, "1396"); !errors.Is(err, errTMDBAnimation) {
+		t.Fatalf("expected animation TV to be rejected, got %v", err)
 	}
 	for _, request := range requested {
 		if request.Header.Get("Authorization") != "Bearer test-token" {
@@ -141,7 +148,7 @@ func TestImportFailureMessage(t *testing.T) {
 		err  error
 		want string
 	}{
-		{err: errTMDBNotAnime, want: "该作品不属于 TMDB 动画分类"},
+		{err: errTMDBAnimation, want: "动画作品请切换到动漫分类，通过 AniList 导入"},
 		{err: context.DeadlineExceeded, want: "读取作品详情超时，请重试"},
 		{err: upstreamHTTPError{StatusCode: http.StatusNotFound}, want: "TMDB 中未找到该作品"},
 		{err: upstreamHTTPError{StatusCode: http.StatusUnauthorized}, want: "TMDB 凭据无效，无法读取作品详情"},
@@ -150,11 +157,11 @@ func TestImportFailureMessage(t *testing.T) {
 		{err: errors.New("network down"), want: "读取 TMDB 作品详情失败"},
 	}
 	for _, testCase := range cases {
-		if got := importFailureMessage(testCase.err); got != testCase.want {
+		if got := importFailureMessage("tmdb", testCase.err); got != testCase.want {
 			t.Fatalf("importFailureMessage(%v) = %q, want %q", testCase.err, got, testCase.want)
 		}
 	}
-	if strings.TrimSpace(importFailureMessage(context.Canceled)) == "" {
+	if strings.TrimSpace(importFailureMessage("tmdb", context.Canceled)) == "" {
 		t.Fatal("expected cancellation message")
 	}
 }

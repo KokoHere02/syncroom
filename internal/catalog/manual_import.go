@@ -16,7 +16,7 @@ const (
 	catalogImportConcurrency = 5
 )
 
-var errTMDBNotAnime = errors.New("tmdb work is not anime")
+var errTMDBAnimation = errors.New("tmdb work is animation")
 
 type CatalogImportInput struct {
 	Provider    string   `json:"provider"`
@@ -72,7 +72,7 @@ type selectedWorkFetch struct {
 
 func normalizeCatalogImportInput(input CatalogImportInput) (CatalogImportInput, error) {
 	input.Provider = strings.TrimSpace(input.Provider)
-	if input.Provider != "tmdb" || (input.Type != WorkMovie && input.Type != WorkTV && input.Type != WorkAnime) {
+	if !validCatalogChannel(input.Provider, input.Type) {
 		return CatalogImportInput{}, ErrInput
 	}
 	if len(input.ExternalIDs) == 0 || len(input.ExternalIDs) > catalogImportMaxRawInput {
@@ -120,7 +120,10 @@ func (s *Service) ImportCatalogSelection(ctx context.Context, input CatalogImpor
 	if err != nil {
 		return CatalogImportResult{}, err
 	}
-	fetched := s.fetchSelectedWorks(ctx, normalized.Type, normalized.ExternalIDs)
+	if normalized.Provider == "anilist" {
+		s.ensureAniListPatches(ctx)
+	}
+	fetched := s.fetchSelectedWorks(ctx, normalized.Provider, normalized.Type, normalized.ExternalIDs)
 	if err := ctx.Err(); err != nil {
 		return CatalogImportResult{}, err
 	}
@@ -135,13 +138,14 @@ func (s *Service) ImportCatalogSelection(ctx context.Context, input CatalogImpor
 		}
 		item, ok := fetched[id]
 		if !ok || item.err != nil {
-			message := "读取 TMDB 作品详情失败"
+			message := "读取作品详情失败"
 			if ok && item.err != nil {
-				message = importFailureMessage(item.err)
+				message = importFailureMessage(normalized.Provider, item.err)
 			}
 			result.Failed = append(result.Failed, CatalogImportFailure{ExternalID: id, Message: message})
 			continue
 		}
+		s.applyAniListPatch(&item.entry)
 		outcome, err := s.importWork(ctx, item.entry)
 		if err != nil {
 			return CatalogImportResult{}, err
@@ -162,7 +166,7 @@ func (s *Service) ImportCatalogSelection(ctx context.Context, input CatalogImpor
 	return result, nil
 }
 
-func (s *Service) fetchSelectedWorks(ctx context.Context, workType WorkType, ids []string) map[string]selectedWorkFetch {
+func (s *Service) fetchSelectedWorks(ctx context.Context, provider string, workType WorkType, ids []string) map[string]selectedWorkFetch {
 	jobs := make(chan string)
 	results := make(chan selectedWorkFetch, len(ids))
 	workerCount := min(catalogImportConcurrency, len(ids))
@@ -172,7 +176,13 @@ func (s *Service) fetchSelectedWorks(ctx context.Context, workType WorkType, ids
 		go func() {
 			defer wg.Done()
 			for id := range jobs {
-				entry, fetchErr := s.importer.fetchTMDBDetailWithRetry(ctx, workType, id)
+				var entry importedWork
+				var fetchErr error
+				if provider == "anilist" {
+					entry, fetchErr = s.importer.fetchAniListDetailWithRetry(ctx, id)
+				} else {
+					entry, fetchErr = s.importer.fetchTMDBDetailWithRetry(ctx, workType, id)
+				}
 				results <- selectedWorkFetch{id: id, entry: entry, err: fetchErr}
 			}
 		}()
@@ -210,9 +220,6 @@ func (c importClient) fetchTMDBDetailWithRetry(ctx context.Context, workType Wor
 
 func (c importClient) fetchTMDBDetail(ctx context.Context, workType WorkType, externalID string) (importedWork, error) {
 	sourceType := string(workType)
-	if workType == WorkAnime {
-		sourceType = string(WorkTV)
-	}
 	endpoint := "https://api.themoviedb.org/3/" + sourceType + "/" + externalID + "?language=zh-CN"
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -234,8 +241,8 @@ func (c importClient) fetchTMDBDetail(ctx context.Context, workType WorkType, ex
 	for _, genre := range data.Genres {
 		genreIDs = append(genreIDs, genre.ID)
 	}
-	if workType == WorkAnime && !containsInt(genreIDs, 16) {
-		return importedWork{}, errTMDBNotAnime
+	if containsInt(genreIDs, 16) {
+		return importedWork{}, errTMDBAnimation
 	}
 	countries := data.OriginCountry
 	if len(countries) == 0 {
@@ -254,9 +261,13 @@ func (c importClient) fetchTMDBDetail(ctx context.Context, workType WorkType, ex
 	}, workType), nil
 }
 
-func importFailureMessage(err error) string {
-	if errors.Is(err, errTMDBNotAnime) {
-		return "该作品不属于 TMDB 动画分类"
+func importFailureMessage(provider string, err error) string {
+	upstream := "TMDB"
+	if provider == "anilist" {
+		upstream = "AniList"
+	}
+	if errors.Is(err, errTMDBAnimation) {
+		return "动画作品请切换到动漫分类，通过 AniList 导入"
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "读取作品详情超时，请重试"
@@ -268,14 +279,14 @@ func importFailureMessage(err error) string {
 	if errors.As(err, &statusErr) {
 		switch statusErr.StatusCode {
 		case http.StatusNotFound:
-			return "TMDB 中未找到该作品"
+			return upstream + " 中未找到该作品"
 		case http.StatusUnauthorized, http.StatusForbidden:
-			return "TMDB 凭据无效，无法读取作品详情"
+			return upstream + " 凭据无效，无法读取作品详情"
 		case http.StatusTooManyRequests:
-			return "TMDB 请求过于频繁，请稍后重试"
+			return upstream + " 请求过于频繁，请稍后重试"
 		default:
-			return fmt.Sprintf("TMDB 返回异常（%d）", statusErr.StatusCode)
+			return fmt.Sprintf("%s 返回异常（%d）", upstream, statusErr.StatusCode)
 		}
 	}
-	return "读取 TMDB 作品详情失败"
+	return "读取 " + upstream + " 作品详情失败"
 }

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,23 +31,25 @@ const (
 )
 
 type Work struct {
-	ID            string  `json:"id"`
-	Type          string  `json:"type"`
-	Title         string  `json:"title"`
-	OriginalTitle string  `json:"original_title"`
-	Overview      string  `json:"overview"`
-	ReleaseYear   int     `json:"release_year"`
-	PosterURL     string  `json:"poster_url"`
-	BackdropURL   string  `json:"backdrop_url"`
-	Popularity    float64 `json:"popularity"`
-	Rating        float64 `json:"rating"`
-	GenreNames    string  `json:"genre_names"`
-	SourceURL     string  `json:"source_url"`
-	Region        string  `json:"region"`
-	AirStatus     string  `json:"air_status"`
-	ReleaseDate   string  `json:"release_date"`
-	EpisodeCount  int     `json:"episode_count"`
-	AliasNames    string  `json:"alias_names"`
+	ID               string  `json:"id"`
+	MetadataProvider string  `json:"metadata_provider"`
+	Type             string  `json:"type"`
+	Format           string  `json:"format"`
+	Title            string  `json:"title"`
+	OriginalTitle    string  `json:"original_title"`
+	Overview         string  `json:"overview"`
+	ReleaseYear      int     `json:"release_year"`
+	PosterURL        string  `json:"poster_url"`
+	BackdropURL      string  `json:"backdrop_url"`
+	Popularity       float64 `json:"popularity"`
+	Rating           float64 `json:"rating"`
+	GenreNames       string  `json:"genre_names"`
+	SourceURL        string  `json:"source_url"`
+	Region           string  `json:"region"`
+	AirStatus        string  `json:"air_status"`
+	ReleaseDate      string  `json:"release_date"`
+	EpisodeCount     int     `json:"episode_count"`
+	AliasNames       string  `json:"alias_names"`
 }
 
 type WorkDetail struct {
@@ -415,8 +418,9 @@ func episodePlaybackSummary(r catalogdb.ListCatalogEpisodePlaybackResourcesRow) 
 }
 
 type importClient struct {
-	http *http.Client
-	tmdb string
+	http            *http.Client
+	tmdb            string
+	chinesePatchURL string
 }
 
 type upstreamHTTPError struct {
@@ -428,7 +432,14 @@ func (e upstreamHTTPError) Error() string {
 }
 
 func newImportClient(tmdbToken string) importClient {
-	return importClient{http: &http.Client{Timeout: 15 * time.Second}, tmdb: strings.TrimSpace(tmdbToken)}
+	patchURL := strings.TrimSpace(os.Getenv("ANILIST_CHINESE_URL"))
+	if patchURL == "" {
+		patchURL = anilistChinesePatchURL
+	}
+	return importClient{
+		http: &http.Client{Timeout: 15 * time.Second}, tmdb: strings.TrimSpace(tmdbToken),
+		chinesePatchURL: patchURL,
+	}
 }
 
 type importOutcome int
@@ -447,9 +458,15 @@ func (s *Service) importWork(ctx context.Context, entry importedWork) (importOut
 	entry.BackdropURL = trimURL(entry.BackdropURL)
 	entry.SourceURL = trimURL(entry.SourceURL)
 	entry.GenreNames = normalizeGenreNames(entry.GenreNames)
-	if entry.Provider == "" || entry.ExternalID == "" || entry.Title == "" || utf8.RuneCountInString(entry.Title) > 200 {
+	if !validCatalogChannel(entry.Provider, WorkType(entry.WorkType)) ||
+		entry.ExternalID == "" || entry.Title == "" || utf8.RuneCountInString(entry.Title) > 200 {
 		return importSkipped, nil
 	}
+	lookupNames, err := encodeLookupNames(entry.Title, entry.OriginalTitle, entry.LookupNames...)
+	if err != nil {
+		return importSkipped, err
+	}
+	format := normalizeCatalogFormat(entry.Provider, WorkType(entry.WorkType), entry.Format)
 	now := time.Now().UnixMilli()
 	existing, err := s.q.FindCatalogWorkByExternalID(ctx, catalogdb.FindCatalogWorkByExternalIDParams{
 		Provider: entry.Provider, ExternalID: entry.ExternalID,
@@ -457,34 +474,36 @@ func (s *Service) importWork(ctx context.Context, entry importedWork) (importOut
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return importSkipped, err
 	}
+	if err == nil && existing.MetadataProvider != entry.Provider {
+		return importSkipped, fmt.Errorf("catalog work %s belongs to provider %s", existing.ID, existing.MetadataProvider)
+	}
 	id := existing.ID
 	outcome := importUpdated
 	if errors.Is(err, sql.ErrNoRows) {
 		id = newImportID()
 		outcome = importCreated
 		if err = s.q.CreateCatalogWork(ctx, catalogdb.CreateCatalogWorkParams{
-			ID: id, WorkType: string(entry.WorkType), Title: entry.Title, OriginalTitle: entry.OriginalTitle,
+			ID: id, MetadataProvider: entry.Provider, WorkType: string(entry.WorkType), Format: format,
+			Title: entry.Title, OriginalTitle: entry.OriginalTitle,
 			Overview: entry.Overview, ReleaseYear: sqlInt32(entry.ReleaseYear), PosterUrl: entry.PosterURL,
 			BackdropUrl: entry.BackdropURL, Popularity: entry.Popularity, Rating: entry.Rating,
 			GenreNames: entry.GenreNames, SourceUrl: entry.SourceURL,
 			Region: entry.Region, AirStatus: entry.AirStatus, ReleaseDate: sqlDate(entry.ReleaseDate),
-			EpisodeCount: int32(entry.EpisodeCount), AliasNames: entry.AliasNames,
+			EpisodeCount: int32(entry.EpisodeCount), LookupNames: lookupNames,
 			UpdatedAtMs: now, CreatedAtMs: now,
 		}); err != nil {
 			return importSkipped, err
 		}
-	} else if err = s.q.UpdateCatalogWork(ctx, catalogdb.UpdateCatalogWorkParams{
-		Title: entry.Title, OriginalTitle: entry.OriginalTitle, Overview: entry.Overview,
-		ReleaseYear: sqlInt32(entry.ReleaseYear), PosterUrl: entry.PosterURL, BackdropUrl: entry.BackdropURL,
-		Popularity: entry.Popularity, Rating: entry.Rating, GenreNames: mergeGenreNames(entry.GenreNames, existing.GenreNames),
-		SourceUrl: entry.SourceURL, Region: entry.Region, AirStatus: entry.AirStatus,
-		ReleaseDate: sqlDate(entry.ReleaseDate), EpisodeCount: int32(entry.EpisodeCount),
-		AliasNames: entry.AliasNames, UpdatedAtMs: now, ID: id,
-	}); err != nil {
-		return importSkipped, err
-	}
-	if entry.WorkType == string(WorkAnime) {
-		if err := s.q.PromoteCatalogWorkToAnime(ctx, id); err != nil {
+	} else {
+		if _, err := s.q.UpdateCatalogWork(ctx, catalogdb.UpdateCatalogWorkParams{
+			Format: format, Title: entry.Title, OriginalTitle: entry.OriginalTitle, Overview: entry.Overview,
+			ReleaseYear: sqlInt32(entry.ReleaseYear), PosterUrl: entry.PosterURL, BackdropUrl: entry.BackdropURL,
+			Popularity: entry.Popularity, Rating: entry.Rating,
+			GenreNames: mergeGenreNames(entry.GenreNames, existing.GenreNames),
+			SourceUrl:  entry.SourceURL, Region: entry.Region, AirStatus: entry.AirStatus,
+			ReleaseDate: sqlDate(entry.ReleaseDate), EpisodeCount: int32(entry.EpisodeCount),
+			LookupNames: lookupNames, UpdatedAtMs: now, ID: id, MetadataProvider: entry.Provider,
+		}); err != nil {
 			return importSkipped, err
 		}
 	}
@@ -500,7 +519,8 @@ type importedWork struct {
 	Provider, ExternalID, WorkType, Title, OriginalTitle, Overview string
 	ReleaseYear                                                    int
 	PosterURL, BackdropURL, GenreNames, SourceURL                  string
-	Region, AirStatus, ReleaseDate, AliasNames                     string
+	Region, AirStatus, ReleaseDate, Format                         string
+	LookupNames                                                    []string
 	EpisodeCount                                                   int
 	Popularity, Rating                                             float64
 }
@@ -513,14 +533,14 @@ type tmdbListResponse struct {
 }
 
 func (c importClient) fetchTMDBDiscover(ctx context.Context, workType WorkType, pageNo int) ([]importedWork, error) {
-	sourceType := string(workType)
-	if workType == WorkAnime {
-		sourceType = string(WorkTV)
+	if workType != WorkMovie && workType != WorkTV {
+		return nil, ErrInput
 	}
+	sourceType := string(workType)
 	endpoint := "https://api.themoviedb.org/3/discover/" + sourceType
-	query := url.Values{"page": {strconv.Itoa(pageNo)}, "language": {"zh-CN"}, "sort_by": {"popularity.desc"}}
-	if workType == WorkAnime {
-		query.Set("with_genres", "16")
+	query := url.Values{
+		"page": {strconv.Itoa(pageNo)}, "language": {"zh-CN"}, "sort_by": {"popularity.desc"},
+		"without_genres": {"16"},
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"?"+query.Encode(), nil)
 	if err != nil {
@@ -531,7 +551,13 @@ func (c importClient) fetchTMDBDiscover(ctx context.Context, workType WorkType, 
 	if err := c.decode(req, &data); err != nil {
 		return nil, err
 	}
-	return tmdbEntries(data.Results, workType), nil
+	rows := make([]tmdbListItem, 0, len(data.Results))
+	for _, row := range data.Results {
+		if !isTMDBAnimation(row) {
+			rows = append(rows, row)
+		}
+	}
+	return tmdbEntries(rows, workType), nil
 }
 
 type tmdbListItem struct {
@@ -564,11 +590,8 @@ func tmdbEntries(rows []tmdbListItem, workType WorkType) []importedWork {
 
 func tmdbEntry(row tmdbListItem, workType WorkType) importedWork {
 	sourceType := string(workType)
-	if workType == WorkAnime {
-		sourceType = string(WorkTV)
-	}
 	title, original, date := row.Title, row.Original, row.Date
-	if workType == WorkTV || workType == WorkAnime {
+	if workType == WorkTV {
 		title, original, date = row.Name, row.OriginalName, row.FirstDate
 	}
 	region := regionName(row.OriginCountry)
@@ -585,75 +608,168 @@ func tmdbEntry(row tmdbListItem, workType WorkType) importedWork {
 		PosterURL: tmdbImage(row.Poster), BackdropURL: tmdbImage(row.Backdrop), Popularity: row.Popularity,
 		Rating: row.Rating, SourceURL: "https://www.themoviedb.org/" + sourceType + "/" + strconv.Itoa(row.ID),
 		GenreNames: tmdbGenreNames(row.GenreIDs), Region: region, AirStatus: airStatus,
-		ReleaseDate: date, EpisodeCount: row.EpisodeCount,
+		ReleaseDate: date, EpisodeCount: row.EpisodeCount, Format: sourceType,
+		LookupNames: []string{title, original},
 	}
 }
 
-type anilistResponse struct {
+type anilistTitle struct {
+	Romaji  string `json:"romaji"`
+	English string `json:"english"`
+	Native  string `json:"native"`
+}
+
+type anilistMedia struct {
+	ID          int          `json:"id"`
+	Title       anilistTitle `json:"title"`
+	Synonyms    []string     `json:"synonyms"`
+	Description string       `json:"description"`
+	SeasonYear  int          `json:"seasonYear"`
+	Cover       struct {
+		ExtraLarge string `json:"extraLarge"`
+	} `json:"coverImage"`
+	BannerImage  string   `json:"bannerImage"`
+	AverageScore float64  `json:"averageScore"`
+	Popularity   int      `json:"popularity"`
+	Genres       []string `json:"genres"`
+	Status       string   `json:"status"`
+	Episodes     int      `json:"episodes"`
+	Format       string   `json:"format"`
+	Country      string   `json:"countryOfOrigin"`
+}
+
+type anilistPageResponse struct {
 	Data struct {
 		Page struct {
 			PageInfo struct {
+				Total       int  `json:"total"`
+				CurrentPage int  `json:"currentPage"`
+				LastPage    int  `json:"lastPage"`
+				PerPage     int  `json:"perPage"`
 				HasNextPage bool `json:"hasNextPage"`
 			} `json:"pageInfo"`
-			Media []struct {
-				ID    int `json:"id"`
-				Title struct {
-					Romaji  string `json:"romaji"`
-					English string `json:"english"`
-					Native  string `json:"native"`
-				} `json:"title"`
-				Description string `json:"description"`
-				SeasonYear  int    `json:"seasonYear"`
-				Cover       struct {
-					ExtraLarge string `json:"extraLarge"`
-				} `json:"coverImage"`
-				BannerImage  string   `json:"bannerImage"`
-				AverageScore float64  `json:"averageScore"`
-				Popularity   int      `json:"popularity"`
-				Genres       []string `json:"genres"`
-				Status       string   `json:"status"`
-				Episodes     int      `json:"episodes"`
-				Country      string   `json:"countryOfOrigin"`
-			} `json:"media"`
+			Media []anilistMedia `json:"media"`
 		} `json:"page"`
 	} `json:"data"`
 }
 
-func (c importClient) fetchAniListPage(ctx context.Context, pageNo int) ([]importedWork, error) {
-	query := `query($page:Int){Page(page:$page,perPage:50){pageInfo{hasNextPage}media(type:ANIME,sort:POPULARITY_DESC){id title{romaji english native}description seasonYear coverImage{extraLarge}bannerImage averageScore popularity genres status episodes countryOfOrigin}}}`
-	body, err := json.Marshal(map[string]any{"query": query, "variables": map[string]any{"page": pageNo}})
+type anilistDetailResponse struct {
+	Data struct {
+		Media anilistMedia `json:"media"`
+	} `json:"data"`
+}
+
+func (c importClient) anilistGraphQL(ctx context.Context, query string, variables map[string]any, dst any) error {
+	body, err := json.Marshal(map[string]any{"query": query, "variables": variables})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://graphql.anilist.co", strings.NewReader(string(body)))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	var data anilistResponse
-	if err := c.decode(req, &data); err != nil {
-		return nil, err
-	}
-	entries := make([]importedWork, 0, len(data.Data.Page.Media))
-	for _, media := range data.Data.Page.Media {
-		title := media.Title.English
-		if title == "" {
-			title = media.Title.Romaji
+	return c.decode(req, dst)
+}
+
+func (c importClient) fetchAniListPage(ctx context.Context, input CatalogSyncInput, pageNo int) (catalogSyncPage, error) {
+	const mediaFields = `id title{romaji english native} synonyms description seasonYear coverImage{extraLarge} bannerImage averageScore popularity genres status episodes format countryOfOrigin`
+	variables := map[string]any{"page": pageNo, "perPage": catalogSyncPageSize}
+	var query string
+	if input.Mode == catalogSyncModeSearch {
+		if len(input.aniListIDs) > 0 {
+			query = `query($page:Int,$perPage:Int,$ids:[Int]){Page(page:$page,perPage:$perPage){pageInfo{total currentPage lastPage perPage hasNextPage}media(type:ANIME,id_in:$ids,sort:POPULARITY_DESC){` + mediaFields + `}}}`
+			variables["ids"] = input.aniListIDs
+		} else {
+			query = `query($page:Int,$perPage:Int,$search:String){Page(page:$page,perPage:$perPage){pageInfo{total currentPage lastPage perPage hasNextPage}media(type:ANIME,search:$search,sort:SEARCH_MATCH){` + mediaFields + `}}}`
+			variables["search"] = input.Query
 		}
-		if title == "" {
-			title = media.Title.Native
+	} else {
+		sort := "POPULARITY_DESC"
+		switch input.Sort {
+		case "rating":
+			sort = "SCORE_DESC"
+		case "latest":
+			sort = "START_DATE_DESC"
 		}
-		entries = append(entries, importedWork{
-			Provider: "anilist", ExternalID: strconv.Itoa(media.ID), WorkType: "anime", Title: title,
-			OriginalTitle: media.Title.Native, Overview: stripAniListMarkup(media.Description), ReleaseYear: media.SeasonYear,
-			PosterURL: media.Cover.ExtraLarge, BackdropURL: media.BannerImage, Popularity: float64(media.Popularity),
-			Rating: media.AverageScore / 10, GenreNames: normalizeGenreValues(media.Genres),
-			SourceURL: "https://anilist.co/anime/" + strconv.Itoa(media.ID),
-			Region:    regionName([]string{media.Country}), AirStatus: anilistStatus(media.Status),
-			EpisodeCount: media.Episodes,
-		})
+		query = `query($page:Int,$perPage:Int){Page(page:$page,perPage:$perPage){pageInfo{total currentPage lastPage perPage hasNextPage}media(type:ANIME,sort:` + sort + `){` + mediaFields + `}}}`
 	}
-	return entries, nil
+	var data anilistPageResponse
+	if err := c.anilistGraphQL(ctx, query, variables, &data); err != nil {
+		return catalogSyncPage{}, err
+	}
+	media := data.Data.Page.Media
+	entries := make([]importedWork, 0, len(media))
+	for _, item := range media {
+		if item.ID <= 0 {
+			continue
+		}
+		entries = append(entries, anilistEntry(item))
+	}
+	info := data.Data.Page.PageInfo
+	total := info.Total
+	if total == 0 {
+		total = len(entries)
+	}
+	return catalogSyncPage{
+		Entries: entries, RawCount: len(media), Page: info.CurrentPage,
+		TotalPages: info.LastPage, TotalResults: total,
+	}, nil
+}
+
+func (c importClient) fetchAniListDetailWithRetry(ctx context.Context, externalID string) (importedWork, error) {
+	var entry importedWork
+	if err := retryUpstream(ctx, func() error {
+		var fetchErr error
+		entry, fetchErr = c.fetchAniListDetail(ctx, externalID)
+		return fetchErr
+	}); err != nil {
+		return importedWork{}, err
+	}
+	return entry, nil
+}
+
+func (c importClient) fetchAniListDetail(ctx context.Context, externalID string) (importedWork, error) {
+	id, err := strconv.Atoi(externalID)
+	if err != nil || id <= 0 {
+		return importedWork{}, ErrInput
+	}
+	const query = `query($id:Int){Media(id:$id,type:ANIME){id title{romaji english native} synonyms description seasonYear coverImage{extraLarge} bannerImage averageScore popularity genres status episodes format countryOfOrigin}}`
+	var data anilistDetailResponse
+	if err := c.anilistGraphQL(ctx, query, map[string]any{"id": id}, &data); err != nil {
+		return importedWork{}, err
+	}
+	if data.Data.Media.ID <= 0 {
+		return importedWork{}, upstreamHTTPError{StatusCode: http.StatusNotFound}
+	}
+	return anilistEntry(data.Data.Media), nil
+}
+
+func anilistEntry(media anilistMedia) importedWork {
+	title := normalizeTitle(media.Title.Native)
+	if title == "" {
+		title = normalizeTitle(media.Title.Romaji)
+	}
+	if title == "" {
+		title = normalizeTitle(media.Title.English)
+	}
+	original := normalizeTitle(media.Title.Native)
+	if original == "" {
+		original = title
+	}
+	lookupNames := make([]string, 0, 3+len(media.Synonyms))
+	lookupNames = append(lookupNames, media.Title.Native, media.Title.Romaji, media.Title.English)
+	lookupNames = append(lookupNames, media.Synonyms...)
+	return importedWork{
+		Provider: "anilist", ExternalID: strconv.Itoa(media.ID), WorkType: string(WorkAnime),
+		Format: normalizeCatalogFormat("anilist", WorkAnime, media.Format), Title: title, OriginalTitle: original,
+		Overview: stripAniListMarkup(media.Description), ReleaseYear: media.SeasonYear,
+		PosterURL: media.Cover.ExtraLarge, BackdropURL: media.BannerImage, Popularity: float64(media.Popularity),
+		Rating: media.AverageScore / 10, GenreNames: normalizeGenreValues(media.Genres),
+		SourceURL: "https://anilist.co/anime/" + strconv.Itoa(media.ID),
+		Region:    regionName([]string{media.Country}), AirStatus: anilistStatus(media.Status),
+		EpisodeCount: media.Episodes, LookupNames: lookupNames,
+	}
 }
 
 func (c importClient) decode(req *http.Request, dst any) error {
@@ -675,7 +791,8 @@ func workFromRow(row catalogdb.CatalogWork) Work {
 		releaseYear = int(row.ReleaseYear.Int32)
 	}
 	return Work{
-		ID: row.ID, Type: row.WorkType, Title: row.Title, OriginalTitle: row.OriginalTitle,
+		ID: row.ID, MetadataProvider: row.MetadataProvider, Type: row.WorkType, Format: row.Format,
+		Title: row.Title, OriginalTitle: row.OriginalTitle,
 		Overview: row.Overview, ReleaseYear: releaseYear, PosterURL: row.PosterUrl, BackdropURL: row.BackdropUrl,
 		Popularity: row.Popularity, Rating: row.Rating, GenreNames: normalizeGenreNames(row.GenreNames), SourceURL: row.SourceUrl,
 		Region: row.Region, AirStatus: row.AirStatus, ReleaseDate: releaseDate(row.ReleaseDate),

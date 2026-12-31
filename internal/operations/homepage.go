@@ -115,12 +115,16 @@ func validateHomepageWorks(ctx context.Context, tx *sql.Tx, config catalog.Homep
 }
 
 func validateHomepageWork(ctx context.Context, tx *sql.Tx, id, expectedType string) error {
-	var workType string
-	if err := tx.QueryRowContext(ctx, "SELECT work_type FROM catalog_works WHERE id=?", id).Scan(&workType); err != nil {
+	var workType, metadataProvider string
+	if err := tx.QueryRowContext(ctx, "SELECT work_type,metadata_provider FROM catalog_works WHERE id=?", id).
+		Scan(&workType, &metadataProvider); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrInput
 		}
 		return err
+	}
+	if catalog.IsLegacyCatalogWork(metadataProvider, workType) {
+		return ErrInput
 	}
 	if expectedType != "" && workType != expectedType {
 		return ErrInput

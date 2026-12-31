@@ -1,13 +1,13 @@
 -- name: CreateCatalogWork :exec
 INSERT INTO catalog_works
-  (id, work_type, title, original_title, overview, release_year, poster_url, backdrop_url, popularity, rating, genre_names, source_url, region, air_status, release_date, episode_count, alias_names, updated_at_ms, created_at_ms)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+  (id, metadata_provider, work_type, format, title, original_title, overview, release_year, poster_url, backdrop_url, popularity, rating, genre_names, source_url, region, air_status, release_date, episode_count, lookup_names, updated_at_ms, created_at_ms)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
--- name: UpdateCatalogWork :exec
+-- name: UpdateCatalogWork :execrows
 UPDATE catalog_works
-SET title=?, original_title=?, overview=?, release_year=?, poster_url=?, backdrop_url=?,
-    popularity=?, rating=?, genre_names=?, source_url=?, region=?, air_status=?, release_date=?, episode_count=?, alias_names=?, updated_at_ms=?
-WHERE id=?;
+SET format=?, title=?, original_title=?, overview=?, release_year=?, poster_url=?, backdrop_url=?,
+    popularity=?, rating=?, genre_names=?, source_url=?, region=?, air_status=?, release_date=?, episode_count=?, lookup_names=?, updated_at_ms=?
+WHERE id=? AND metadata_provider=?;
 
 -- name: PromoteCatalogWorkToAnime :exec
 UPDATE catalog_works SET work_type='anime' WHERE id=? AND work_type='tv';
@@ -24,8 +24,9 @@ WHERE e.provider=? AND e.external_id=?;
 
 -- name: ListCatalogWorks :many
 SELECT * FROM catalog_works
-WHERE (sqlc.arg(type)='' OR work_type=sqlc.arg(type))
-  AND (sqlc.arg(keyword)='' OR LOCATE(LOWER(sqlc.arg(lower_keyword)),LOWER(CONCAT_WS(' ',title,original_title,alias_names,genre_names)))>0)
+WHERE NOT (work_type='anime' AND metadata_provider='tmdb')
+  AND (sqlc.arg(type)='' OR work_type=sqlc.arg(type))
+  AND (sqlc.arg(keyword)='' OR LOCATE(LOWER(sqlc.arg(lower_keyword)),LOWER(CONCAT_WS(' ',title,original_title,lookup_names,genre_names)))>0)
   AND (sqlc.arg(genre)='' OR LOCATE(
     CONCAT(' ',sqlc.arg(genre),' '),
     CONCAT(' ',REPLACE(REPLACE(REPLACE(genre_names,'动作冒险','动作 冒险'),'科幻奇幻','科幻 奇幻'),'战争政治','战争 政治'),' ')
@@ -55,7 +56,8 @@ LIMIT ? OFFSET ?;
 -- name: ListCatalogFacetRows :many
 SELECT genre_names, region, air_status, release_year
 FROM catalog_works
-WHERE (sqlc.arg(type)='' OR work_type=sqlc.arg(type));
+WHERE NOT (work_type='anime' AND metadata_provider='tmdb')
+  AND (sqlc.arg(type)='' OR work_type=sqlc.arg(type));
 
 -- name: GetCatalogWork :one
 SELECT * FROM catalog_works WHERE id=?;
@@ -67,7 +69,11 @@ SELECT * FROM catalog_seasons WHERE work_id=? ORDER BY season_number,id;
 SELECT e.* FROM catalog_episodes e WHERE e.work_id=? ORDER BY e.season_id,e.episode_number,e.id;
 
 -- name: ListRecommendedCatalogWorks :many
-SELECT * FROM catalog_works WHERE id<>? AND work_type=? ORDER BY popularity DESC,id LIMIT ?;
+SELECT * FROM catalog_works
+WHERE NOT (work_type='anime' AND metadata_provider='tmdb')
+  AND id<>? AND work_type=?
+ORDER BY popularity DESC,id
+LIMIT ?;
 
 -- name: ListCatalogWorkPlaybackResources :many
 SELECT r.id,r.kind,r.title,r.description,r.cover_url,r.duration_ms,r.status,r.visibility,
@@ -131,3 +137,31 @@ LIMIT ?;
 
 -- name: ListCatalogSyncJobs :many
 SELECT * FROM catalog_sync_jobs ORDER BY started_at_ms DESC,id LIMIT 20;
+
+-- name: ListAniListTitlePatches :many
+SELECT anilist_id,title_zh,synonyms_json,updated_at_ms
+FROM anilist_title_patches
+ORDER BY anilist_id;
+
+-- name: UpsertAniListTitlePatch :exec
+INSERT INTO anilist_title_patches (anilist_id,title_zh,synonyms_json,updated_at_ms)
+VALUES (?, ?, ?, ?)
+ON DUPLICATE KEY UPDATE
+  title_zh=VALUES(title_zh),
+  synonyms_json=VALUES(synonyms_json),
+  updated_at_ms=VALUES(updated_at_ms);
+
+-- name: DeleteAniListTitlePatches :exec
+DELETE FROM anilist_title_patches;
+
+-- name: ListImportedAniListWorks :many
+SELECT w.id,w.title,w.original_title,w.lookup_names,e.external_id
+FROM catalog_works w
+JOIN catalog_external_ids e ON e.work_id=w.id
+WHERE e.provider='anilist' AND w.metadata_provider='anilist'
+ORDER BY w.id;
+
+-- name: UpdateCatalogWorkLocalization :exec
+UPDATE catalog_works
+SET title=?, lookup_names=?, updated_at_ms=?
+WHERE id=? AND metadata_provider='anilist';

@@ -15,7 +15,7 @@ func TestNormalizeTitleAndSearchKeywords(t *testing.T) {
 		Aliases: "鬼灭,Kimetsu no Yaiba,炭治郎,第四个别名,第五个别名",
 	}
 	keywords := workSearchKeywords(work)
-	if len(keywords) != 5 {
+	if len(keywords) != 7 {
 		t.Fatalf("keyword count = %d, keywords = %v", len(keywords), keywords)
 	}
 	if keywords[0] != "鬼灭之刃" || keywords[1] != "鬼滅の刃" || keywords[2] != "鬼灭" {
@@ -23,6 +23,54 @@ func TestNormalizeTitleAndSearchKeywords(t *testing.T) {
 	}
 	if got := splitWorkAliases("甲，乙、丙;丁/戊|己"); len(got) != 6 {
 		t.Fatalf("aliases = %v", got)
+	}
+}
+
+func TestWorkSearchKeywordsUseLookupNamesField(t *testing.T) {
+	work := catalogWorkLookup{
+		Title: "进击的巨人", OriginalTitle: "進撃の巨人", Aliases: "旧别名不会优先",
+		LookupNames: `["进击的巨人","進撃の巨人","Attack on Titan","Shingeki no Kyojin","巨人"]`,
+	}
+	keywords := workSearchKeywords(work)
+	if len(keywords) != 5 || keywords[2] != "Attack on Titan" || keywords[4] != "巨人" {
+		t.Fatalf("unexpected lookup keywords = %#v", keywords)
+	}
+	for _, keyword := range keywords {
+		if keyword == "旧别名不会优先" {
+			t.Fatalf("legacy aliases should not be used when lookup_names exists: %#v", keywords)
+		}
+	}
+	if names := catalogWorkNames(work); len(names) < 5 {
+		t.Fatalf("lookup names should participate in title matching: %#v", names)
+	}
+}
+
+func TestWorkSearchKeywordsKeepAniListJapaneseAndPatchAliases(t *testing.T) {
+	work := catalogWorkLookup{
+		Title: "进击的巨人", OriginalTitle: "進撃の巨人",
+		LookupNames: `["进击的巨人","進撃の巨人","巨人","Shingeki no Kyojin","Attack on Titan","AoT"]`,
+	}
+	keywords := workSearchKeywords(work)
+	if len(keywords) != 6 {
+		t.Fatalf("keyword count = %d, keywords = %v", len(keywords), keywords)
+	}
+	if keywords[1] != "進撃の巨人" || keywords[3] != "Shingeki no Kyojin" {
+		t.Fatalf("Japanese or romaji lookup names missing: %v", keywords)
+	}
+}
+
+func TestCatalogWorkFormatSeparatesAnimeMoviesFromSeries(t *testing.T) {
+	movie := catalogWorkLookup{
+		Type: "anime", Format: "movie", Title: "进击的巨人 剧场版", EpisodeCount: 1,
+	}
+	series := catalogWorkLookup{
+		Type: "anime", Format: "tv", Title: "进击的巨人", EpisodeCount: 1,
+	}
+	if kind := catalogWorkContentKind(movie); kind != cmsContentMovie {
+		t.Fatalf("anime movie kind = %v", kind)
+	}
+	if kind := catalogWorkContentKind(series); kind != cmsContentSeries {
+		t.Fatalf("anime tv kind = %v", kind)
 	}
 }
 

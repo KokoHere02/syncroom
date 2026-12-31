@@ -192,6 +192,9 @@ func (s *Service) resolveConfiguredWorks(ctx context.Context, ids []string, expe
 		if err != nil {
 			return nil, err
 		}
+		if IsLegacyCatalogWork(row.MetadataProvider, row.WorkType) {
+			continue
+		}
 		if expectedType != "" && row.WorkType != expectedType {
 			continue
 		}

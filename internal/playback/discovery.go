@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"math"
 	"net/url"
@@ -29,7 +30,7 @@ const (
 	workMatchCandidateScore     = 0.45
 	workMatchStrongGap          = 0.06
 	maxWorkMatchCandidates      = 5
-	maxWorkSearchKeywords       = 5
+	maxWorkSearchKeywords       = 24
 	maxDynamicEpisodeIndex      = 100000
 	workPlaybackMatched         = "matched"
 	workPlaybackAmbiguous       = "ambiguous"
@@ -97,10 +98,12 @@ type cmsCacheEntry struct {
 type catalogWorkLookup struct {
 	ID            string
 	Type          string
+	Format        string
 	Title         string
 	OriginalTitle string
 	Overview      string
 	Aliases       string
+	LookupNames   string
 	ReleaseYear   int
 	EpisodeCount  int
 }
@@ -197,9 +200,9 @@ func (s *Service) loadCatalogWork(ctx context.Context, workID string) (catalogWo
 	var work catalogWorkLookup
 	var releaseYear sql.NullInt64
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id,work_type,title,original_title,overview,alias_names,release_year,episode_count
+		SELECT id,work_type,format,title,original_title,overview,alias_names,lookup_names,release_year,episode_count
 		FROM catalog_works WHERE id=?`, workID,
-	).Scan(&work.ID, &work.Type, &work.Title, &work.OriginalTitle, &work.Overview, &work.Aliases, &releaseYear, &work.EpisodeCount)
+	).Scan(&work.ID, &work.Type, &work.Format, &work.Title, &work.OriginalTitle, &work.Overview, &work.Aliases, &work.LookupNames, &releaseYear, &work.EpisodeCount)
 	if errors.Is(err, sql.ErrNoRows) {
 		return catalogWorkLookup{}, errNotFound
 	}
@@ -224,8 +227,11 @@ func splitWorkAliases(raw string) []string {
 }
 
 func workSearchKeywords(work catalogWorkLookup) []string {
-	raw := []string{work.Title, work.OriginalTitle}
-	raw = append(raw, splitWorkAliases(work.Aliases)...)
+	raw := decodeWorkLookupNames(work.LookupNames)
+	if len(raw) == 0 {
+		raw = []string{work.Title, work.OriginalTitle}
+		raw = append(raw, splitWorkAliases(work.Aliases)...)
+	}
 	seen := make(map[string]struct{}, len(raw))
 	keywords := make([]string, 0, maxWorkSearchKeywords)
 	for _, item := range raw {
@@ -244,6 +250,18 @@ func workSearchKeywords(work catalogWorkLookup) []string {
 		}
 	}
 	return keywords
+}
+
+func decodeWorkLookupNames(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var names []string
+	if err := json.Unmarshal([]byte(raw), &names); err != nil {
+		return nil
+	}
+	return names
 }
 
 var titleSimplified = map[rune]rune{
@@ -408,7 +426,9 @@ func titleSeasonNumber(raw string) int {
 }
 
 func workSeasonNumber(work catalogWorkLookup) int {
-	for _, raw := range append([]string{work.Title, work.OriginalTitle}, splitWorkAliases(work.Aliases)...) {
+	titles := append([]string{work.Title, work.OriginalTitle}, splitWorkAliases(work.Aliases)...)
+	titles = append(titles, decodeWorkLookupNames(work.LookupNames)...)
+	for _, raw := range titles {
 		if season := titleSeasonNumber(raw); season > 0 {
 			return season
 		}
@@ -546,7 +566,16 @@ func catalogWorkContentKind(work catalogWorkLookup) cmsContentKind {
 	case "tv":
 		return cmsContentSeries
 	}
+	if strings.EqualFold(strings.TrimSpace(work.Type), "anime") {
+		switch strings.ToLower(strings.TrimSpace(work.Format)) {
+		case "movie":
+			return cmsContentMovie
+		case "tv", "tv_short":
+			return cmsContentSeries
+		}
+	}
 	titles := append([]string{work.Title, work.OriginalTitle}, splitWorkAliases(work.Aliases)...)
+	titles = append(titles, decodeWorkLookupNames(work.LookupNames)...)
 	for _, raw := range titles {
 		normalized := normalizeTitle(raw)
 		for _, marker := range []string{"剧场版", "电影版", "大电影", "映画", "themovie", "movie", "film", "gekijouban"} {
@@ -647,6 +676,9 @@ func catalogWorkNames(work catalogWorkLookup) []string {
 	}
 	add(work.Title)
 	add(work.OriginalTitle)
+	for _, name := range decodeWorkLookupNames(work.LookupNames) {
+		add(name)
+	}
 	for _, alias := range splitWorkAliases(work.Aliases) {
 		add(alias)
 	}

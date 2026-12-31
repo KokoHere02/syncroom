@@ -82,36 +82,40 @@ func (q *Queries) CreateCatalogSyncJob(ctx context.Context, arg CreateCatalogSyn
 
 const createCatalogWork = `-- name: CreateCatalogWork :exec
 INSERT INTO catalog_works
-  (id, work_type, title, original_title, overview, release_year, poster_url, backdrop_url, popularity, rating, genre_names, source_url, region, air_status, release_date, episode_count, alias_names, updated_at_ms, created_at_ms)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  (id, metadata_provider, work_type, format, title, original_title, overview, release_year, poster_url, backdrop_url, popularity, rating, genre_names, source_url, region, air_status, release_date, episode_count, lookup_names, updated_at_ms, created_at_ms)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type CreateCatalogWorkParams struct {
-	ID            string
-	WorkType      string
-	Title         string
-	OriginalTitle string
-	Overview      string
-	ReleaseYear   sql.NullInt32
-	PosterUrl     string
-	BackdropUrl   string
-	Popularity    float64
-	Rating        float64
-	GenreNames    string
-	SourceUrl     string
-	Region        string
-	AirStatus     string
-	ReleaseDate   sql.NullTime
-	EpisodeCount  int32
-	AliasNames    string
-	UpdatedAtMs   int64
-	CreatedAtMs   int64
+	ID               string
+	MetadataProvider string
+	WorkType         string
+	Format           string
+	Title            string
+	OriginalTitle    string
+	Overview         string
+	ReleaseYear      sql.NullInt32
+	PosterUrl        string
+	BackdropUrl      string
+	Popularity       float64
+	Rating           float64
+	GenreNames       string
+	SourceUrl        string
+	Region           string
+	AirStatus        string
+	ReleaseDate      sql.NullTime
+	EpisodeCount     int32
+	LookupNames      string
+	UpdatedAtMs      int64
+	CreatedAtMs      int64
 }
 
 func (q *Queries) CreateCatalogWork(ctx context.Context, arg CreateCatalogWorkParams) error {
 	_, err := q.db.ExecContext(ctx, createCatalogWork,
 		arg.ID,
+		arg.MetadataProvider,
 		arg.WorkType,
+		arg.Format,
 		arg.Title,
 		arg.OriginalTitle,
 		arg.Overview,
@@ -126,10 +130,19 @@ func (q *Queries) CreateCatalogWork(ctx context.Context, arg CreateCatalogWorkPa
 		arg.AirStatus,
 		arg.ReleaseDate,
 		arg.EpisodeCount,
-		arg.AliasNames,
+		arg.LookupNames,
 		arg.UpdatedAtMs,
 		arg.CreatedAtMs,
 	)
+	return err
+}
+
+const deleteAniListTitlePatches = `-- name: DeleteAniListTitlePatches :exec
+DELETE FROM anilist_title_patches
+`
+
+func (q *Queries) DeleteAniListTitlePatches(ctx context.Context) error {
+	_, err := q.db.ExecContext(ctx, deleteAniListTitlePatches)
 	return err
 }
 
@@ -153,7 +166,7 @@ func (q *Queries) FailInterruptedCatalogSyncJobs(ctx context.Context, arg FailIn
 }
 
 const findCatalogWorkByExternalID = `-- name: FindCatalogWorkByExternalID :one
-SELECT w.id, w.work_type, w.title, w.original_title, w.overview, w.release_year, w.poster_url, w.backdrop_url, w.popularity, w.rating, w.genre_names, w.source_url, w.region, w.air_status, w.release_date, w.episode_count, w.alias_names, w.updated_at_ms, w.created_at_ms FROM catalog_works w
+SELECT w.id, w.metadata_provider, w.work_type, w.format, w.title, w.original_title, w.overview, w.release_year, w.poster_url, w.backdrop_url, w.popularity, w.rating, w.genre_names, w.source_url, w.region, w.air_status, w.release_date, w.episode_count, w.alias_names, w.lookup_names, w.updated_at_ms, w.created_at_ms FROM catalog_works w
 JOIN catalog_external_ids e ON e.work_id=w.id
 WHERE e.provider=? AND e.external_id=?
 `
@@ -168,7 +181,9 @@ func (q *Queries) FindCatalogWorkByExternalID(ctx context.Context, arg FindCatal
 	var i CatalogWork
 	err := row.Scan(
 		&i.ID,
+		&i.MetadataProvider,
 		&i.WorkType,
+		&i.Format,
 		&i.Title,
 		&i.OriginalTitle,
 		&i.Overview,
@@ -184,6 +199,7 @@ func (q *Queries) FindCatalogWorkByExternalID(ctx context.Context, arg FindCatal
 		&i.ReleaseDate,
 		&i.EpisodeCount,
 		&i.AliasNames,
+		&i.LookupNames,
 		&i.UpdatedAtMs,
 		&i.CreatedAtMs,
 	)
@@ -253,7 +269,7 @@ func (q *Queries) GetCatalogSyncJob(ctx context.Context, id string) (CatalogSync
 }
 
 const getCatalogWork = `-- name: GetCatalogWork :one
-SELECT id, work_type, title, original_title, overview, release_year, poster_url, backdrop_url, popularity, rating, genre_names, source_url, region, air_status, release_date, episode_count, alias_names, updated_at_ms, created_at_ms FROM catalog_works WHERE id=?
+SELECT id, metadata_provider, work_type, format, title, original_title, overview, release_year, poster_url, backdrop_url, popularity, rating, genre_names, source_url, region, air_status, release_date, episode_count, alias_names, lookup_names, updated_at_ms, created_at_ms FROM catalog_works WHERE id=?
 `
 
 func (q *Queries) GetCatalogWork(ctx context.Context, id string) (CatalogWork, error) {
@@ -261,7 +277,9 @@ func (q *Queries) GetCatalogWork(ctx context.Context, id string) (CatalogWork, e
 	var i CatalogWork
 	err := row.Scan(
 		&i.ID,
+		&i.MetadataProvider,
 		&i.WorkType,
+		&i.Format,
 		&i.Title,
 		&i.OriginalTitle,
 		&i.Overview,
@@ -277,10 +295,45 @@ func (q *Queries) GetCatalogWork(ctx context.Context, id string) (CatalogWork, e
 		&i.ReleaseDate,
 		&i.EpisodeCount,
 		&i.AliasNames,
+		&i.LookupNames,
 		&i.UpdatedAtMs,
 		&i.CreatedAtMs,
 	)
 	return i, err
+}
+
+const listAniListTitlePatches = `-- name: ListAniListTitlePatches :many
+SELECT anilist_id,title_zh,synonyms_json,updated_at_ms
+FROM anilist_title_patches
+ORDER BY anilist_id
+`
+
+func (q *Queries) ListAniListTitlePatches(ctx context.Context) ([]AnilistTitlePatch, error) {
+	rows, err := q.db.QueryContext(ctx, listAniListTitlePatches)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AnilistTitlePatch
+	for rows.Next() {
+		var i AnilistTitlePatch
+		if err := rows.Scan(
+			&i.AnilistID,
+			&i.TitleZh,
+			&i.SynonymsJson,
+			&i.UpdatedAtMs,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listCatalogEpisodePlaybackResources = `-- name: ListCatalogEpisodePlaybackResources :many
@@ -398,7 +451,8 @@ func (q *Queries) ListCatalogEpisodes(ctx context.Context, workID string) ([]Cat
 const listCatalogFacetRows = `-- name: ListCatalogFacetRows :many
 SELECT genre_names, region, air_status, release_year
 FROM catalog_works
-WHERE (?='' OR work_type=?)
+WHERE NOT (work_type='anime' AND metadata_provider='tmdb')
+  AND (?='' OR work_type=?)
 `
 
 type ListCatalogFacetRowsParams struct {
@@ -593,9 +647,10 @@ func (q *Queries) ListCatalogWorkPlaybackResources(ctx context.Context, workID s
 }
 
 const listCatalogWorks = `-- name: ListCatalogWorks :many
-SELECT id, work_type, title, original_title, overview, release_year, poster_url, backdrop_url, popularity, rating, genre_names, source_url, region, air_status, release_date, episode_count, alias_names, updated_at_ms, created_at_ms FROM catalog_works
-WHERE (?='' OR work_type=?)
-  AND (?='' OR LOCATE(LOWER(?),LOWER(CONCAT_WS(' ',title,original_title,alias_names,genre_names)))>0)
+SELECT id, metadata_provider, work_type, format, title, original_title, overview, release_year, poster_url, backdrop_url, popularity, rating, genre_names, source_url, region, air_status, release_date, episode_count, alias_names, lookup_names, updated_at_ms, created_at_ms FROM catalog_works
+WHERE NOT (work_type='anime' AND metadata_provider='tmdb')
+  AND (?='' OR work_type=?)
+  AND (?='' OR LOCATE(LOWER(?),LOWER(CONCAT_WS(' ',title,original_title,lookup_names,genre_names)))>0)
   AND (?='' OR LOCATE(
     CONCAT(' ',?,' '),
     CONCAT(' ',REPLACE(REPLACE(REPLACE(genre_names,'动作冒险','动作 冒险'),'科幻奇幻','科幻 奇幻'),'战争政治','战争 政治'),' ')
@@ -671,7 +726,9 @@ func (q *Queries) ListCatalogWorks(ctx context.Context, arg ListCatalogWorksPara
 		var i CatalogWork
 		if err := rows.Scan(
 			&i.ID,
+			&i.MetadataProvider,
 			&i.WorkType,
+			&i.Format,
 			&i.Title,
 			&i.OriginalTitle,
 			&i.Overview,
@@ -687,8 +744,54 @@ func (q *Queries) ListCatalogWorks(ctx context.Context, arg ListCatalogWorksPara
 			&i.ReleaseDate,
 			&i.EpisodeCount,
 			&i.AliasNames,
+			&i.LookupNames,
 			&i.UpdatedAtMs,
 			&i.CreatedAtMs,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listImportedAniListWorks = `-- name: ListImportedAniListWorks :many
+SELECT w.id,w.title,w.original_title,w.lookup_names,e.external_id
+FROM catalog_works w
+JOIN catalog_external_ids e ON e.work_id=w.id
+WHERE e.provider='anilist' AND w.metadata_provider='anilist'
+ORDER BY w.id
+`
+
+type ListImportedAniListWorksRow struct {
+	ID            string
+	Title         string
+	OriginalTitle string
+	LookupNames   string
+	ExternalID    string
+}
+
+func (q *Queries) ListImportedAniListWorks(ctx context.Context) ([]ListImportedAniListWorksRow, error) {
+	rows, err := q.db.QueryContext(ctx, listImportedAniListWorks)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListImportedAniListWorksRow
+	for rows.Next() {
+		var i ListImportedAniListWorksRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.OriginalTitle,
+			&i.LookupNames,
+			&i.ExternalID,
 		); err != nil {
 			return nil, err
 		}
@@ -734,7 +837,11 @@ func (q *Queries) ListQueuedCatalogSyncJobIDs(ctx context.Context, limit int32) 
 }
 
 const listRecommendedCatalogWorks = `-- name: ListRecommendedCatalogWorks :many
-SELECT id, work_type, title, original_title, overview, release_year, poster_url, backdrop_url, popularity, rating, genre_names, source_url, region, air_status, release_date, episode_count, alias_names, updated_at_ms, created_at_ms FROM catalog_works WHERE id<>? AND work_type=? ORDER BY popularity DESC,id LIMIT ?
+SELECT id, metadata_provider, work_type, format, title, original_title, overview, release_year, poster_url, backdrop_url, popularity, rating, genre_names, source_url, region, air_status, release_date, episode_count, alias_names, lookup_names, updated_at_ms, created_at_ms FROM catalog_works
+WHERE NOT (work_type='anime' AND metadata_provider='tmdb')
+  AND id<>? AND work_type=?
+ORDER BY popularity DESC,id
+LIMIT ?
 `
 
 type ListRecommendedCatalogWorksParams struct {
@@ -754,7 +861,9 @@ func (q *Queries) ListRecommendedCatalogWorks(ctx context.Context, arg ListRecom
 		var i CatalogWork
 		if err := rows.Scan(
 			&i.ID,
+			&i.MetadataProvider,
 			&i.WorkType,
+			&i.Format,
 			&i.Title,
 			&i.OriginalTitle,
 			&i.Overview,
@@ -770,6 +879,7 @@ func (q *Queries) ListRecommendedCatalogWorks(ctx context.Context, arg ListRecom
 			&i.ReleaseDate,
 			&i.EpisodeCount,
 			&i.AliasNames,
+			&i.LookupNames,
 			&i.UpdatedAtMs,
 			&i.CreatedAtMs,
 		); err != nil {
@@ -822,35 +932,38 @@ func (q *Queries) UpdateCatalogSyncJobProgress(ctx context.Context, arg UpdateCa
 	return err
 }
 
-const updateCatalogWork = `-- name: UpdateCatalogWork :exec
+const updateCatalogWork = `-- name: UpdateCatalogWork :execrows
 UPDATE catalog_works
-SET title=?, original_title=?, overview=?, release_year=?, poster_url=?, backdrop_url=?,
-    popularity=?, rating=?, genre_names=?, source_url=?, region=?, air_status=?, release_date=?, episode_count=?, alias_names=?, updated_at_ms=?
-WHERE id=?
+SET format=?, title=?, original_title=?, overview=?, release_year=?, poster_url=?, backdrop_url=?,
+    popularity=?, rating=?, genre_names=?, source_url=?, region=?, air_status=?, release_date=?, episode_count=?, lookup_names=?, updated_at_ms=?
+WHERE id=? AND metadata_provider=?
 `
 
 type UpdateCatalogWorkParams struct {
-	Title         string
-	OriginalTitle string
-	Overview      string
-	ReleaseYear   sql.NullInt32
-	PosterUrl     string
-	BackdropUrl   string
-	Popularity    float64
-	Rating        float64
-	GenreNames    string
-	SourceUrl     string
-	Region        string
-	AirStatus     string
-	ReleaseDate   sql.NullTime
-	EpisodeCount  int32
-	AliasNames    string
-	UpdatedAtMs   int64
-	ID            string
+	Format           string
+	Title            string
+	OriginalTitle    string
+	Overview         string
+	ReleaseYear      sql.NullInt32
+	PosterUrl        string
+	BackdropUrl      string
+	Popularity       float64
+	Rating           float64
+	GenreNames       string
+	SourceUrl        string
+	Region           string
+	AirStatus        string
+	ReleaseDate      sql.NullTime
+	EpisodeCount     int32
+	LookupNames      string
+	UpdatedAtMs      int64
+	ID               string
+	MetadataProvider string
 }
 
-func (q *Queries) UpdateCatalogWork(ctx context.Context, arg UpdateCatalogWorkParams) error {
-	_, err := q.db.ExecContext(ctx, updateCatalogWork,
+func (q *Queries) UpdateCatalogWork(ctx context.Context, arg UpdateCatalogWorkParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateCatalogWork,
+		arg.Format,
 		arg.Title,
 		arg.OriginalTitle,
 		arg.Overview,
@@ -865,9 +978,62 @@ func (q *Queries) UpdateCatalogWork(ctx context.Context, arg UpdateCatalogWorkPa
 		arg.AirStatus,
 		arg.ReleaseDate,
 		arg.EpisodeCount,
-		arg.AliasNames,
+		arg.LookupNames,
 		arg.UpdatedAtMs,
 		arg.ID,
+		arg.MetadataProvider,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const updateCatalogWorkLocalization = `-- name: UpdateCatalogWorkLocalization :exec
+UPDATE catalog_works
+SET title=?, lookup_names=?, updated_at_ms=?
+WHERE id=? AND metadata_provider='anilist'
+`
+
+type UpdateCatalogWorkLocalizationParams struct {
+	Title       string
+	LookupNames string
+	UpdatedAtMs int64
+	ID          string
+}
+
+func (q *Queries) UpdateCatalogWorkLocalization(ctx context.Context, arg UpdateCatalogWorkLocalizationParams) error {
+	_, err := q.db.ExecContext(ctx, updateCatalogWorkLocalization,
+		arg.Title,
+		arg.LookupNames,
+		arg.UpdatedAtMs,
+		arg.ID,
+	)
+	return err
+}
+
+const upsertAniListTitlePatch = `-- name: UpsertAniListTitlePatch :exec
+INSERT INTO anilist_title_patches (anilist_id,title_zh,synonyms_json,updated_at_ms)
+VALUES (?, ?, ?, ?)
+ON DUPLICATE KEY UPDATE
+  title_zh=VALUES(title_zh),
+  synonyms_json=VALUES(synonyms_json),
+  updated_at_ms=VALUES(updated_at_ms)
+`
+
+type UpsertAniListTitlePatchParams struct {
+	AnilistID    uint64
+	TitleZh      string
+	SynonymsJson string
+	UpdatedAtMs  int64
+}
+
+func (q *Queries) UpsertAniListTitlePatch(ctx context.Context, arg UpsertAniListTitlePatchParams) error {
+	_, err := q.db.ExecContext(ctx, upsertAniListTitlePatch,
+		arg.AnilistID,
+		arg.TitleZh,
+		arg.SynonymsJson,
+		arg.UpdatedAtMs,
 	)
 	return err
 }
