@@ -478,11 +478,8 @@ func (s *Service) importWork(ctx context.Context, entry importedWork) (importOut
 		return importSkipped, fmt.Errorf("catalog work %s belongs to provider %s", existing.ID, existing.MetadataProvider)
 	}
 	existingFound := err == nil
-	tmdbOverview := ""
-	if entry.Provider == "anilist" {
-		tmdbOverview = s.importer.fetchAniListTMDBOverview(ctx, entry)
-	}
-	entry.Overview = mergeImportedOverview(entry, existing.Overview, existingFound, tmdbOverview)
+	preferredOverview := ""
+	entry.Overview = mergeImportedOverview(entry, existing.Overview, existingFound, preferredOverview)
 	id := existing.ID
 	outcome := importUpdated
 	if errors.Is(err, sql.ErrNoRows) {
