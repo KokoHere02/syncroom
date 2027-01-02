@@ -418,9 +418,12 @@ func episodePlaybackSummary(r catalogdb.ListCatalogEpisodePlaybackResourcesRow) 
 }
 
 type importClient struct {
-	http            *http.Client
-	tmdb            string
-	chinesePatchURL string
+	http               *http.Client
+	tmdb               string
+	chinesePatchURL    string
+	bangumiUserAgent   string
+	bangumiAccessToken string
+	bangumiLimiter     *bangumiRequestPacer
 }
 
 type upstreamHTTPError struct {
@@ -436,9 +439,16 @@ func newImportClient(tmdbToken string) importClient {
 	if patchURL == "" {
 		patchURL = anilistChinesePatchURL
 	}
+	bangumiUserAgent := strings.TrimSpace(os.Getenv("BANGUMI_USER_AGENT"))
+	var bangumiLimiter *bangumiRequestPacer
+	if bangumiUserAgent != "" {
+		bangumiLimiter = &bangumiRequestPacer{interval: bangumiRequestInterval}
+	}
 	return importClient{
 		http: &http.Client{Timeout: 15 * time.Second}, tmdb: strings.TrimSpace(tmdbToken),
-		chinesePatchURL: patchURL,
+		chinesePatchURL: patchURL, bangumiUserAgent: bangumiUserAgent,
+		bangumiAccessToken: strings.TrimSpace(os.Getenv("BANGUMI_ACCESS_TOKEN")),
+		bangumiLimiter:     bangumiLimiter,
 	}
 }
 
@@ -479,6 +489,9 @@ func (s *Service) importWork(ctx context.Context, entry importedWork) (importOut
 	}
 	existingFound := err == nil
 	preferredOverview := ""
+	if entry.Provider == "anilist" {
+		preferredOverview = s.importer.fetchAniListBangumiOverview(ctx, entry)
+	}
 	entry.Overview = mergeImportedOverview(entry, existing.Overview, existingFound, preferredOverview)
 	id := existing.ID
 	outcome := importUpdated
